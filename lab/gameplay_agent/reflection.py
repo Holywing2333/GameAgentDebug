@@ -122,6 +122,9 @@ def repair(harness, state):
         remaining = harness.limits.calls - harness.calls
         reserve = min(max(1, remaining // 5), max(1, remaining - 2)) if harness.review else 0
         protect = policy.restore_passing and any(row["matched"] is True for row in previous)
+        graph = harness.graph
+        checkpoint = graph.checkpoint() if graph is not None else None
+        rejected_evidence = None
         storage = TemporaryDirectory(dir=harness.run, prefix="rollback-") if protect else nullcontext(None)
         with storage as folder:
             journal = WriteJournal(harness.workspace, Path(folder) if folder else None)
@@ -134,8 +137,14 @@ def repair(harness, state):
             harness.log("candidate_checks", revision=revision, checks=after)
             route = policy.choose(previous, after)
             restored = bool(route.restore and journal.can_restore and journal.paths)
+            tested_version = graph.revision if graph is not None else None
+            changes = graph.changes(checkpoint, route.focus) if graph is not None else []
             if restored:
+                if checkpoint is not None:
+                    rejected_evidence = graph.focus(route.focus, historical=True)
                 journal.restore()
+                if checkpoint is not None:
+                    graph.restore(checkpoint)
                 harness.reflection_usage["rollbacks"] += 1
 
         if not restored:
@@ -146,11 +155,18 @@ def repair(harness, state):
         # Give the next role the observed failure and concrete write set, while
         # the ordinary handoff describes the candidate currently on disk.
         focus = {"reflection_subgoal": _handoff(route, after, journal.paths, restored, selected)}
+        if rejected_evidence is not None:
+            focus["reflection_subgoal"]["rejected_evidence"] = rejected_evidence
+        if changes:
+            focus["reflection_subgoal"]["measured_changes"] = changes
         deferred = bool(harness.review and route.defer_review and _can_revise(harness, revision))
         attempt = {"revision": revision, "parent_revision": parent, "retained_revision": selected,
                    "route": route.name, "focus_check_indices": route.focus, "write_paths": journal.paths,
                    "check_matches": [row["matched"] for row in after], "rolled_back": restored,
                    "rollback_available": journal.can_restore, "review_deferred": deferred}
+        if graph is not None:
+            attempt.update(tested_evidence_revision=tested_version, retained_evidence_revision=graph.revision,
+                           measured_changes=changes)
         attempts.append(attempt)
         harness.log("reflection_decision", **attempt)
         issues = restored or any(row["matched"] is False for row in after)

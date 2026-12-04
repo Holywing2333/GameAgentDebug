@@ -40,6 +40,8 @@ def scripted_gateway(turns):
             if action is None:
                 self.send_error(409, "Fixture ran out of replies")
                 return
+            if callable(action):
+                action = action(body)
             data = json.dumps({"model": "scripted-fixture", "choices": [{"message": {"content": json.dumps(action)}}],
                                "usage": {"prompt_tokens": 13, "completion_tokens": 7}}).encode()
             self.send_response(200)

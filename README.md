@@ -4,6 +4,8 @@
 
 v0.2 默认由实测结果选择复修子目标。引入玩法回归的可逆写入会恢复到上一候选，下一轮依据具体失败检查复修。同一候选的多条断言可共享一次重放。用 `--reflection-policy linear` 对照原有线性复核顺序。
 
+v0.3 将观察到的玩法状态、持久化属性和蓝图引脚接入版本化证据图。Agent 可用 `query_evidence` 从失败检查查找有来源的编辑候选。回退文件时同步恢复图的对应版本。用 `--no-evidence-graph` 做消融。
+
 - [系统架构、创新点与扩展接口](docs/gameplay-agent-architecture.md)
 - [三基准分段实验运行手册](lab/三基准分段实验运行手册.md#7-自研多智能体-agent-的接入与消融)
 - [生成入口](lab/run_gameplay_agent.py) · [同题评分对照](lab/gameplay_agent_results.py)
@@ -23,7 +25,7 @@ python -B -m unittest discover -s lab -p "test_gameplay*.py"
 
 用 `project` 入口传入游戏工程和一份包含复现步骤、预期行为及已知需保留行为的文本。正式运行通过供应商环境变量或交互式隐藏提示读取密钥。常用选择见手册第 7 节。使用官方题包时先按对应基准的原版入口准备材料，再将生成凭据中的 `candidate` 交给原版评测器。仓库中的手册保留实验主机的路径示例，在其他机器上用部署路径替换。
 
-每次运行保留 `experiment.json`、`usage.json`、`events.jsonl`、`diagnosis_and_repair.json` 和交付工件。对照从原版评分报告读取，比较脚本核对报告中的任务和评分协议。
+每次运行保留 `experiment.json`、`usage.json`、`events.jsonl`、`diagnosis_and_repair.json` 和交付工件。启用图时，`evidence_graph.json` 保留最终候选的事实和来源事件。对照从原版评分报告读取，比较脚本核对报告中的任务和评分协议。
 
 ## 版本与实验归档
 

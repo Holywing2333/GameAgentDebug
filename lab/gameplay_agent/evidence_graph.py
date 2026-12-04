@@ -1,0 +1,415 @@
+"""Candidate-scoped evidence journal and bounded lookup of editable locations."""
+
+from dataclasses import asdict, dataclass
+import hashlib
+import heapq
+import json
+import os
+
+from .graph_sources import relative
+
+
+DESCRIPTION = (
+    'args {check_index?,observation_id?,path?,object?,property?,limit?}. Follow recorded gameplay evidence to '
+    'serialized owners, Blueprint pins, or source lines. Use a frozen check index, observation ID, or visible asset path '
+    'and its native object ID. Populate the graph with read/inspect, trace_property, bp_graph, and '
+    'godot_replay when available. Querying runs no engine. Returned locations are candidates to verify.'
+)
+MAX_BATCHES = 96
+MAX_NODES = 320
+MAX_VISITED = 160
+MAX_DEPTH = 6
+CANDIDATE_KINDS = {"declaration", "guard_rule", "pin", "source_line"}
+
+
+def _encode(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def request_key(spec):
+    """Ignore which field a check selects when identifying its tool invocation."""
+    return (spec["tool"], _encode(spec["args"]))
+
+
+def compact_arguments(handoff):
+    """Deduplicate replay arguments in model handoffs and keep the audit lossless."""
+    plan = handoff.get("diagnosis")
+    if not plan:
+        return handoff, 0
+    requests, refs = [], {}
+    shortened = plan.copy()
+    for name in ("checks", "probes"):
+        rows = []
+        for spec in plan[name]:
+            key = request_key(spec)
+            if key not in refs:
+                refs[key] = len(requests)
+                requests.append({"tool": spec["tool"], "args": spec["args"]})
+            rows.append({k: v for k, v in spec.items() if k != "args"} | {"args_ref": refs[key]})
+        shortened[name] = rows
+    shortened["tool_requests"] = requests
+    saved = len(_encode(plan)) - len(_encode(shortened))
+    return ({**handoff, "diagnosis": shortened}, saved) if saved > 0 else (handoff, 0)
+
+
+def _preview(value, depth=0):
+    if isinstance(value, str):
+        return value[:512]
+    if depth >= 2 and isinstance(value, (dict, list)):
+        return str(type(value).__name__)
+    if isinstance(value, dict):
+        return {key[:80]: _preview(item, depth + 1) for key, item in list(value.items())[:12]}
+    if isinstance(value, list):
+        return [_preview(item, depth + 1) for item in value[:12]]
+    return value
+
+
+@dataclass(frozen=True)
+class Node:
+    id: str
+    kind: str
+    label: str
+    data: dict
+
+
+@dataclass(frozen=True)
+class Link:
+    src: str
+    relation: str
+    dst: str
+    event: int
+    cost: int = 1
+    reverse: bool = False
+
+
+class Batch:
+    """Collected facts from one logged observation. Adapters fill it before retention."""
+
+    def __init__(self, event, request, revision, source):
+        self.event, self.request, self.revision = event, request, revision
+        self.tool = request[0]
+        self.kind, self.runtime = source.kind, source.runtime
+        self.nodes, self.links, self.selectors = {}, [], {}
+        self.depends_on, self.watch_suffixes = set(), set()
+        self.partial = False
+        self.root = self.node("tool_result", [event], self.tool, observed_revision=revision)
+
+    def node(self, kind, identity, label, **data):
+        key = hashlib.sha256(_encode([kind, *identity]).encode()).hexdigest()[:24]
+        if key not in self.nodes and len(self.nodes) >= MAX_NODES:
+            self.partial = True
+            return None
+        props = self.nodes[key].data.copy() if key in self.nodes else {}
+        props.update({k: _preview(v) for k, v in data.items()})
+        self.nodes[key] = Node(key, kind, label[:160], props)
+        return key
+
+    def link(self, src, relation, dst, *, cost=1, reverse=False):
+        if src and dst and len(self.links) < MAX_NODES * 2:
+            self.links.append(Link(src, relation, dst, self.event, cost, reverse))
+
+
+@dataclass(frozen=True)
+class Check:
+    index: int
+    event: int | None
+    destination: str | None
+    purpose: str
+    matched: bool | None
+    expect: object
+
+    @property
+    def id(self):
+        return f"check-{self.index}"
+
+
+@dataclass(frozen=True)
+class Checkpoint:
+    revision: int
+    batches: dict
+    checks: dict
+
+
+class EvidenceGraph:
+    def __init__(self, extractors):
+        self.extractors = extractors.copy()
+        self.revision = self._serial = 0
+        self.batches, self.checks = {}, {}
+        self.counts = {"indexed_reads": 0, "unparsed_reads": 0, "queries": 0, "restores": 0,
+                       "shared_argument_chars": 0, "compacted_result_chars": 0}
+
+    def capture(self, workspace, spec, output, event):
+        source = self.extractors.get(spec["tool"])
+        if source is None:
+            return
+        batch = Batch(event, request_key(spec), self.revision, source)
+        try:
+            source.extract(workspace, spec["args"], output, batch)
+        except (TypeError, ValueError, KeyError, IndexError, AttributeError, OSError, RecursionError):
+            self.counts["unparsed_reads"] += 1
+            return
+        self.batches[event] = batch
+        self.counts["indexed_reads"] += 1
+        if len(self.batches) > MAX_BATCHES:
+            needed = {check.event for check in self.checks.values()}
+            self.batches.pop(next(key for key in self.batches if key not in needed))
+
+    def bind_checks(self, rows, event_ids):
+        self.checks.clear()
+        for index, row in enumerate(rows):
+            spec = row["check"]
+            event = event_ids.get(request_key(spec))
+            batch = self.batches.get(event)
+            destination = None
+            if batch is not None:
+                destination = batch.selectors.get(spec.get("select")) or batch.root
+            self.checks[index] = Check(index, event, destination, spec["purpose"], row["matched"],
+                                       _preview(spec["expect"]))
+
+    def invalidate(self, path):
+        """After an authorized write begins, behavior must be measured again."""
+        self._serial += 1
+        self.revision = self._serial
+        self.checks.clear()
+        if path is None:  # Extension with an unknown write footprint.
+            self.batches.clear()
+            return
+        name = os.path.normcase(path)
+        self.batches = {
+            event: batch for event, batch in self.batches.items()
+            if not batch.runtime and all(name != os.path.normcase(dep) for dep in batch.depends_on)
+            and not any(path.casefold().endswith(suffix) for suffix in batch.watch_suffixes)
+        }
+
+    def checkpoint(self):
+        return Checkpoint(self.revision, self.batches.copy(), self.checks.copy())
+
+    def restore(self, checkpoint):
+        """Reactivate evidence only after the workspace restored those exact bytes."""
+        self.revision = checkpoint.revision
+        self.batches = checkpoint.batches.copy()
+        self.checks = checkpoint.checks.copy()
+        self.counts["restores"] += 1
+
+    def compact_history(self, history):
+        """Keep the latest tool result whole and summarize older indexed results."""
+        for message in history[1:-1:2]:
+            content = message["content"]
+            if len(content) <= 2000:
+                continue
+            result = json.loads(content)
+            if "evidence_event" not in result:
+                continue
+            summary = _encode({"ok": result["ok"], "evidence_event": result["evidence_event"],
+                               "observed_revision": result["observed_revision"], "excerpt": result["output"][:400]})
+            self.counts["compacted_result_chars"] += len(content) - len(summary)
+            message["content"] = summary
+
+    def changes(self, checkpoint, indices):
+        """Find the first measured change for each focused subject on the same trace."""
+        changes = []
+        for index in indices[:2]:
+            old_check, new_check = checkpoint.checks.get(index), self.checks.get(index)
+            if old_check is None or new_check is None:
+                continue
+            old = checkpoint.batches.get(old_check.event)
+            new = self.batches.get(new_check.event)
+            if old is None or new is None or old.request != new.request or not new.runtime:
+                continue
+            focus = new.nodes.get(new_check.destination)
+            if focus is None or focus.kind != "observation":
+                continue
+
+            def aligned(batch):
+                return {(n.data["step"], n.data["property"]): n.data["value"] for n in batch.nodes.values()
+                        if n.kind == "observation" and n.data["object"] == focus.data["object"]
+                        and n.data["path"] == focus.data["path"]}
+
+            before, after = aligned(old), aligned(new)
+            for step, prop in sorted(before.keys() & after.keys()):
+                key = (step, prop)
+                if _encode(before[key]) != _encode(after[key]):
+                    changes.append({"check_index": index, "object": focus.data["object"], "step": step,
+                                    "property": prop, "before": before[key], "after": after[key],
+                                    "before_event": old.event, "after_event": new.event})
+                    break
+        return changes
+
+    def _view(self):
+        nodes, links = {}, []
+        for batch in self.batches.values():
+            for key, node in batch.nodes.items():
+                if key in nodes:
+                    node = Node(key, node.kind, node.label, nodes[key].data | node.data)
+                nodes[key] = node
+            links.extend(batch.links)
+        for check in self.checks.values():
+            nodes[check.id] = Node(check.id, "check", f"{check.purpose} check {check.index}",
+                                   {"matched": check.matched, "expect": check.expect, "check_index": check.index})
+            if check.destination in nodes:
+                links.append(Link(check.id, "reads", check.destination, check.event))
+        return nodes, links
+
+    def _contrast(self, check, nodes):
+        """Compare sibling readings only within one replay and expectation."""
+        target = nodes.get(check.destination) if check else None
+        if not target or target.kind != "observation" or check.matched is not False:
+            return []
+        batch = self.batches.get(check.event)
+        if not batch:
+            return []
+        values = {}
+        for node in batch.nodes.values():
+            if node.kind == "observation":
+                values.setdefault((node.data["object"], node.data["property"]), []).append(node)
+        result = []
+        left = target.data["object"]
+        for peer in self.checks.values():
+            right = nodes.get(peer.destination)
+            if (peer.event != check.event or peer.matched is not True or _encode(peer.expect) != _encode(check.expect)
+                    or not right or right.kind != "observation" or right.data["property"] != target.data["property"]
+                    or right.data["object"] == left):
+                continue
+            for (actor, prop), observations in values.items():
+                # Skip repeated readings of the same property at potentially different steps.
+                others = values.get((right.data["object"], prop), [])
+                if actor != left or prop == target.data["property"] or len(observations) != 1 or len(others) != 1:
+                    continue
+                a, b = observations[0], others[0]
+                if _encode(a.data["value"]) == _encode(b.data["value"]):
+                    continue
+                result.append({"event": check.event, "path": a.data["path"], "property": prop,
+                               "failing": {key: a.data[key] for key in ("object", "step", "value")},
+                               "passing": {key: b.data[key] for key in ("object", "step", "value")}})
+                if len(result) == 3:
+                    return result
+        return result
+
+    @staticmethod
+    def _walk(roots, links):
+        adjacent = {}
+        for link in links:
+            adjacent.setdefault(link.src, []).append((link.dst, link))
+            if link.reverse:
+                adjacent.setdefault(link.dst, []).append((link.src, link))
+        pending = [(0, 0, node) for node in roots]
+        heapq.heapify(pending)
+        distances = {node: (0, 0) for node in roots}
+        parents = {}
+        visited = set()
+        while pending and len(visited) < MAX_VISITED:
+            cost, depth, node = heapq.heappop(pending)
+            if node in visited or distances[node] != (cost, depth):
+                continue
+            visited.add(node)
+            if depth == MAX_DEPTH:
+                continue
+            for other, link in adjacent.get(node, []):
+                distance = (cost + link.cost, depth + 1)
+                if other not in distances or distance < distances[other]:
+                    distances[other] = distance
+                    parents[other] = (node, link)
+                    heapq.heappush(pending, (*distance, other))
+        return visited, distances, parents
+
+    def _seeds(self, nodes, check_index, event, path, owner, prop):
+        if check_index is not None:
+            found = self.checks.get(check_index)
+            return ([found.id], found) if found else ([], None)
+        if event is not None:
+            batch = self.batches.get(event)
+            return ([batch.root] if batch else []), None
+        if path is not None:
+            roots = [
+                node.id for node in nodes.values() if node.data.get("path") == path
+                and (owner is None or node.data.get("object") == owner)
+                and (prop is None or node.data.get("property") == prop)
+            ]
+            return roots[:12], None
+        failed = next((check for check in self.checks.values() if check.matched is False), None)
+        if failed is not None:
+            return [failed.id], failed
+        last = next(reversed(self.batches.values()), None)
+        return ([last.root] if last else []), None
+
+    def locate(self, *, check_index=None, event=None, path=None, owner=None, prop=None, limit=3):
+        nodes, links = self._view()
+        roots, check = self._seeds(nodes, check_index, event, path, owner, prop)
+        contrasts = self._contrast(check, nodes)
+        differences = {(row["path"], row["failing"]["object"], row["property"]) for row in contrasts}
+        visited, distances, parents = self._walk(roots, links)
+        paths = []
+        for key in visited:
+            location = nodes[key]
+            if location.kind not in CANDIDATE_KINDS:
+                continue
+            support, cursor, has_contrast = [], key, False
+            while cursor in parents:
+                previous, link = parents[cursor]
+                src, dst = nodes[link.src], nodes[link.dst]
+                s = nodes[previous].data
+                has_contrast |= (s.get("path"), s.get("object"), s.get("property")) in differences
+                support.append({"from": src.label, "relation": link.relation, "to": dst.label, "event": link.event})
+                cursor = previous
+            rank = distances[key][0] - (2 if has_contrast else 0)
+            paths.append((rank, key, {"kind": location.kind, **location.data,
+                                      "evidence_path": list(reversed(support))}))
+        result = {"revision": self.revision, "check_index": check.index if check else check_index,
+                  "matched": check.matched if check else None, "contrast": contrasts,
+                  "locations": [row for _, _, row in sorted(paths)[:limit]],
+                  "partial": len(visited) >= MAX_VISITED or any(b.partial for b in self.batches.values())}
+        if event is not None:
+            result.update(observation_id=event, observation_available=event in self.batches)
+        known_owners = {link.src for link in links if link.relation == "declared_at"}
+        for node in nodes.values():
+            data = node.data
+            if (node.kind == "state" and node.id not in known_owners
+                    and (data["path"], data["object"], data["property"]) in differences):
+                result["untraced_property"] = data
+                break
+        return result
+
+    def query(self, workspace, args, timeout):
+        unknown = args.keys() - {"check_index", "observation_id", "path", "object", "property", "limit"}
+        if unknown:
+            raise ValueError(f"Unexpected query fields: {sorted(unknown)}")
+        index, event, limit = args.get("check_index"), args.get("observation_id"), args.get("limit", 3)
+        if any(type(value) is not int or value < 0 for value in (index, event) if value is not None):
+            raise ValueError("check_index and observation_id require non-negative integers")
+        if type(limit) is not int or not 1 <= limit <= 4:
+            raise ValueError("limit must be from 1 to 4")
+        if any(not isinstance(args[k], str) for k in ("path", "object", "property") if k in args):
+            raise ValueError("path, object and property must be strings")
+        if "path" not in args and ("object" in args or "property" in args):
+            raise ValueError("object and property filters require a path")
+        if sum((index is not None, event is not None, "path" in args)) > 1:
+            raise ValueError("Use one query root: check_index, observation_id, or path")
+        scope = relative(workspace, args["path"]) if "path" in args else None
+        self.counts["queries"] += 1
+        result = self.locate(check_index=index, event=event, path=scope, owner=args.get("object"),
+                             prop=args.get("property"), limit=limit)
+        return _encode(result)
+
+    def focus(self, indices=(), *, historical=False):
+        if not indices:
+            indices = [check.index for check in self.checks.values() if check.matched is False]
+        result = {"revision": self.revision, "checks": []}
+        if historical:
+            result["historical"] = True
+        for index in indices[:2]:
+            found = self.locate(check_index=index, limit=2)
+            for row in found["locations"]:
+                row.pop("evidence_path")
+                if historical:
+                    row.pop("anchor", None)
+                    row.pop("version", None)
+            result["checks"].append(found)
+        return result
+
+    def export(self):
+        nodes, links = self._view()
+        origins = [{"event": b.event, "tool": b.tool, "source": b.kind, "observed_revision": b.revision,
+                    "depends_on": sorted(b.depends_on)} for b in self.batches.values()]
+        return {"schema": 1, "revision": self.revision, "origins": origins,
+                "nodes": [asdict(node) for node in nodes.values()], "links": [asdict(link) for link in links],
+                "checks": [asdict(check) for check in self.checks.values()]}

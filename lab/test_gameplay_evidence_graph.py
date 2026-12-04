@@ -1,0 +1,196 @@
+"""Verify typed ownership, gameplay observations and rollback of evidence."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+from tempfile import TemporaryDirectory
+import unittest
+
+from gameplay_agent.evidence_graph import EvidenceGraph, compact_arguments, request_key
+from gameplay_agent.graph_sources import EXTRACTORS
+from gameplay_agent.ownership import Ownership
+from gameplay_agent.workspace import Workspace
+from test_gameplay_godot import FIXTURE
+from test_gameplay_harness import action, report
+from test_gameplay_reflection import run_case
+
+
+DOORS = ("door_a", "door_b", "door_c")
+REPLAY = action("godot_replay", scene="res://world.tscn", steps=[
+    {"call": "take_key", "args": ["player"]},
+    *({"call": "use_door", "args": ["player", door]} for door in DOORS),
+    {"wait": 1},
+    *({"observe": field, "node": door} for field in ("is_open", "opens_on_use") for door in DOORS),
+])
+CHECKS = [
+    {**REPLAY, "purpose": purpose, "expect": expected, "select": f"/observations/{i}/value"}
+    for i, (purpose, expected) in enumerate([("target", True), ("regression", True), ("regression", False)])
+]
+TRACE_OWNER = action("trace_property", path="world.tscn", object="door_a", property="opens_on_use")
+
+
+def faulty_door(root):
+    project = root / "door"
+    shutil.copytree(FIXTURE, project)
+    scene = project / "world.tscn"
+    marker = '[node name="door_a" parent="." instance=ExtResource("2_gate")]'
+    scene.write_text(scene.read_text(encoding="utf-8").replace(marker, marker + "\nopens_on_use = false"),
+                     encoding="utf-8")
+    return project
+
+
+def replay_output(values):
+    rows = [{"step": i + 5, "node": step["node"], "property": step["observe"], "value": values[i]}
+            for i, step in enumerate(REPLAY["args"]["steps"][5:])]
+    return json.dumps({"observations": rows})
+
+
+class EvidenceGraphTests(unittest.TestCase):
+    def test_paired_runtime_evidence_prioritizes_the_instance_owner(self):
+        with TemporaryDirectory() as tmp:
+            project = faulty_door(Path(tmp))
+            ws, graph = Workspace(project), EvidenceGraph(EXTRACTORS)
+            graph.capture(ws, REPLAY, replay_output([False, True, False, False, True, False]), 1)
+            graph.bind_checks([{"check": spec, "matched": matched}
+                               for spec, matched in zip(CHECKS, (False, True, True), strict=True)],
+                              {request_key(REPLAY): 1})
+            query = graph.locate(check_index=0)
+            self.assertEqual(query["contrast"][0]["passing"]["object"], "door_b")
+            self.assertEqual(query["untraced_property"],
+                             {"path": "world.tscn", "object": "door_a", "property": "opens_on_use"})
+
+            data = Ownership().trace(ws, TRACE_OWNER["args"], 1)
+            graph.capture(ws, TRACE_OWNER, data, 2)
+            original = graph.locate(check_index=0)
+            self.assertNotIn("untraced_property", original)
+            owner = original["locations"][0]
+            self.assertEqual((owner["path"], owner["object"], owner["property"]),
+                             ("world.tscn", "door_a", "opens_on_use"))
+            self.assertTrue(owner["anchor"])
+            self.assertIn("guard_rule", {node["kind"] for node in graph.export()["nodes"]})
+            self.assertEqual([edge["event"] for edge in owner["evidence_path"]][-1], 2)
+            graph.capture(ws, action("inspect", path="project.godot"), "1: config_version=5", 3)
+
+            checkpoint = graph.checkpoint()
+            graph.invalidate("gate.gd")  # Includes the script behind the instance, not just the edited .tscn.
+            self.assertEqual([row["event"] for row in graph.export()["origins"]], [3])
+            self.assertEqual(graph.locate(check_index=0)["locations"], [])
+            graph.restore(checkpoint)
+            self.assertEqual(graph.locate(check_index=0), original)
+            graph.invalidate(None)
+            self.assertFalse(graph.export()["nodes"])
+
+    def test_unity_scene_identity_and_meta_invalidation(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            guid = "0123456789abcdef0123456789abcdef"
+            (root / "Door.prefab.meta").write_text(f"fileFormatVersion: 2\nguid: {guid}\n", encoding="utf-8")
+            (root / "Door.prefab").write_text("--- !u!114 &42\nMonoBehaviour:\n  openOnUse: 1\n",
+                                              encoding="utf-8")
+            (root / "Room.unity").write_text(
+                f"""--- !u!1001 &12
+PrefabInstance:
+  m_Modification:
+    m_Modifications:
+    - target: {{fileID: 42, guid: {guid}, type: 3}}
+      propertyPath: openOnUse
+      value: 0
+      objectReference: {{fileID: 0}}
+  m_SourcePrefab: {{fileID: 100100000, guid: {guid}, type: 3}}
+""", encoding="utf-8")
+            ws, graph = Workspace(root), EvidenceGraph(EXTRACTORS)
+            trace = action("trace_property", path="Room.unity", object="12", source_id="42", property="openOnUse")
+            graph.capture(ws, trace, Ownership().trace(ws, trace["args"], 1), 1)
+            result = json.loads(graph.query(ws, {"path": "Room.unity", "object": "12/42", "property": "openOnUse"}, 1))
+            self.assertEqual([row["path"] for row in result["locations"]], ["Room.unity", "Door.prefab"])
+            self.assertEqual(result["locations"][0]["layer"], "prefab_override")
+            graph.invalidate("Door.prefab.meta")
+            self.assertFalse(graph.export()["nodes"])
+
+    def test_blueprint_pin_selector_preserves_edge_direction(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            (path / "door.uasset").touch()
+            ws, graph = Workspace(path), EvidenceGraph(EXTRACTORS)
+            spec = action("bp_graph", path="door.uasset", graph="EventGraph")
+            graph.capture(ws, spec, json.dumps([{"id": "Use", "title": "Use door", "pins": [
+                ["then", "out", "", [{"node": "Timeline", "pin": "PlayFromStart"}]]]}]), 1)
+            graph.bind_checks([{"check": {**spec, "purpose": "target", "expect": "Play",
+                                         "select": "/0/pins/0/3/0/pin"}, "matched": False}],
+                              {request_key(spec): 1})
+            result = graph.locate(check_index=0)
+            pin = result["locations"][0]
+            self.assertEqual((pin["object"], pin["pin"], pin["direction"]), ("Timeline", "PlayFromStart", "in"))
+            self.assertEqual(result["locations"][1]["evidence_path"][-1],
+                             {"from": "Use.then", "relation": "wired_to", "to": "Timeline.PlayFromStart", "event": 1})
+
+    def test_handoff_shares_replay_arguments_without_changing_checks(self):
+        plan = {"checks": CHECKS, "probes": []}
+        compact, saved = compact_arguments({"diagnosis": plan})
+        self.assertGreater(saved, 0)
+        self.assertEqual(len(compact["diagnosis"]["tool_requests"]), 1)
+        self.assertEqual(compact["diagnosis"]["checks"][2]["args_ref"], 0)
+        self.assertEqual(plan["checks"], CHECKS)
+        self.assertIn("args", plan["checks"][2])
+
+    def test_history_replaces_old_payload_and_resolves_only_active_observations(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            (path / "script.gd").touch()
+            ws, graph = Workspace(path), EvidenceGraph(EXTRACTORS)
+            output = "1: " + ("a" * 3000)
+            graph.capture(ws, action("read", path="script.gd"), output, 1)
+            feedback = {"ok": True, "output": output, "evidence_event": 1, "observed_revision": 0}
+            history = [{"role": "assistant", "content": "{}"}, {"role": "user", "content": json.dumps(feedback)}] * 2
+            history = [row.copy() for row in history]
+            graph.compact_history(history)
+            compact = json.loads(history[1]["content"])
+            self.assertEqual((compact["evidence_event"], compact["observed_revision"]), (1, 0))
+            self.assertGreater(graph.counts["compacted_result_chars"], 2000)
+            self.assertEqual(json.loads(history[-1]["content"])["output"], output)
+            self.assertTrue(graph.locate(event=1)["observation_available"])
+            graph.invalidate("script.gd")
+            self.assertFalse(graph.locate(event=1)["observation_available"])
+
+    @unittest.skipUnless(os.getenv("GAMEPLAY_TEST_LINUX_GODOT"), "set GAMEPLAY_TEST_LINUX_GODOT in Linux or WSL")
+    def test_native_repair_uses_the_restored_graph_and_edit_anchor(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = faulty_door(root)
+            prompt = root / "task.txt"
+            prompt.write_text("Restore A with the key. Keep B opening and C locked.", encoding="utf-8")
+            diagnosis = report(hypotheses=["rule", "instance"], probes=[], checks=CHECKS)
+            broad = action("edit", path="gate.gd", old="if has_key and opens_on_use:", new="if has_key:")
+
+            def use_returned_anchor(request):
+                feedback, _ = json.JSONDecoder().raw_decode(request["messages"][-1]["content"])
+                locations = json.loads(feedback["output"])
+                selected = locations["locations"][0]
+                self.assertEqual(locations["revision"], 0)
+                self.assertEqual(selected["path"], "world.tscn")
+                return action("set_observed_value", path=selected["path"], anchor=selected["anchor"], value="true")
+
+            turns = [TRACE_OWNER, diagnosis, broad, report(summary="Overbroad repair"),
+                     action("query_evidence", check_index=0), use_returned_anchor,
+                     report(summary="Repaired the current instance owner"), report(revise=False)]
+            audit, usage, requests = run_case(project, prompt, root / "run", "evidence", turns,
+                                              "--godot-bin", os.environ["GAMEPLAY_TEST_LINUX_GODOT"],
+                                              "--max-native-calls", "3", "--timeout", "120")
+            attempt = audit["reflection"]["attempts"][0]
+            self.assertTrue(attempt["rolled_back"])
+            self.assertEqual((attempt["tested_evidence_revision"], attempt["retained_evidence_revision"]), (1, 0))
+            self.assertEqual(attempt["measured_changes"][0]["object"], "door_c")
+            self.assertEqual((attempt["measured_changes"][0]["property"], attempt["measured_changes"][0]["before"],
+                              attempt["measured_changes"][0]["after"]), ("is_open", False, True))
+            handoff, _ = json.JSONDecoder().raw_decode(requests[4]["messages"][1]["content"])
+            self.assertEqual(handoff["handoff"]["reflection_subgoal"]["rejected_evidence"]["revision"], 1)
+            self.assertEqual(handoff["handoff"]["current_evidence"]["revision"], 0)
+            self.assertEqual(handoff["handoff"]["current_evidence"]["checks"][0]["check_index"], 0)
+            self.assertEqual([row["matched"] for row in audit["after"]], [True, True, True])
+            self.assertEqual(usage["native_calls"], 3)
+            self.assertEqual(usage["evidence_graph"]["restores"], 1)
+            self.assertEqual(usage["evidence_graph"]["queries"], 1)
+            final = json.loads((root / "run/evidence_graph.json").read_text(encoding="utf-8"))
+            self.assertEqual(final["revision"], 2)
+            self.assertNotIn(1, {origin["observed_revision"] for origin in final["origins"]})

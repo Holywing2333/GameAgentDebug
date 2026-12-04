@@ -50,12 +50,12 @@ class Ownership:
             record["anchor"] = anchor
         return record
 
-    def godot(self, ws, path, node, prop, seen, rows, notes):
+    def godot(self, ws, path, node, prop, seen, rows, notes, load):
         if (path, node) in seen or len(seen) >= 16:
             notes.append("Scene inheritance cycle or depth limit")
             return
         seen.add((path, node))
-        source = self.source(ws, path)
+        source = load(path)
         resources, sections = {}, {}
         current = None
         for i, line in enumerate(source.lines):
@@ -97,7 +97,7 @@ class Ownership:
                     script = binding[1]
             script_path = resource(script)
             if script_path and script_path.endswith(".gd"):
-                script_source = self.source(ws, script_path)
+                script_source = load(script_path)
                 for i, line in enumerate(script_source.lines):
                     match = re.fullmatch(rf"(?:@export\w*(?:\([^\n]*\))?\s+)?var\s+{re.escape(prop)}"
                                          rf"(?:\s*:\s*\w+)?\s*:?=\s*(?P<value>{SCALAR.pattern})\s*(?:#.*)?", line)
@@ -113,17 +113,17 @@ class Ownership:
             parent_path = resource(ref)
             if parent_path and parent_path.endswith(".tscn"):
                 nested = "." if node == name else node if name == "." else node[len(name)+1:]
-                self.godot(ws, parent_path, nested, prop, seen, rows, notes)
+                self.godot(ws, parent_path, nested, prop, seen, rows, notes, load)
             else:
                 notes.append("Instanced scene is not an external text scene")
             break
 
-    def unity(self, ws, path, object_id, prop, target, rows, notes, seen):
+    def unity(self, ws, path, object_id, prop, target, rows, notes, seen, load):
         if (path, object_id) in seen or len(seen) >= 12:
             notes.append("Prefab cycle or depth limit")
             return
         seen.add((path, object_id))
-        source = self.source(ws, path)
+        source = load(path)
         docs = [(m[1], m[2], i) for i, line in enumerate(source.lines) if (m := UNITY_DOC.match(line))]
         doc = next((i for i, (_, key, _) in enumerate(docs) if key == object_id), None)
         if doc is None:
@@ -170,7 +170,7 @@ class Ownership:
             hits = ws.run("search", {"query": "guid: " + guid, "pattern": "*.meta", "limit": 10}, writable=False)
             refs = re.findall(r"^(.+\.prefab)\.meta:\d+: guid: " + guid + r"\s*$", hits, flags=re.M)
             if len(refs) == 1:
-                self.unity(ws, refs[0], key, prop, None, rows, notes, seen)
+                self.unity(ws, refs[0], key, prop, None, rows, notes, seen, load)
             else:
                 notes.append("Source prefab unresolved for GUID " + guid + " fileID " + key)
 
@@ -180,14 +180,21 @@ class Ownership:
             raise ValueError("Supply a serialized property name")
         if not isinstance(owner, str) or not owner or len(owner) > 512:
             raise ValueError("Supply a Godot node path or a Unity local fileID string")
-        rows, notes = [], []
+        rows, notes, sources = [], [], {}
+
+        def load(relative):
+            source = self.source(ws, relative)
+            sources[source.path] = source.version
+            return source
+
         if path.endswith(".tscn"):
-            self.godot(ws, path, owner, prop, set(), rows, notes)
+            self.godot(ws, path, owner, prop, set(), rows, notes, load)
         elif path.endswith((".unity", ".prefab", ".asset")):
-            self.unity(ws, path, owner, prop, args.get("source_id"), rows, notes, set())
+            self.unity(ws, path, owner, prop, args.get("source_id"), rows, notes, set(), load)
         else:
             raise ValueError("Trace supports Godot text scenes and Unity text serialization")
-        return json.dumps({"declarations": rows, "notes": notes}, ensure_ascii=False, separators=(",", ":"))
+        return json.dumps({"declarations": rows, "notes": notes, "sources": sources},
+                          ensure_ascii=False, separators=(",", ":"))
 
     def edit(self, ws, args, timeout):
         """Check the observed version before replacing exactly one scalar and reading it back."""

@@ -17,6 +17,7 @@ from uuid import uuid4
 
 from gameplay_agent import __version__
 from gameplay_agent.benchmarks import NoEditsError, prepare, prepare_project, finalize
+from gameplay_agent.evidence_graph import DESCRIPTION as GRAPH_DESCRIPTION, EvidenceGraph
 from gameplay_agent.harness import BudgetExceeded, Harness, Limits, Modules, Tool
 from gameplay_agent.ownership import Ownership
 from gameplay_agent.providers import create_provider, ProviderError
@@ -77,6 +78,9 @@ def parser():
     p.add_argument("--probe-policy", default="adaptive", help="adaptive, fixed, off or a registered plugin policy")
     p.add_argument("--reflection-policy", default="evidence",
                    help="evidence, linear (v0.1 repair loop) or a registered reflection policy")
+    p.add_argument("--no-evidence-graph", action="store_true", help="Disable evidence indexing and retrieval")
+    p.add_argument("--graph-exclude-source", action="append", default=[],
+                   help="Leave one evidence source out of the graph while keeping its tool enabled")
     p.add_argument("--max-probes", type=int, default=3)
     p.add_argument("--max-calls", type=int, default=48)
     p.add_argument("--max-revisions", type=int, default=1)
@@ -114,6 +118,15 @@ def assemble(args, run):
         sys.modules[spec.name] = module
         spec.loader.exec_module(module)
         module.register(modules)
+    sources = {extractor.kind for extractor in modules.graph_extractors.values()}
+    missing = set(args.graph_exclude_source) - sources
+    if missing:
+        raise ValueError(f"Unknown graph source(s): {sorted(missing)}. Available: {sorted(sources)}")
+    if not args.no_evidence_graph:
+        enabled = {name: extractor for name, extractor in modules.graph_extractors.items()
+                   if extractor.kind not in args.graph_exclude_source}
+        modules.graph = EvidenceGraph(enabled)
+        modules.tools["query_evidence"] = Tool(GRAPH_DESCRIPTION, False, modules.graph.query)
     if args.probe_policy not in modules.policies:
         raise ValueError(f"Unknown probe policy {args.probe_policy!r}. Available: {', '.join(modules.policies)}")
     if args.reflection_policy not in modules.reflection_policies:
@@ -142,6 +155,7 @@ def run_cell(args):
                "dry_run": args.dry_run, **provider.metadata, "single": args.single,
                "review": not args.no_review, "probe_policy": args.probe_policy,
                "reflection_policy": args.reflection_policy,
+               "evidence_graph": not args.no_evidence_graph, "graph_excluded_sources": args.graph_exclude_source,
                "ownership": not args.no_ownership, "disabled_tools": args.disable_tool,
                "host": {"system": platform.system(), "release": platform.release(), "python": platform.python_version()},
                "godot_image": args.godot_image, "ue_root": str(args.ue_root) if args.ue_root else None,
@@ -161,6 +175,8 @@ def run_cell(args):
         receipt["agent_git"] = git_provenance(lab.parent, receipt["agent_files"])
         receipt["plugins"] = [{"path": str(f.resolve()), "sha256": digest(f)} for f in args.plugin]
         modules = assemble(args, run)
+        if modules.graph is not None:
+            receipt["graph_extractors"] = {name: extractor.kind for name, extractor in modules.graph.extractors.items()}
         if args.benchmark == "project":
             task = prepare_project(args.source, run, args.task_prompt, args.engine)
         else:
@@ -195,6 +211,8 @@ def run_cell(args):
         save_json(record, receipt)
         state = harness.execute()
         save_json(run / "diagnosis_and_repair.json", state)
+        if harness.graph is not None:
+            save_json(run / "evidence_graph.json", harness.graph.export())
         generation_usage = harness.usage()
         candidate = finalize(task)
         bundle = Path(task.metadata.get("candidate_bundle", candidate))

@@ -218,4 +218,5 @@ class Ownership:
             'These are serialized values; verify live behavior separately.', False, self.trace)
         modules.tools["set_observed_value"] = Tool(
             "args {path,anchor,value}. Set the exact scalar owner from trace_property. Copy its path and anchor, "
-            "supply value as serialized text. Stale observations require a new trace.", True, self.edit)
+            "supply value as serialized text. Stale observations require a new trace.",
+            True, self.edit, single_destination=True)

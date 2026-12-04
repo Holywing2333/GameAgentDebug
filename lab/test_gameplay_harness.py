@@ -89,7 +89,8 @@ class ProtocolTest(unittest.TestCase):
                           report(summary="Corrected the instance"), report(revise=False, summary="Verified readback")])
             run = root / "experiment"
             with scripted_gateway(turns) as (route, requests):
-                args = ["swe-game", "--source", str(package), "--out", str(run), "--max-calls", "16", *route]
+                args = ["swe-game", "--source", str(package), "--out", str(run), "--max-calls", "16",
+                        "--reflection-policy", "linear", *route]
                 with redirect_stdout(io.StringIO()):
                     self.assertEqual(main(args), 0)
             saved = json.loads((run / "experiment.json").read_text(encoding="utf-8"))

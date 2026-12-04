@@ -319,3 +319,54 @@ class Workspace:
                     archive.write(file, file.relative_to(src).as_posix())
 
         return self._save(dest, write_archive)
+
+
+class WriteJournal:
+    """Preserve the inputs of single-destination writes in one repair attempt."""
+
+    def __init__(self, workspace, backups):
+        self.workspace = workspace
+        self.backups = backups
+        self.files = {}
+        self.created_parents = set()
+        self.can_restore = backups is not None
+
+    @property
+    def paths(self):
+        return [path.relative_to(self.workspace.root).as_posix() for path in self.files]
+
+    def record(self, path, *, single_destination):
+        dest = self.workspace.path(path, writing=True)
+        if dest.is_dir():
+            raise WorkspaceError("A write destination must be a file")
+        # The destination is declared by the tool. If an extension can write
+        # elsewhere, a partial restore would leave an unverified candidate.
+        self.can_restore = self.can_restore and single_destination
+        if dest in self.files:
+            return
+        saved = None
+        if self.can_restore:
+            if dest.is_file():
+                saved = self.backups / str(len(self.files))
+                shutil.copy2(dest, saved)
+            for parent in dest.parents:
+                if parent.exists():
+                    break
+                self.created_parents.add(parent)
+        self.files[dest] = saved
+
+    def restore(self):
+        if not self.can_restore:
+            raise WorkspaceError("The write journal cannot restore this attempt")
+        # Recheck all destinations before touching the workspace. Backups and
+        # candidate live in the same run, so each replacement is atomic.
+        for path in self.paths:
+            self.workspace.path(path, writing=True)
+        for dest, saved in self.files.items():
+            if saved is None:
+                dest.unlink(missing_ok=True)
+            else:
+                saved.replace(dest)
+        for parent in sorted(self.created_parents, key=lambda path: len(path.parts), reverse=True):
+            if parent.is_dir() and not any(parent.iterdir()):
+                parent.rmdir()

@@ -2,6 +2,8 @@
 
 本项目用外层 harness 协调定位、修复、复核三个角色。它在可见工程副本中定位玩法缺陷，复做同一组目标和回归检查，然后按 SWE-Game、CEGame-Bench 或 CraftBench-UE 的原版契约交付候选。Qwen、DeepSeek、GPT 和兼容网关共用一套角色与工具协议。
 
+v0.2 默认由实测结果选择复修子目标。引入玩法回归的可逆写入会恢复到上一候选，下一轮依据具体失败检查复修。同一候选的多条断言可共享一次重放。用 `--reflection-policy linear` 对照原有线性复核顺序。
+
 - [系统架构、创新点与扩展接口](docs/gameplay-agent-architecture.md)
 - [三基准分段实验运行手册](lab/三基准分段实验运行手册.md#7-自研多智能体-agent-的接入与消融)
 - [生成入口](lab/run_gameplay_agent.py) · [同题评分对照](lab/gameplay_agent_results.py)
@@ -15,7 +17,7 @@ python -B lab/run_gameplay_agent.py project --source lab/door/godot --task-promp
 python -B -m unittest discover -s lab -p "test_gameplay*.py"
 ~~~
 
-测试通过本地 HTTP 夹具验证模型传输协议与角色协作。原生测试按环境启用。Windows 把 `GAMEPLAY_TEST_GODOT` 指向本地 Godot 可执行文件。Linux 或 WSL 把 `GAMEPLAY_TEST_LINUX_GODOT` 指向支持无头运行的 Godot ELF，并在支持无特权用户命名空间的主机上重跑测试。
+测试通过本地 HTTP 夹具验证模型传输协议、角色协作和反思路由。原生测试按环境启用。Windows 把 `GAMEPLAY_TEST_GODOT` 指向本地 Godot 可执行文件。Linux 或 WSL 把 `GAMEPLAY_TEST_LINUX_GODOT` 指向支持无头运行的 Godot ELF，并在支持无特权用户命名空间的主机上重跑测试。反思配对用例为 `test_gameplay_reflection.py`。
 
 ## 运行自己的任务
 

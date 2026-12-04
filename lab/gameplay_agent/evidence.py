@@ -1,10 +1,11 @@
 """Pick read-only observations that separate proposed causes, then repeat frozen checks."""
 
 import json
+import math
 
 
 def _scalar(value):
-    return value is None or type(value) in (bool, str, int, float)
+    return value is None or type(value) in (bool, str, int) or (type(value) is float and math.isfinite(value))
 
 
 def _signature(value):
@@ -29,7 +30,10 @@ def _matches(spec, values, ok, output):
         return None
     if "select" in spec:
         try:
-            selected = _signature(_read_pointer(output, spec["select"]))
+            value = _read_pointer(output, spec["select"])
+            if not _scalar(value):
+                return None
+            selected = _signature(value)
         except (ValueError, KeyError, IndexError, TypeError):
             return None
         return {_signature(value) for value in values if _signature(value) == selected}
@@ -110,11 +114,20 @@ def probe(plan, policy, limit, observe):
     return {"remaining": remaining, "trace": trace}
 
 
-def check(specs, observe):
-    """Keep an unavailable reading distinct from a measured mismatch."""
+def check(specs, observe, *, share_observations=False):
+    """Evaluate frozen assertions against one candidate checkpoint."""
     results = []
+    observations = {}
     for spec in specs:
-        ok, output = observe(spec)
+        if share_observations:
+            # Several properties can be asserted on the same replay. The cache
+            # belongs to this batch, so no observation crosses a repair boundary.
+            key = (spec["tool"], json.dumps(spec["args"], sort_keys=True))
+            if key not in observations:
+                observations[key] = observe(spec)
+            ok, output = observations[key]
+        else:
+            ok, output = observe(spec)
         hits = _matches(spec, [spec["expect"]], ok, output)
         results.append({"check": spec, "matched": bool(hits) if hits is not None else None,
                         "observation": _excerpt(output, [spec["expect"]])})

@@ -75,6 +75,8 @@ def parser():
     p.add_argument("--single", action="store_true", help="One role with shared conversation across stages")
     p.add_argument("--no-review", action="store_true")
     p.add_argument("--probe-policy", default="adaptive", help="adaptive, fixed, off or a registered plugin policy")
+    p.add_argument("--reflection-policy", default="evidence",
+                   help="evidence, linear (v0.1 repair loop) or a registered reflection policy")
     p.add_argument("--max-probes", type=int, default=3)
     p.add_argument("--max-calls", type=int, default=48)
     p.add_argument("--max-revisions", type=int, default=1)
@@ -114,6 +116,9 @@ def assemble(args, run):
         module.register(modules)
     if args.probe_policy not in modules.policies:
         raise ValueError(f"Unknown probe policy {args.probe_policy!r}. Available: {', '.join(modules.policies)}")
+    if args.reflection_policy not in modules.reflection_policies:
+        raise ValueError(f"Unknown reflection policy {args.reflection_policy!r}. "
+                         f"Available: {', '.join(modules.reflection_policies)}")
     unknown = set(args.disable_tool) - BUILTIN_TOOLS - modules.tools.keys()
     if unknown:
         raise ValueError(f"Unknown tool(s) to disable: {sorted(unknown)}")
@@ -136,6 +141,7 @@ def run_cell(args):
                "source": str(args.source.resolve()), "started_utc": stamp, "repeat": args.repeat,
                "dry_run": args.dry_run, **provider.metadata, "single": args.single,
                "review": not args.no_review, "probe_policy": args.probe_policy,
+               "reflection_policy": args.reflection_policy,
                "ownership": not args.no_ownership, "disabled_tools": args.disable_tool,
                "host": {"system": platform.system(), "release": platform.release(), "python": platform.python_version()},
                "godot_image": args.godot_image, "ue_root": str(args.ue_root) if args.ue_root else None,
@@ -183,7 +189,8 @@ def run_cell(args):
             provider = replace(provider, api_key=getpass(f"{provider.key_env} ({provider.base_url}): "))
         workspace = Workspace(task.workspace, can_write=task.writable)
         harness = Harness(task, workspace, provider, modules, limits, run, single=args.single,
-                          review=not args.no_review, policy=args.probe_policy)
+                          review=not args.no_review, policy=args.probe_policy,
+                          reflection_policy=args.reflection_policy)
         receipt["status"] = "generating"
         save_json(record, receipt)
         state = harness.execute()

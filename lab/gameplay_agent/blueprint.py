@@ -118,4 +118,5 @@ class Blueprint:
             "args {path, patch:{graph,add_nodes:[{id,function}],remove_links:[...],add_links:[...]}}. "
             "Links use from_node/from_pin/to_node/to_pin. Engine function example /Script/Engine.Class:Function. "
             "Reopens the saved asset to verify edges.", True,
-            lambda workspace, args, timeout: self.invoke(workspace, args, timeout, edit=True), native=True)
+            lambda workspace, args, timeout: self.invoke(workspace, args, timeout, edit=True),
+            native=True, single_destination=True)

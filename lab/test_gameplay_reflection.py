@@ -1,0 +1,172 @@
+"""Compare the repair paths under the same check and model-call allowances."""
+
+from contextlib import redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+from tempfile import TemporaryDirectory
+import unittest
+
+from gameplay_agent.reflection import route_by_evidence
+from gameplay_agent.workspace import Workspace, WorkspaceError, WriteJournal
+from run_gameplay_agent import main
+from test_gameplay_godot import FIXTURE
+from test_gameplay_harness import action, report, scripted_gateway
+
+
+def run_case(project, prompt, run, policy, turns, *options):
+    with scripted_gateway(turns) as (provider, requests), redirect_stdout(io.StringIO()):
+        status = main(["project", "--source", str(project), "--task-prompt", str(prompt), "--out", str(run),
+                       "--reflection-policy", policy, "--max-calls", "16", *options, *provider])
+    if status:
+        raise AssertionError((run / "experiment.json").read_text(encoding="utf-8"))
+    audit, usage = (json.loads((run / name).read_text(encoding="utf-8"))
+                    for name in ("diagnosis_and_repair.json", "usage.json"))
+    return audit, usage, requests
+
+
+class ReflectionTests(unittest.TestCase):
+    def test_unknown_measurement_is_not_a_regression_or_a_pass(self):
+        previous = [{"matched": True, "check": {"purpose": "regression"}}]
+        current = [{**previous[0], "matched": None}]
+        result = route_by_evidence(previous, current)
+        self.assertEqual(result.name, "inspect_unmeasured_checks")
+        self.assertFalse(result.restore or result.defer_review)
+
+    def test_review_receives_the_restored_candidate_when_the_revision_budget_ends(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            project.mkdir()
+            (project / "guard.txt").write_text("lock=enabled\n", encoding="utf-8")
+            prompt = root / "task.txt"
+            prompt.write_text("Preserve the lock.", encoding="utf-8")
+            plan = report(hypotheses=["rules"], probes=[], checks=[
+                {**action("read", path="guard.txt"), "purpose": "regression", "expect": "lock=enabled"},
+            ])
+            turns = [plan, action("edit", path="guard.txt", old="enabled", new="disabled"),
+                     report(summary="Overbroad candidate"), report(summary="Original lock preserved", revise=False)]
+            audit, usage, requests = run_case(project, prompt, root / "run", "evidence", turns, "--max-revisions", "0")
+            self.assertIsNone(audit["reflection"]["selected_revision"])
+            self.assertTrue(audit["after"][0]["matched"])
+            self.assertFalse(audit["reflection"]["attempts"][0]["review_deferred"])
+            self.assertEqual(usage["reflection"]["rollbacks"], 1)
+            handoff, _ = json.JSONDecoder().raw_decode(requests[-1]["messages"][1]["content"])
+            self.assertTrue(handoff["handoff"]["after"][0]["matched"])
+            self.assertEqual((root / "run/workspace/guard.txt").read_text(encoding="utf-8"), "lock=enabled\n")
+
+    def test_journal_restores_binary_and_removes_only_new_paths(self):
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            project, copies = base / "project", base / "copies"
+            (project / "Content").mkdir(parents=True)
+            copies.mkdir()
+            asset = project / "Content/widget.uasset"
+            asset.write_bytes(b"\x00serialized-original")
+            journal = WriteJournal(Workspace(project), copies)
+            journal.record("Content/widget.uasset", single_destination=True)
+            asset.write_bytes(b"\x00changed")
+            journal.record("Content/widget.uasset", single_destination=True)
+            journal.record("Content/new/note.txt", single_destination=True)
+            new = project / "Content/new/note.txt"
+            new.parent.mkdir()
+            new.write_bytes(b"temporary")
+            journal.restore()
+            self.assertEqual(asset.read_bytes(), b"\x00serialized-original")
+            self.assertTrue((project / "Content").is_dir())
+            self.assertFalse(new.parent.exists())
+
+    def test_journal_does_not_partially_restore_an_extension(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "copies").mkdir()
+            journal = WriteJournal(Workspace(root), root / "copies")
+            journal.record("generated.asset", single_destination=False)
+            self.assertFalse(journal.can_restore)
+            with self.assertRaises(WorkspaceError):
+                journal.restore()
+
+    def test_regression_can_backtrack_and_skip_intermediate_review(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            project.mkdir()
+            (project / "rules.txt").write_text("A=closed\nB=open\n", encoding="utf-8")
+            prompt = root / "task.txt"
+            prompt.write_text("Open A without closing B.", encoding="utf-8")
+            read = action("read", path="rules.txt")
+            plan = report(hypotheses=["instance"], probes=[], checks=[
+                {**read, "purpose": "target", "expect": "A=open"},
+                {**read, "purpose": "regression", "expect": "B=open"},
+            ])
+            first = [plan, action("edit", path="rules.txt", old="A=closed\nB=open", new="A=open\nB=closed"),
+                     report(summary="First attempt")]
+            last = [report(summary="Second attempt"), report(revise=False)]
+            legacy = [*first, report(revise=True),
+                      action("edit", path="rules.txt", old="B=closed", new="B=open"), *last]
+            guarded = [*first, action("edit", path="rules.txt", old="A=closed", new="A=open"), *last]
+            _, linear, _ = run_case(project, prompt, root / "linear", "linear", legacy)
+            audit, evidence, requests = run_case(project, prompt, root / "evidence", "evidence", guarded)
+            self.assertEqual(audit["reflection"]["selected_revision"], 1)
+            rolled_back = audit["reflection"]["attempts"][0]
+            self.assertTrue(rolled_back["rolled_back"] and rolled_back["review_deferred"])
+            self.assertEqual(rolled_back["check_matches"], [True, False])
+            self.assertEqual(rolled_back["focus_check_indices"], [1])
+            followup, _ = json.JSONDecoder().raw_decode(requests[3]["messages"][1]["content"])
+            focus = followup["handoff"]["reflection_subgoal"]
+            self.assertTrue(focus["attempt_rolled_back"])
+            self.assertEqual(focus["focus"][0]["purpose"], "regression")
+            self.assertEqual(focus["focus"][0]["check_index"], 1)
+            self.assertNotIn("args", followup["handoff"]["before"][0])
+            self.assertEqual([row["matched"] for row in audit["after"]], [True, True])
+            self.assertEqual((linear["calls"], evidence["calls"]), (7, 6))
+            self.assertEqual(evidence["reflection"]["shared_check_reads"], 3)
+            self.assertEqual((root / "evidence/workspace/rules.txt").read_bytes(),
+                             (root / "linear/workspace/rules.txt").read_bytes())
+            self.assertEqual((project / "rules.txt").read_text(encoding="utf-8"), "A=closed\nB=open\n")
+
+    @unittest.skipUnless(os.getenv("GAMEPLAY_TEST_LINUX_GODOT"), "set GAMEPLAY_TEST_LINUX_GODOT in Linux or WSL")
+    def test_native_pair_saves_replays_and_keeps_the_same_candidate(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "door"
+            shutil.copytree(FIXTURE, project)
+            scene = project / "world.tscn"
+            anchor = '[node name="door_a" parent="." instance=ExtResource("2_gate")]'
+            scene.write_text(scene.read_text(encoding="utf-8").replace(anchor, anchor + "\nopens_on_use = false"),
+                             encoding="utf-8")
+            prompt = root / "task.txt"
+            prompt.write_text("Open A with the key. B must still open, and C must stay locked.", encoding="utf-8")
+            doors = ["door_a", "door_b", "door_c"]
+            replay = action("godot_replay", scene="res://world.tscn", steps=[
+                {"call": "take_key", "args": ["player"]},
+                *({"call": "use_door", "args": ["player", d]} for d in doors),
+                {"wait": 1}, *({"observe": "is_open", "node": d} for d in doors),
+            ])
+            plan = report(hypotheses=["shared rule", "instance override"], probes=[], checks=[
+                {**replay, "purpose": purpose, "expect": expected, "select": f"/observations/{i}/value"}
+                for i, (purpose, expected) in enumerate([("target", True), ("regression", True), ("regression", False)])
+            ])
+            broad = action("edit", path="gate.gd", old="if has_key and opens_on_use:", new="if has_key:")
+            undo = action("edit", path="gate.gd", old="if has_key:", new="if has_key and opens_on_use:")
+            local = action("edit", path="world.tscn", old=anchor + "\nopens_on_use = false",
+                           new=anchor + "\nopens_on_use = true")
+            first = [plan, broad, report(summary="Remove the open-on-use restriction")]
+            last = [local, report(summary="Restore the intended instance behavior"), report(revise=False)]
+            options = ["--godot-bin", os.environ["GAMEPLAY_TEST_LINUX_GODOT"], "--timeout", "240",
+                       "--max-native-calls", "9"]
+            linear, flat_usage, _ = run_case(project, prompt, root / "linear", "linear",
+                                             [*first, report(revise=True), undo, *last], *options)
+            active, evidence_usage, _ = run_case(project, prompt, root / "evidence", "evidence",
+                                                 [*first, *last], *options)
+            self.assertEqual([row["matched"] for row in active["before"]], [False, True, True])
+            self.assertEqual([row["matched"] for row in active["after"]], [True, True, True])
+            self.assertEqual(active["after"], linear["after"])
+            self.assertEqual(active["reflection"]["attempts"][0]["check_matches"], [True, True, False])
+            self.assertEqual((flat_usage["native_calls"], evidence_usage["native_calls"]), (9, 3))
+            self.assertEqual((flat_usage["calls"], evidence_usage["calls"]), (8, 6))
+            for name in ("gate.gd", "world.tscn"):
+                self.assertEqual((root / "linear/workspace" / name).read_bytes(),
+                                 (root / "evidence/workspace" / name).read_bytes())

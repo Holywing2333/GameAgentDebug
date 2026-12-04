@@ -3,12 +3,14 @@
 from dataclasses import dataclass, field
 import hashlib
 import json
-import os
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
 from tempfile import TemporaryDirectory
+
+from .project import prepare_project
+from .staging import copy_tree as _copy_tree, relative_path as _relative, tree as _tree
 
 
 class NoEditsError(ValueError):
@@ -21,52 +23,6 @@ def _json(path):
 
 def _optional(path):
     return _json(path) if path.is_file() else {}
-
-
-def _relative(value, *, allow_root=False):
-    raw = str(value).replace("\\", "/")
-    path = PurePosixPath(raw)
-    if (not raw or path.is_absolute() or PureWindowsPath(raw).drive or ".." in path.parts
-            or ":" in raw or (not path.parts and not allow_root)):
-        raise ValueError(f"Expected a relative project path: {value!r}")
-    return path.as_posix()
-
-
-def _link(path):
-    return path.is_symlink() or bool(getattr(path.lstat(), "st_reparse_tag", 0))
-
-
-def _tree(root, *, omit=()):
-    """Reject links instead of following them; preserve empty project directories."""
-    if not root.is_dir() or _link(root):
-        raise ValueError(f"Missing or linked input directory: {root}")
-
-    def raise_error(error):
-        raise error
-
-    for parent, dirs, files in os.walk(root, onerror=raise_error):
-        parent = Path(parent)
-        dirs[:] = sorted(d for d in dirs if (parent / d).relative_to(root).as_posix() not in omit)
-        for name in [*dirs, *sorted(files)]:
-            entry = parent / name
-            rel = entry.relative_to(root)
-            if rel.as_posix() in omit:
-                continue
-            if _link(entry) or not (entry.is_dir() or entry.is_file()):
-                raise ValueError(f"Unsupported link or special file in candidate material: {rel}")
-            yield rel, entry
-
-
-def _copy_tree(source, dest, omit=()):
-    if dest.resolve().is_relative_to(source.resolve()):
-        raise ValueError("Output must be outside the source tree")
-    dest.mkdir(parents=True, exist_ok=False)
-    for rel, entry in _tree(source, omit=omit):
-        target = dest / rel
-        if entry.is_dir():
-            target.mkdir()
-        else:
-            shutil.copy2(entry, target)
 
 
 @dataclass
@@ -271,32 +227,6 @@ def prepare(benchmark: str, source: Path, run: Path, *, sample: Path | None = No
     if benchmark == "craftbench-ue":
         return _craft(source, run)
     raise ValueError(f"Unknown benchmark: {benchmark}")
-
-
-def prepare_project(source, run, prompt_file, engine=None):
-    source = source.resolve(strict=True)
-    workspace = run / "workspace"
-    omit = {".git", ".hg", ".svn", ".godot", "Library", "Temp", "DerivedDataCache",
-            "Intermediate", "Saved", "Binaries", "node_modules", "__pycache__", ".env"}
-    prompt = prompt_file.read_text(encoding="utf-8-sig")
-    if not prompt.strip():
-        raise ValueError("The gameplay task prompt is empty")
-    _copy_tree(source, workspace, omit)
-    if not engine:
-        if (workspace / "project.godot").is_file():
-            engine = "godot"
-        elif (workspace / "ProjectSettings").is_dir():
-            engine = "unity"
-        elif list(workspace.glob("*.uproject")):
-            engine = "unreal"
-        elif list(workspace.glob("*.project.json")):
-            engine = "roblox"
-        elif (workspace / "game.project").is_file():
-            engine = "defold"
-        else:
-            engine = "generic"
-    return Task("project", workspace, prompt, engine, source.name,
-                {"project_source": str(source), "prompt": str(prompt_file.resolve()), "scene": "developer"})
 
 
 def _collect_swe(task, out):

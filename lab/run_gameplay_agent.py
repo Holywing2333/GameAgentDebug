@@ -1,4 +1,4 @@
-"""Generate one candidate from a handbook-prepared benchmark task."""
+"""Run the gameplay agent on a developer project or a prepared evaluation task."""
 
 import argparse
 from dataclasses import asdict, replace
@@ -15,20 +15,22 @@ import subprocess
 import sys
 from uuid import uuid4
 
-from gameplay_agent import __version__
-from gameplay_agent.benchmarks import NoEditsError, prepare, prepare_project, finalize
+from gameplay_agent import __version__, evidence
+from gameplay_agent.benchmarks import NoEditsError, prepare, finalize
 from gameplay_agent.evidence_graph import DESCRIPTION as GRAPH_DESCRIPTION, EvidenceGraph
 from gameplay_agent.harness import BudgetExceeded, Harness, Limits, Modules, Tool
 from gameplay_agent.ownership import Ownership
+from gameplay_agent.project import describe_changes, prepare_project
 from gameplay_agent.providers import create_provider, ProviderError
 from gameplay_agent.workspace import Workspace
 from calibrate import digest, save_json
 
 
 BUILTIN_TOOLS = {line.partition("(")[0] for line in Workspace.describe(writable=True).splitlines()}
+BUILTIN_READS = {line.partition("(")[0] for line in Workspace.describe(writable=False).splitlines()}
 
 
-def fingerprint(path):
+def fingerprint(path, *, file_hashes=None):
     """Hash names and bytes, independent of staging directory and modification time."""
     sha = hashlib.sha256()
     files = [path] if path.is_file() else sorted(
@@ -36,7 +38,10 @@ def fingerprint(path):
     count = 0
     for file in files:
         name = file.relative_to(path).as_posix() if path.is_dir() else file.name
-        sha.update(name.encode("utf-8") + b"\0" + bytes.fromhex(digest(file)))
+        hashed = digest(file)
+        if file_hashes is not None:
+            file_hashes[name] = hashed
+        sha.update(name.encode("utf-8") + b"\0" + bytes.fromhex(hashed))
         count += 1
     return {"sha256": sha.hexdigest(), "files": count}
 
@@ -58,14 +63,21 @@ def git_provenance(root, paths):
     return {"commit": commit, "source_dirty": bool(status.strip())}
 
 
-def parser():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("benchmark", choices=("swe-game", "cegame-bench", "craftbench-ue", "project"))
-    p.add_argument("--source", type=Path, required=True, help="Prepared cell/package, sample/input or Craft prepare folder")
-    p.add_argument("--sample", type=Path, help="Official CEGame sample.json or its directory for a staged input")
-    p.add_argument("--task-prompt", type=Path, help="Public reproduction steps and expected behavior for project mode")
-    p.add_argument("--engine", help="Engine label for project mode (default: detect from project files)")
-    p.add_argument("--out", type=Path, help="New run directory (default: lab/runs/<unique>)")
+def parser(*, project_only=False):
+    description = "Diagnose and repair gameplay defects in a copy of your project." if project_only else __doc__
+    p = argparse.ArgumentParser(description=description)
+    p.add_argument("--version", action="version", version=f"GameAgentDebug {__version__}")
+    if project_only:
+        p.set_defaults(benchmark="project", sample=None)
+    else:
+        p.add_argument("benchmark", choices=("swe-game", "cegame-bench", "craftbench-ue", "project"))
+        p.add_argument("--sample", type=Path, help="Official CEGame sample.json or its directory for a staged input")
+    p.add_argument("--source", type=Path, required=True,
+                   help="Root of the game project" if project_only else "Project root or prepared task input")
+    p.add_argument("--task-prompt", type=Path, required=project_only, help="Text with reproduction and expected behavior")
+    p.add_argument("--checks", type=Path, help="JSON list of developer-authored read-only checks for a project")
+    p.add_argument("--engine", help="Engine label (default: detect from project files)")
+    p.add_argument("--out", type=Path, help="New run directory (project default: outputs/gameagentdebug/<unique>)")
     p.add_argument("--dry-run", action="store_true", help="Prepare isolated candidate and record input digest without model calls")
     p.add_argument("--provider", default="deepseek", choices=("deepseek", "qwen", "openai", "gpt", "custom"))
     p.add_argument("--model", help="Exact model ID from the provider")
@@ -139,13 +151,26 @@ def assemble(args, run):
     return modules
 
 
+def read_developer_checks(path, modules):
+    data = path.read_bytes()
+    checks = json.loads(data.decode("utf-8-sig"))
+    evidence.validate_checks(checks)
+    reads = (BUILTIN_READS - modules.tools.keys()) | {name for name, tool in modules.tools.items() if not tool.writable}
+    unavailable = {spec["tool"] for spec in checks} - (reads - modules.disabled)
+    if unavailable:
+        raise ValueError(f"Developer checks require enabled read-only tools: {sorted(unavailable)}")
+    return checks, {"path": str(path.resolve()), "sha256": hashlib.sha256(data).hexdigest(), "count": len(checks)}
+
+
 def run_cell(args):
     options = json.loads(args.api_options.read_text(encoding="utf-8-sig")) if args.api_options else None
     provider = create_provider(args.provider, args.model, args.base_url, args.key_env,
                                api_format=args.api_format, options=options)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     lab = Path(__file__).resolve().parent
-    run = (args.out or lab / "runs" / f"{stamp}-gameplay-{uuid4().hex[:8]}").resolve()
+    project = args.benchmark == "project"
+    default_output = lab.parent / "outputs/gameagentdebug" if project else lab / "runs"
+    run = (args.out or default_output / f"{stamp}-gameplay-{uuid4().hex[:8]}").resolve()
     if run.is_relative_to(args.source.resolve()):
         raise ValueError("--out must be outside the prepared source")
     run.mkdir(parents=True, exist_ok=False)
@@ -168,6 +193,8 @@ def run_cell(args):
     try:
         sources = [Path(__file__), lab / "calibrate.py", *sorted((lab / "gameplay_agent").glob("*.py")),
                    *sorted((lab / "gameplay_agent").glob("*.gd")), *sorted((lab / "gameplay_agent").glob("*.sh"))]
+        if project and (lab.parent / "gameagentdebug.py").is_file():
+            sources.append(lab.parent / "gameagentdebug.py")
         if args.ue_root:
             sources.extend([lab / "craftbench_blueprint.py", *[lab.parent / "scripts/ue" / name for name in
                             ("bp_ir_dump.py", "bp_apply_agent_patch.py")]])
@@ -175,9 +202,12 @@ def run_cell(args):
         receipt["agent_git"] = git_provenance(lab.parent, receipt["agent_files"])
         receipt["plugins"] = [{"path": str(f.resolve()), "sha256": digest(f)} for f in args.plugin]
         modules = assemble(args, run)
+        developer_checks = []
+        if args.checks:
+            developer_checks, receipt["developer_checks"] = read_developer_checks(args.checks, modules)
         if modules.graph is not None:
             receipt["graph_extractors"] = {name: extractor.kind for name, extractor in modules.graph.extractors.items()}
-        if args.benchmark == "project":
+        if project:
             task = prepare_project(args.source, run, args.task_prompt, args.engine)
         else:
             task = prepare(args.benchmark, args.source.resolve(), run,
@@ -193,8 +223,9 @@ def run_cell(args):
             seconds = args.timeout
         limits = Limits(args.max_calls, seconds or None, args.reply_tokens, args.max_probes, args.max_revisions,
                         args.output_token_budget, args.max_native_calls)
+        before_files = {} if project and not args.dry_run else None
         receipt.update(task=task.task_id, engine=task.engine, task_metadata=task.metadata,
-                       workspace=str(task.workspace), visible_input=fingerprint(task.workspace),
+                       workspace=str(task.workspace), visible_input=fingerprint(task.workspace, file_hashes=before_files),
                        prompt_sha256=hashlib.sha256(task.prompt.encode("utf-8")).hexdigest(),
                        limits=asdict(limits), tools=sorted((BUILTIN_TOOLS | modules.tools.keys()) - modules.disabled),
                        status="prepared")
@@ -206,7 +237,7 @@ def run_cell(args):
         workspace = Workspace(task.workspace, can_write=task.writable)
         harness = Harness(task, workspace, provider, modules, limits, run, single=args.single,
                           review=not args.no_review, policy=args.probe_policy,
-                          reflection_policy=args.reflection_policy)
+                          reflection_policy=args.reflection_policy, developer_checks=developer_checks)
         receipt["status"] = "generating"
         save_json(record, receipt)
         state = harness.execute()
@@ -216,7 +247,15 @@ def run_cell(args):
         generation_usage = harness.usage()
         candidate = finalize(task)
         bundle = Path(task.metadata.get("candidate_bundle", candidate))
-        receipt.update(status="submitted", candidate=str(candidate), candidate_digest=fingerprint(bundle))
+        after_files = {} if project else None
+        candidate_digest = fingerprint(bundle, file_hashes=after_files)
+        if project:
+            changes = describe_changes(before_files, after_files)
+            save_json(run / "changes.json", changes)
+            receipt["changed_files"] = len(changes["files"])
+            receipt["verification"] = {**evidence.verification(state["after"]),
+                                       "review_requested_changes": state.get("review", {}).get("revise")}
+        receipt.update(status="submitted", candidate=str(candidate), candidate_digest=candidate_digest)
         print(f"Candidate: {candidate}")
         return 0
     except KeyboardInterrupt:
@@ -242,13 +281,13 @@ def run_cell(args):
         save_json(record, receipt)
 
 
-def main(argv=None):
-    p = parser()
+def main(argv=None, *, project_only=False):
+    p = parser(project_only=project_only)
     args = p.parse_args(argv)
     if args.benchmark == "project" and not args.task_prompt:
         p.error("project requires --task-prompt")
-    if args.benchmark != "project" and (args.engine or args.task_prompt):
-        p.error("--engine and --task-prompt apply only to project mode")
+    if args.benchmark != "project" and (args.engine or args.task_prompt or args.checks):
+        p.error("--engine, --task-prompt and --checks apply only to project mode")
     if args.sample and args.benchmark != "cegame-bench":
         p.error("--sample applies only to cegame-bench")
     if args.model is None:

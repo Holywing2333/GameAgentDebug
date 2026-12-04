@@ -4,6 +4,9 @@ import json
 import math
 
 
+MAX_CHECKS = 6
+
+
 def _scalar(value):
     return value is None or type(value) in (bool, str, int) or (type(value) is float and math.isfinite(value))
 
@@ -55,35 +58,75 @@ def _excerpt(output, values):
     return output[:1800]
 
 
+def _validate_observations(items, group, hypotheses=None):
+    if not isinstance(items, list) or len(items) > MAX_CHECKS:
+        raise ValueError(f"Provide 0-{MAX_CHECKS} {group}")
+    for spec in items:
+        if not isinstance(spec, dict) or not isinstance(spec.get("tool"), str) or not isinstance(spec.get("args"), dict):
+            raise ValueError(f"Each {group} entry needs tool and args")
+        typed = "select" in spec
+        if typed and (not isinstance(spec["select"], str) or not spec["select"].startswith("/")):
+            raise ValueError("select must be a JSON pointer starting with /")
+        if group == "checks":
+            if spec.get("purpose") not in ("target", "regression") or "expect" not in spec:
+                raise ValueError("Checks require purpose and expect")
+            values = [spec["expect"]]
+        else:
+            predictions = spec.get("predictions")
+            if not isinstance(predictions, dict) or set(predictions) != set(hypotheses):
+                raise ValueError("Predict one literal for each named hypothesis")
+            values = predictions.values()
+        if typed and not all(_scalar(v) for v in values):
+            raise ValueError("Typed predictions and expectations must be JSON scalars")
+        if not typed and not all(isinstance(v, str) and v.strip() for v in values):
+            raise ValueError("Literal observations require nonempty strings")
+
+
+def validate_checks(items):
+    _validate_observations(items, "checks")
+
+
 def validate(plan):
     hypotheses = plan.get("hypotheses")
     if not isinstance(hypotheses, list) or not 1 <= len(hypotheses) <= 6:
         raise ValueError("Provide 1-6 hypotheses")
     if not all(isinstance(h, str) and h.strip() for h in hypotheses) or len(set(hypotheses)) != len(hypotheses):
         raise ValueError("Hypotheses must be distinct names")
-    for group in ("probes", "checks"):
-        items = plan.get(group)
-        if not isinstance(items, list) or len(items) > 6:
-            raise ValueError(f"Provide 0-6 {group}")
-        for spec in items:
-            if not isinstance(spec, dict) or not isinstance(spec.get("tool"), str) or not isinstance(spec.get("args"), dict):
-                raise ValueError(f"Each {group} entry needs tool and args")
-            typed = "select" in spec
-            if typed and (not isinstance(spec["select"], str) or not spec["select"].startswith("/")):
-                raise ValueError("select must be a JSON pointer starting with /")
-            if group == "checks":
-                if spec.get("purpose") not in ("target", "regression") or "expect" not in spec:
-                    raise ValueError("Checks require purpose and expect")
-                values = [spec["expect"]]
-            else:
-                predictions = spec.get("predictions")
-                if not isinstance(predictions, dict) or set(predictions) != set(hypotheses):
-                    raise ValueError("Predict one literal for each named hypothesis")
-                values = predictions.values()
-            if typed and not all(_scalar(v) for v in values):
-                raise ValueError("Typed predictions and expectations must be JSON scalars")
-            if not typed and not all(isinstance(v, str) and v.strip() for v in values):
-                raise ValueError("Literal observations require nonempty strings")
+    _validate_observations(plan.get("probes"), "probes", hypotheses)
+    validate_checks(plan.get("checks"))
+
+
+def freeze_checks(developer, proposed):
+    """Keep the developer's expected values when an observation is also proposed by the model."""
+    def key(spec):
+        target = ("select", spec["select"]) if "select" in spec else ("literal", spec["expect"])
+        return (spec["tool"], json.dumps(spec["args"], sort_keys=True), target)
+
+    frozen = list(developer)
+    observed = {key(spec) for spec in frozen}
+    for spec in proposed:
+        if len(frozen) == MAX_CHECKS:
+            break
+        identity = key(spec)
+        if identity not in observed:
+            frozen.append(spec)
+            observed.add(identity)
+    return frozen
+
+
+def verification(rows):
+    """Summarize observed candidate checks without promoting missing evidence to a pass."""
+    totals = {}
+    for purpose in ("target", "regression"):
+        matches = [row["matched"] for row in rows if row["check"]["purpose"] == purpose]
+        totals[purpose] = {"passed": matches.count(True), "failed": matches.count(False),
+                           "unmeasured": matches.count(None)}
+    status = "inconclusive"
+    if any(row["matched"] is False for row in rows):
+        status = "checks_failed"
+    elif totals["target"]["passed"] and all(row["matched"] is True for row in rows):
+        status = "checks_passed"
+    return {"status": status, **totals}
 
 
 def probe(plan, policy, limit, observe):

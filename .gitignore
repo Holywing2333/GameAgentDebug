@@ -4,12 +4,14 @@
 !/.gitignore
 !/.gitattributes
 !/README.md
+!/gameagentdebug.py
 !/docs/
 !/lab/
 !/scripts/
 
 /docs/*
 !/docs/gameplay-agent-architecture.md
+!/docs/project-guide.md
 
 /lab/*
 !/lab/gameplay_agent/

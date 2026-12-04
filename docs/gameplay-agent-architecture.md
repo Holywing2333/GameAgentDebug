@@ -1,43 +1,49 @@
-# 跨引擎玩法缺陷定位与修复 Agent 系统架构
+# GameAgentDebug 系统架构
 
 ## 1. 设计目标
 
-系统接收一份可见的游戏工程和任务描述，交付可以由原版评测器独立评分的候选。在缺陷修复题中，定位需要回答两个问题。哪条动作到状态变化的链路失效？错误写在脚本、共享资源、场景实例还是图连接？这两类证据共同决定该编辑哪个工件，以及修复后应保留哪些相邻行为。CEGame 和 SWE-Game 的构建、补全、移植题沿用交付链路，作为扩展场景。
+输入是游戏工程、复现描述和可选的开发者检查。输出是能够重新打开的候选工程，以及实际文件变更和验证记录。定位需要回答两个问题。哪条动作到状态变化的链路失效？错误写在脚本、共享资源、场景实例还是图连接？这两类证据共同决定应编辑哪个位置，以及修复后应保留哪些相邻行为。
 
-## 2. 组件和数据流
+## 2. 组件职责与协作
+
+[多智能体架构图](../README.md#多智能体架构)概览了三种角色、外层 Harness、共用证据层和可替换的引擎及模型适配。
+
+- **定位 Agent** 从复现动作与状态变化提出候选原因，读取实例、脚本和资源，给出用于区分原因的探针以及补充检查。
+- **修复 Agent** 接收前置读数和当前子目标，从证据图展开编辑候选，调用受限写入工具修改副本并读回。
+- **复核 Agent** 独立审阅保留候选和回归读数，有具体问题时提出复修。角色默认各自保有对话历史，通过结构化报告交接。 [角色契约](../lab/gameplay_agent/roles.py)
+- **外层 Harness** 准备候选、挂载工具、设定共享预算并执行冻结检查。它按读取或写入性质限制角色能力，维护文件与证据的版本关联。 [执行编排](../lab/gameplay_agent/harness.py) · [公开入口](../gameagentdebug.py)
+- **证据与工具层** 把源码、运行读数、序列化属性与引脚归到当前候选。文件权限和原生操作在工具层检查。 [图索引](../lab/gameplay_agent/evidence_graph.py) · [工作区](../lab/gameplay_agent/workspace.py) · [静态探针](../lab/gameplay_agent/static_probes.py)
+- **模型适配层** 将统一的角色消息映射到 Chat Completions、Chat SSE 或 Responses，并记录实际模型与返回用量。 [供应商适配](../lab/gameplay_agent/providers.py)
+
+### 修复流程
 
 ~~~mermaid
-flowchart LR
-    Input["公开题包或自有项目"] --> Stage["任务适配和候选副本"]
-    Stage --> H["外层 harness"]
-    H --> D["定位角色"]
-    D --> E["差分探针与修复前读数"]
-    E --> R["修复角色"]
-    R --> C["候选落盘与修复后重放"]
-    C --> F["按实测结果选择复修或复核"]
-    F -->|"目标仍失败"| R
-    F -->|"可逆写入造成已通过检查退化"| X["恢复上一候选的写入文件"]
-    X -->|"预算允许"| R
-    X -->|"到达最后一轮"| V
-    F -->|"通过或需独立复核"| V["复核角色"]
-    V -->|"有具体问题且预算允许"| R
-    V --> O["生成归档"]
-    H --> T["工作区和引擎工具"]
-    T --> G["候选版本下的玩法证据图"]
-    G --> F
-    H --> API["模型 API 适配"]
-    O --> P["原版评分器"]
-    P --> S["同题评分提取与比较"]
-    B["基线的原版报告"] --> S
+%%{init: {"flowchart": {"nodeSpacing": 28, "rankSpacing": 30}}}%%
+flowchart TB
+    START(["工程副本与复现信息"]) --> BASE["定位 Agent 冻结检查<br/>读取修复前基线"]
+    BASE --> FIX["修复 Agent 落盘候选"]
+    FIX --> REPLAY["同条件复测与读回"]
+    REPLAY --> DECIDE{"本轮检查结果"}
+    DECIDE -->|可回退的退化| RESTORE["恢复文件与证据图"]
+    DECIDE -->|其他已测失败| RETRY
+    RESTORE --> RETRY{"预算允许复修？"}
+    RETRY -->|派发子目标| FIX
+    RETRY -->|本轮结束| REVIEW["复核 Agent 审阅候选"]
+    DECIDE -->|通过或未测| REVIEW
+    REVIEW -->|需复修且有预算| FIX
+    REVIEW -->|结束| OUTPUT(["候选工程 · 文件变更 · 复测证据"])
+
+    classDef neutral fill:#eef2f6,stroke:#8d9db0,color:#25364b
+    classDef role fill:#e7f1ff,stroke:#6186b7,color:#193255
+    classDef measure fill:#e4f2ee,stroke:#558e80,color:#153d35
+    classDef recover fill:#fff0dc,stroke:#b48046,color:#503413
+    class START,DECIDE,RETRY,OUTPUT neutral
+    class FIX,REVIEW role
+    class BASE,REPLAY measure
+    class RESTORE recover
 ~~~
 
-- **启动与归档。** [生成入口](../lab/run_gameplay_agent.py)组装组件，创建唯一运行目录，记录任务元数据、代码、输入和候选摘要。 [基准适配](../lab/gameplay_agent/benchmarks.py)读取各基准的可见交接文件。SWE-Game 整理游戏工程和模式附件，CEGame 交付引擎要求的项目或 Roblox ZIP 与 Place，CraftBench 收集允许范围内发生变化的 overlay。自有项目沿用同一候选副本。
-- **编排层。** [Harness](../lab/gameplay_agent/harness.py)控制阶段、共享预算、工具授权、复测及复修次数。[角色契约](../lab/gameplay_agent/roles.py)提供三个阶段的指令。默认每个角色独立持有对话历史，通过任务、结构化交接和工具读数协作。定位与复核只读。开启单角色组后，三个阶段使用同一对话历史。
-- **反思层。** [反思策略](../lab/gameplay_agent/reflection.py)把一次保存后的修复视为一个可评估的候选分支。它比较相同检查的读数，给下一角色派发具体子目标，并通过工作区的写入日志恢复可逆的退化分支。
-- **证据图。** [图索引](../lab/gameplay_agent/evidence_graph.py)把已读取的原生数据连接到失败检查。修复、复核角色可以使用小范围图查询，反思分支回退时同步恢复对应证据版本。
-- **观测和编辑。** [工作区](../lab/gameplay_agent/workspace.py)负责路径校验、受限读写、精确文本替换和打包。[静态探针](../lab/gameplay_agent/static_probes.py)抽取脚本、场景、资源及引用证据。Godot 无头重放和 UE 蓝图工具使用各自原生运行时；可见工程是工具的输入，日志留在当前运行目录。
-- **推理传输。** [供应商适配](../lab/gameplay_agent/providers.py)将同一种角色消息映射到 Chat Completions、Chat SSE 或 Responses，记录实际模型与供应商返回的 token 用量。所有角色使用当前运行配置指定的模型。密钥来自进程环境或本地隐藏输入。
-- **评分层。** [同题比较](../lab/gameplay_agent_results.py)读取原版报告，检查报告中的身份与协议。SWE-Game 核对模式、游戏、案例和提交路径。CEGame 核对样本版本和评分器版本。CraftBench 核对任务、UE 版本、基底以及候选 overlay 哈希。原版评分器和证据复核独立运行。正式对照还需按[手册第 6 节](../lab/三基准分段实验运行手册.md#6-对照与消融的共同口径)核对底层模型、预算、引擎与输入。
+项目可以随任务提供同一组验收判据。Harness 将开发者检查放在前面，使用模型提议补足剩余检查位置，并在授权编辑前读取基线。复修以真实失败或复核意见为依据。缺失的读数保留未测状态。默认启用最终复核，也可用 `--no-review` 做对照。 [检查配置](project-guide.md#原生观测与开发者检查)
 
 ## 3. 创新点与可检验假设
 
@@ -57,7 +63,7 @@ flowchart LR
 
 Harness 在修复前记录目标行为和相邻回归行为的初始读数，在候选上按同样的工具与参数重测。检查值包括匹配、实测不匹配和无法测量。实测不匹配或复核角色指出问题会在预算允许时触发复修。门体夹具覆盖一条失败目标和两条原本成立的行为，使只修了目标却伤及邻门的候选可被检出。
 
-用 `--no-review` 评估独立复核，用 `--single` 比较共享一个角色上下文的编排。以官方修复分、实际回归数和预算消耗为主要观测；现有脚本驱动的工程验收说明链路可测，正式收益由锁题、同预算实验检验。
+用 `--no-review` 评估独立复核，用 `--single` 比较共享一个角色上下文的编排。对照可分别观察修复目标、邻近行为、修改范围和预算消耗。
 
 ### 3.4 由实测结果驱动反思与回退
 
@@ -67,7 +73,7 @@ ReAcTree 用子目标组织智能体，并通过顺序和回退节点选择执�
 2. **按未满足的检查复修。** 目标仍失败时，将具体目标判据送入下一轮。只剩已存在的回归不匹配时，聚焦该回归。已有明确失败且预算够用时直接复修，最终候选仍进入独立复核。返回读取错误、缺失字段或环境未测量时，保留未知状态并交给复核。复修与复核的短交接用零起始的检查索引引用 `diagnosis.checks`，每条长回放参数只在定义中携带一次。
 3. **同一候选共享一次原生读数。** 同一批冻结检查中，如果工具和实参完全一致，多条断言可从一次重放读取不同的 JSON 字段。候选被编辑后重新执行检查。自动恢复后，使用此前已验证的对应候选读数。这样把原生重放成本和复核调用保留给确实需要重新观察或判断的位置。
 
-门体对照中，第一次候选用共享规则打开了目标门，也误开了应保持锁定的邻门。反思层记录退化读数，恢复共享脚本，然后复修到故障门自己的场景实例。消融可将 `--reflection-policy` 切成 `linear`，恢复 v0.1 的每轮修复、检查、复核顺序。用同题的官方修复分与回归保留证据核验质量，再比较实际模型调用、原生探针调用、token 与耗时。
+门体对照中，第一次候选用共享规则打开了目标门，也误开了应保持锁定的邻门。反思层记录退化读数，恢复共享脚本，然后复修到故障门自己的场景实例。消融可将 `--reflection-policy` 切成 `linear`，以每轮修复、检查、复核的顺序作为对照。两组共用目标与回归判据，并比较实际模型调用、原生探针调用、token 与耗时。
 
 ## 4. 插件接口
 
@@ -108,7 +114,7 @@ def register(modules):
 - Godot 原生重放需要本地容器镜像或 Linux 用户命名空间和 Godot ELF。UE 蓝图工具需要 Windows 上的 UE 5.8 CLI Editor，能够在最小临时项目中加载的资产才适用。Unity 当前的原生资产支持集中在文本序列化溯源；Roblox 和 Defold 通过通用文本、资源和打包工具交付，原生评分继续使用各轨官方工具链。
 - 原生工具、角色报告和 `diagnosis_and_repair.json` 中的检查是生成期证据。`reflection.attempts` 记录分支、各项检查是否匹配和是否恢复，`selected_revision` 指向实际归档候选，空值表示恢复到初始输入。`events.jsonl` 留有每次尝试的完整检查结果和路由事件。`usage.json` 记录预算、用量、共享读数次数、延后复核数和恢复次数。原版分数、缺测和基线差值由独立的评分与比较步骤记录。
 - `agent_git.commit` 标识生成时的检出提交。`source_dirty` 表示参与哈希的源码相对于 Git 的状态；本地改动和无 Git 环境均应以 `agent_files` 的摘要追溯实际字节。正式实验建议从已提交版本运行并固定扩展和引擎版本。
-- [测试入口](../lab/test_gameplay_harness.py)用本地模型响应验证结构化交接、受限写入和复修。[原生 Godot 测试](../lab/test_gameplay_godot.py)验证目标门恢复和邻门保留。[基准契约测试](../lab/test_gameplay_benchmarks.py)覆盖交付、实得零分、缺测及配对拒绝情形。
+- [项目入口测试](../lab/test_gameplay_project.py)验证开发者判据、工具参数复用、源工程隔离和实际文件清单。[Harness 测试](../lab/test_gameplay_harness.py)验证结构化交接、受限写入和复修。[原生 Godot 测试](../lab/test_gameplay_godot.py)覆盖目标门恢复和邻门保留。
 - [反思配对测试](../lab/test_gameplay_reflection.py)使用同一份故障输入与同一组冻结检查。线性与证据路由组分别接受脚本响应驱动，定位比较中的模型和引擎调用数，并核对最后落盘的候选与邻门回归读数。
 
 在 WSL 的 Godot 4.5.1 门体配对中，两组得到相同的目标与回归读数，落盘的修复文件字节一致。线性组模型调用 8 次、原生重放 9 次，证据路由组模型调用 6 次、原生重放 3 次。模型响应来自受控脚本，调用差异用于验证编排开销。正式模型与跨基准的效果仍需配对实验。
@@ -139,6 +145,10 @@ def register(modules):
 - 默认启用图。`--no-evidence-graph` 关闭索引、查图和图相关上下文整理。配合 `--reflection-policy linear` 可对照早期线性编排。
 - `--graph-exclude-source runtime` 和 `--graph-exclude-source ownership` 可分别去掉图里的运行观测或资产溯源，原工具仍在。内置来源还有 `blueprint` 和 `source`。同组比较使用相同题包、模型、原生工具和预算。
 - 插件可在 `modules.graph_extractors` 以工具名注册 `Extractor(kind, extract, runtime=False)`。回调接收 `(workspace, args, output, batch)`，用 `batch.node` 和 `batch.link` 录入事实，通过 `batch.depends_on` 登记依赖。原生观测记录同一候选内的路径、对象、属性、步号和值。使用 `runtime=True` 让写入后重新取得读数。 [适配实现](../lab/gameplay_agent/graph_sources.py)
-- 实验以对象属性或蓝图引脚级责任点计算 Top‑1／Top‑3，并同时看原版修复分、回归保留率、输入 token 和端到端耗时。图构建与查询的开销计入生成时间。
+- 对照以对象属性或蓝图引脚级责任点计算 Top‑1／Top‑3，并同时看目标修复率、回归保留率、输入 token 和端到端耗时。图构建与查询的开销计入生成时间。
 
 三个受控的 Godot 门体故障分别以原生重放和属性溯源提供同一份可见证据，真实责任位置的排名依次为 1、1、2。另一个原生用例从图中取得恢复后的实例锚点，修复目标门且保住两条邻门回归。它们验证了定位和复修链路，跨题收益需要正式配对实验。 [证据图测试](../lab/test_gameplay_evidence_graph.py)
+
+## 7. 可选评测适配
+
+独立评测使用同一套角色与 Harness，只替换题包准备、交付格式和报告读取。已有评测手册保留各自的锁版入口、评分协议和配对规则。 [评测适配手册](../lab/三基准分段实验运行手册.md#7-自研多智能体-agent-的接入与消融)

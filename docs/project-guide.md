@@ -1,0 +1,99 @@
+# 用 GameAgentDebug 修复自己的游戏工程
+
+从一个可见症状开始。准备工程根目录和一份复现文本，给 Agent 明确的目标行为和必须保留的行为。运行结束后，从候选目录打开工程并用原生环境复查。
+
+## 准备复现描述
+
+把起始地图、玩家状态、输入顺序和实际读数写清楚。涉及动画、物理或联机时，注明复现所需的关卡、帧数或网络条件。可从下面这种描述开始。
+
+~~~text
+场景为 world.tscn。玩家初始没有钥匙，门 A、B、C 初始关闭。
+拾取钥匙后与门 A 交互，等待一个物理帧，再读取 is_open。
+实际门 A 未开，预期门 A 打开。
+保留行为包括门 B 持钥匙时正常打开、门 C 持钥匙也保持关闭。
+~~~
+
+`--source` 指向工程根目录。Agent 按项目标记识别引擎，也可用 `--engine` 指定。`--out` 使用源工程之外的新路径，省略时自动分配 `outputs/gameagentdebug/` 中的运行目录。引擎生成目录按识别出的引擎过滤，工程资产保留在候选副本。
+
+## 运行和选择模型
+
+~~~sh
+python -B gameagentdebug.py --source "/path/to/game" --task-prompt "/path/to/bug.md" --dry-run
+python -B gameagentdebug.py --source "/path/to/game" --task-prompt "/path/to/bug.md" --timeout 1200
+~~~
+
+再次运行会创建新的候选。项目默认有 1,200 秒生成预算，预检和归档另计。`--max-calls`、`--output-token-budget`、`--max-native-calls` 与 `--max-revisions` 可进一步限定生成。所有角色共用这次运行的预算与模型。
+
+- DeepSeek 使用 `--provider deepseek --model <模型ID>`，密钥变量为 `DEEPSEEK_API_KEY`。
+- Qwen 使用 `--provider qwen --model <模型ID>`，密钥变量为 `DASHSCOPE_API_KEY`。按所选模型与接口要求选择 `chat` 或 `chat-stream`。
+- GPT 使用 `--provider gpt --model <模型ID> --api-format responses`，密钥变量为 `OPENAI_API_KEY`。
+- 兼容网关使用 `--provider custom --model <模型ID> --base-url <API根地址> --key-env <变量名>`。
+
+模型 ID 使用账号已开通的值。交互终端未检测到密钥变量时会显示隐藏输入。运行凭据保存请求模型、实际响应模型和 API 选项。
+
+## 原生观测与开发者检查
+
+Godot 重放使用 Linux 或 WSL 的 `--godot-bin /path/to/godot`，或使用预先装有 Godot 的本地镜像 `--godot-image <镜像>`。Linux 进程入口需要无特权用户命名空间。Windows 上用 `--ue-root "D:\Epic\UE_5.8"` 启用 Blueprint 读图、重连和重新打开验证。Unity 文本场景与 Prefab 溯源随通用工具启用。可以用可信 Python 插件为自己的项目接入构建、输入回放或其他观测。
+
+已有验收条件时，把它写成 JSON 列表并传给 `--checks checks.json`。下面用可见的门体项目和一次 Godot 重放检查两条行为。
+
+~~~json
+[
+  {
+    "purpose": "target",
+    "tool": "godot_replay",
+    "args": {
+      "scene": "res://world.tscn",
+      "steps": [
+        {"call": "take_key", "args": ["player"]},
+        {"call": "use_door", "args": ["player", "door_a"]},
+        {"call": "use_door", "args": ["player", "door_c"]},
+        {"wait": 1},
+        {"observe": "is_open", "node": "door_a"},
+        {"observe": "is_open", "node": "door_c"}
+      ]
+    },
+    "select": "/observations/0/value",
+    "expect": true
+  },
+  {
+    "purpose": "regression",
+    "tool": "godot_replay",
+    "args": {
+      "scene": "res://world.tscn",
+      "steps": [
+        {"call": "take_key", "args": ["player"]},
+        {"call": "use_door", "args": ["player", "door_a"]},
+        {"call": "use_door", "args": ["player", "door_c"]},
+        {"wait": 1},
+        {"observe": "is_open", "node": "door_a"},
+        {"observe": "is_open", "node": "door_c"}
+      ]
+    },
+    "select": "/observations/1/value",
+    "expect": false
+  }
+]
+~~~
+
+检查须引用已启用的只读工具。对结构化结果用 `select` 选定字段，`expect` 使用相同类型的标量。纯文本工具可使用期望出现的文字。相同工具和实参的检查可共享一次重放。最多冻结六条检查，开发者检查优先，模型可以补充剩余位置。
+
+在 Linux 或 WSL 中运行上述 Godot 检查时，提供已安装引擎的可执行文件。
+
+~~~sh
+python -B gameagentdebug.py --source ./game --task-prompt bug.md --checks checks.json --godot-bin /path/to/godot
+~~~
+
+## 审阅交付
+
+- `experiment.json` 的 `candidate` 指向候选工程。`verification` 分别记录目标和回归中通过、失败及未测的项。`checks_passed` 表示至少有一条目标检查且所有检查通过。`checks_failed` 表示实测有失败，`inconclusive` 表示证据不足。
+- `changes.json` 列出新增、修改、移除的文件和修改前后 SHA-256。记录基于暂存后的源工程副本。
+- `diagnosis_and_repair.json` 记录定位假设、检查、复核意见及所保留的候选。`evidence_graph.json` 与 `events.jsonl` 可追到原生读取和具体编辑。`usage.json` 保存调用数、用量和耗时。
+
+运行自带测试可核验入口、文件权限、结构化交接和模型协议。
+
+~~~sh
+python -B -m unittest discover -s lab -p "test_gameplay*.py"
+~~~
+
+设置 `GAMEPLAY_TEST_GODOT` 或 Linux／WSL 的 `GAMEPLAY_TEST_LINUX_GODOT` 到已安装的 Godot 二进制，可启用对应原生测试。接入新工具和设置对照组见 [系统架构](gameplay-agent-architecture.md)。

@@ -13,7 +13,7 @@ ROLES = {
     "diagnose": Role(
         "Localize the failed gameplay transition (input, state, observable effect). Inspect visible "
         "materials. Compare plausible persistent owners such as code, resource default, scene override, "
-        "event wiring or data. For construction tasks identify implementation gaps. Return a report "
+        "event wiring or data. When the requested behavior is missing, identify the implementation gap. Return a report "
         "with summary, hypotheses (1-6 distinct short strings), probes and checks. A probe is "
         '{"tool":name,"args":{},"predictions":{"hypothesis name":"unique literal in tool output"}}. '
         "Choose discriminating positive observations. A check is "
@@ -27,7 +27,7 @@ ROLES = {
         "Give the repairer actual relative paths and evidence, including competing explanations."
     ),
     "repair": Role(
-        "Implement the official task in the candidate workspace. Inspect the handoff and measured "
+        "Resolve the reported gameplay problem in the candidate workspace. Inspect the handoff and measured "
         "evidence. Use tools to actually persist targeted changes at their owning layer. Use a verified "
         "property anchor or native graph edit when available. Preserve "
         "adjacent gameplay behavior and complete required deliverables. Use readback before finishing. "
@@ -36,7 +36,7 @@ ROLES = {
     ),
     "review": Role(
         "Independently inspect the saved candidate, remaining causal ambiguities, target behavior, "
-        "nearby regression risks and delivery contract. Cite observed evidence. Return a report "
+        "nearby regression risks and requested deliverables. Cite observed evidence. Return a report "
         'with summary and "revise" (JSON boolean). Request a revision for concrete defects.'
     ),
 }

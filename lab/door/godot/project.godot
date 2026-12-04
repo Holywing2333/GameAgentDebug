@@ -1,0 +1,12 @@
+config_version=5
+
+[application]
+config/name="Door Contract"
+run/main_scene="res://world.tscn"
+config/features=PackedStringArray("4.5", "GL Compatibility")
+
+[physics]
+common/physics_ticks_per_second=60
+
+[rendering]
+renderer/rendering_method="gl_compatibility"

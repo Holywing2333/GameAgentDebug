@@ -1,0 +1,14 @@
+[gd_scene load_steps=3 format=3]
+
+[ext_resource type="Script" path="res://world.gd" id="1_world"]
+[ext_resource type="PackedScene" path="res://gate.tscn" id="2_gate"]
+
+[node name="World" type="Node"]
+script = ExtResource("1_world")
+
+[node name="door_a" parent="." instance=ExtResource("2_gate")]
+
+[node name="door_b" parent="." instance=ExtResource("2_gate")]
+
+[node name="door_c" parent="." instance=ExtResource("2_gate")]
+opens_on_use = false

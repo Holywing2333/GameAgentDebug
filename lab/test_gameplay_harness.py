@@ -1,0 +1,129 @@
+"""Exercise the actual CLI against a local Chat Completions endpoint and a public task handoff."""
+
+from contextlib import contextmanager, redirect_stdout, redirect_stderr
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Thread
+import unittest
+from unittest.mock import patch
+
+from gameplay_agent import evidence
+from run_gameplay_agent import main
+
+
+def action(name, **args):
+    return {"tool": name, "args": args}
+
+
+def report(**args):
+    return {"report": args}
+
+
+@contextmanager
+def scripted_gateway(turns):
+    """Local protocol fixture. Receipts from this endpoint must never enter model leaderboards."""
+    turns = iter(turns)
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            if self.path != "/v1/chat/completions":
+                self.send_error(404)
+                return
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append(body)
+            action = next(turns, None)
+            if action is None:
+                self.send_error(409, "Fixture ran out of replies")
+                return
+            data = json.dumps({"model": "scripted-fixture", "choices": [{"message": {"content": json.dumps(action)}}],
+                               "usage": {"prompt_tokens": 13, "completion_tokens": 7}}).encode()
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with patch.dict(os.environ, {"GAMEPLAY_TEST_KEY": "fixture-local-only",
+                                     "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}):
+            yield ["--provider", "custom", "--base-url", f"http://127.0.0.1:{server.server_port}/v1",
+                   "--model", "scripted-fixture", "--key-env", "GAMEPLAY_TEST_KEY"], requests
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+class ProtocolTest(unittest.TestCase):
+    def test_candidate_and_audit_through_public_entry(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = root / "package"
+            game = package / "visible/game"
+            game.mkdir(parents=True)
+            (package / "hidden").mkdir()
+            (package / "hidden/oracle.txt").write_text("forbidden unique oracle")
+            (package / "manifest.json").write_text(json.dumps({"game_id": "doors", "mode": "bugfix",
+                      "case_id": "one", "target_engine": "godot"}))
+            (game.parent / "PROMPT.md").write_text("Repair door A without changing door B.")
+            (game / "project.godot").write_text("config_version=5\n")
+            scene = game / "world.tscn"
+            scene.write_text("door_A=false\ndoor_B=true\n")
+            read = action("read", path="game/world.tscn")
+            plan = {"hypotheses": ["script", "instance"], "probes": [
+                        {**read, "predictions": {"script": "door_A=true", "instance": "door_A=false"}}],
+                    "checks": [{**read, "purpose": "target", "expect": "door_A=true"},
+                               {**read, "purpose": "regression", "expect": "door_B=true"}]}
+            turns = iter([action("edit", path="game/world.tscn", old="true", new="bad"),
+                          report(**plan), report(summary="First candidate"), report(revise=True, summary="A is closed"),
+                          action("edit", path="game/world.tscn", old="door_A=false", new="door_A=true"),
+                          report(summary="Corrected the instance"), report(revise=False, summary="Verified readback")])
+            run = root / "experiment"
+            with scripted_gateway(turns) as (route, requests):
+                args = ["swe-game", "--source", str(package), "--out", str(run), "--max-calls", "16", *route]
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(main(args), 0)
+            saved = json.loads((run / "experiment.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["status"], "submitted")
+            self.assertEqual(saved["returned_models"], ["scripted-fixture"])
+            self.assertEqual((Path(saved["candidate"]) / "game/world.tscn").read_text(), "door_A=true\ndoor_B=true\n")
+            self.assertIn("door_A=false", scene.read_text())
+            audit = json.loads((run / "diagnosis_and_repair.json").read_text(encoding="utf-8"))
+            self.assertEqual(audit["localization"]["remaining"], ["instance"])
+            self.assertEqual([r["matched"] for r in audit["before"]], [False, True])
+            self.assertEqual([r["matched"] for r in audit["after"]], [True, True])
+            usage = json.loads((run / "usage.json").read_text(encoding="utf-8"))
+            self.assertEqual(usage["totals"]["input_tokens"], 7 * 13)
+            events = (run / "events.jsonl").read_text(encoding="utf-8")
+            self.assertNotIn("fixture-local-only", events)
+            self.assertNotIn("forbidden unique oracle", json.dumps(requests))
+            self.assertFalse(next(e for e in map(json.loads, events.splitlines()) if e["kind"] == "tool_call")["ok"])
+            # A second attempt cannot overwrite this candidate.
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                main(args)
+
+    def test_probe_selection_and_inconclusive_results(self):
+        h = ["a", "b", "c", "d"]
+        def proposed(keys):
+            return {"tool": "inspect", "args": {}, "predictions": dict(zip(h, keys))}
+        weak, strong = proposed(["x", "x", "x", "y"]), proposed(["x", "x", "y", "y"])
+        plan = {"hypotheses": h, "probes": [weak, strong], "checks": []}
+        evidence.validate(plan)
+        self.assertEqual(evidence.probe(plan, "adaptive", 1, lambda _: (True, "y"))["remaining"], ["c", "d"])
+        self.assertEqual(evidence.probe(plan, "fixed", 1, lambda _: (True, "y"))["remaining"], ["d"])
+        for result in ((False, "x"), (True, "x y"), (True, "?")):
+            self.assertEqual(evidence.probe(plan, "adaptive", 2, lambda _: result)["remaining"], h)
+        self.assertEqual(evidence.probe(plan, "off", 2, self.fail)["trace"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

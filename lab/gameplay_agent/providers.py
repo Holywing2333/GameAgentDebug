@@ -10,7 +10,7 @@ import os
 import queue
 import re
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -197,6 +197,17 @@ class ChatProvider:
         if isinstance(outcome, ProviderError):
             raise outcome
         return outcome
+
+
+def concise_provider(provider):
+    """Use DeepSeek's non-thinking mode for structured handoffs when the caller left reasoning automatic."""
+    controls = {"thinking", "enable_thinking", "reasoning", "reasoning_effort"}
+    if (not isinstance(provider, ChatProvider) or provider.provider != "deepseek"
+            or controls.intersection(provider.options)):
+        return None
+    override = ({"reasoning": {"effort": "none"}} if provider.api_format == "responses"
+                else {"thinking": {"type": "disabled"}})
+    return replace(provider, options={**provider.options, **override})
 
 
 def create_provider(provider: str, model: str, base_url: str | None = None,

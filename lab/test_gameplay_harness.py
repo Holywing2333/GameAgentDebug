@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from gameplay_agent import evidence
+from gameplay_agent.providers import Reply
 from run_gameplay_agent import main
 
 
@@ -42,10 +43,12 @@ def scripted_gateway(turns):
                 return
             if callable(action):
                 action = action(body)
-            content = action if isinstance(action, str) else json.dumps(action)
-            data = json.dumps({"model": "scripted-fixture", "choices": [{"message": {"content": content},
-                                                                        "finish_reason": "stop"}],
-                               "usage": {"prompt_tokens": 13, "completion_tokens": 7}}).encode()
+            if not isinstance(action, Reply):
+                content = action if isinstance(action, str) else json.dumps(action)
+                action = Reply(content, "scripted-fixture", {"prompt_tokens": 13, "completion_tokens": 7}, "stop")
+            data = json.dumps({"model": action.model, "choices": [{"message": {"content": action.text},
+                                                                    "finish_reason": action.finish_reason}],
+                               "usage": action.usage}).encode()
             self.send_response(200)
             self.end_headers()
             self.wfile.write(data)
@@ -68,6 +71,49 @@ def scripted_gateway(turns):
 
 
 class ProtocolTest(unittest.TestCase):
+    def test_reasoning_exhaustion_preserves_the_report_and_repair_path(self):
+        exhausted = Reply("", "deepseek-flash", {"completion_tokens": 4096,
+                                                 "completion_tokens_details": {"reasoning_tokens": 4096}}, "length")
+        for with_report in (True, False):
+            with self.subTest(with_report=with_report), TemporaryDirectory() as directory:
+                root = Path(directory)
+                project = root / "game"
+                project.mkdir()
+                rules = project / "rules.txt"
+                rules.write_text("A=closed\nB=open\n", encoding="utf-8")
+                prompt = root / "task.md"
+                prompt.write_text("Restore A and preserve B.", encoding="utf-8")
+                read = action("read", path="rules.txt")
+                checks = [{**read, "purpose": "target", "expect": "A=open"},
+                          {**read, "purpose": "regression", "expect": "B=open"}]
+                checks_path = root / "checks.json"
+                checks_path.write_text(json.dumps(checks), encoding="utf-8")
+                final = report(hypotheses=["local rule"], probes=[], checks=[]) if with_report else exhausted
+                turns = [exhausted, read, read, exhausted, final,
+                         action("edit", path="rules.txt", old="A=closed", new="A=open"),
+                         report(summary="Opened A"), report(revise=False)]
+                run = root / "run"
+                with scripted_gateway(turns) as (route, requests), redirect_stdout(io.StringIO()):
+                    code = main(["project", "--source", str(project), "--task-prompt", str(prompt), "--out", str(run),
+                                 "--checks", str(checks_path), "--max-calls", "20", *route, "--provider", "deepseek"])
+                self.assertEqual(code, 0)
+                self.assertEqual(len(requests), len(turns))
+                self.assertNotIn("thinking", requests[0])
+                for index in (1, 3, 4):
+                    self.assertEqual(requests[index]["thinking"], {"type": "disabled"})
+                for index in (3, 4):
+                    self.assertIn("reserved for the final report", requests[index]["messages"][0]["content"])
+                self.assertNotIn('edit(path, old, new', requests[3]["messages"][0]["content"])
+                audit = json.loads((run / "diagnosis_and_repair.json").read_text(encoding="utf-8"))
+                receipt = json.loads((run / "experiment.json").read_text(encoding="utf-8"))
+                events = [json.loads(line) for line in (run / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(audit["diagnosis"]["checks"], checks)
+                self.assertEqual(audit["diagnosis"].get("status"), None if with_report else "observations_only")
+                self.assertEqual(any(row["kind"] == "diagnosis_fallback" for row in events), not with_report)
+                self.assertTrue(any("4096 reasoning tokens" in row.get("reason", "") for row in events))
+                self.assertEqual(receipt["verification"]["status"], "checks_passed")
+                self.assertEqual(receipt["verification"]["restored_target_indices"], [0])
+
     def test_candidate_and_audit_through_public_entry(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

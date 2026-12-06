@@ -180,6 +180,12 @@ PrefabInstance:
             self.assertEqual((compact["evidence_event"], compact["observed_revision"]), (1, 0))
             self.assertGreater(graph.counts["compacted_result_chars"], 2000)
             self.assertEqual(json.loads(history[-1]["content"])["output"], output)
+            batched = {"reads": [feedback, {"ok": False, "output": "Missing path"}]}
+            history[1]["content"] = json.dumps(batched)
+            graph.compact_history(history)
+            batch = json.loads(history[1]["content"])["reads"]
+            self.assertEqual(batch[0]["excerpt"], output[:400])
+            self.assertEqual(batch[1], batched["reads"][1])
             self.assertTrue(graph.locate(event=1)["observation_available"])
             graph.invalidate("script.gd")
             self.assertFalse(graph.locate(event=1)["observation_available"])

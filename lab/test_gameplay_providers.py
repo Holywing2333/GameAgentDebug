@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
-from gameplay_agent.providers import ProviderError, create_provider
+from gameplay_agent.providers import ProviderError, concise_provider, create_provider
 
 
 @contextmanager
@@ -63,6 +63,14 @@ class ProviderTests(unittest.TestCase):
                     self.assertEqual(data["messages"][0]["content"], "测试")
                     self.assertNotIn("response_format", data)
                     self.assertNotIn("dummy", str(client.metadata))
+
+    def test_concise_provider_respects_the_transport_and_explicit_controls(self):
+        original = create_provider("deepseek", "deepseek-flash", api_format="responses")
+        self.assertEqual(concise_provider(original).options, {"reasoning": {"effort": "none"}})
+        self.assertEqual(original.options, {})
+        manual = create_provider("deepseek", "deepseek-flash", options={"reasoning_effort": "high"})
+        self.assertIsNone(concise_provider(manual))
+        self.assertIsNone(concise_provider(create_provider("qwen", "model")))
 
     def test_no_retries_redirects_or_error_body_disclosure(self):
         for status in (401, 307, 429, 503):

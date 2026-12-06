@@ -31,7 +31,7 @@ python -B gameagentdebug.py --source "/path/to/game" --task-prompt "/path/to/bug
 
 模型 ID 使用账号已开通的值。交互终端未检测到密钥变量时会显示隐藏输入。运行凭据保存请求模型、实际响应模型和 API 选项。
 
-DeepSeek 默认使用 JSON 模式完成工具调用与角色交接。若兼容网关不支持该模式，可在 `--api-options` 指定的 JSON 文件中设置 `{"response_format":null}`。诊断报告的每个定位探针需为所有假设 ID 提供预测。Harness 保留合法探针与检查，并记录被丢弃的探针及原因。
+DeepSeek 默认使用 JSON 模式完成工具调用与角色交接。Harness 给报告留出专用轮次。没有显式设置思考参数时，DeepSeek 在报告轮次和空回复恢复轮次使用非思考模式，调用仍计入统一预算。兼容网关可用 `--api-options` 中的 `{"response_format":null}` 关闭 JSON 模式。每个定位探针需为所有假设 ID 提供预测。Harness 保留合法探针和检查，并记录被丢弃的探针及原因。
 
 ## 原生观测与开发者检查
 
@@ -101,7 +101,7 @@ UE 回放使用 `ue_replay`，`scene` 指向工程内的关卡文件，例如 `C
 - `experiment.json` 的 `candidate` 指向候选工程。`checks_passed` 要求至少一条冻结目标检查在修复前失败、在保存后的候选上通过，并且目标和回归检查全部通过。`checks_failed` 表示实测有失败，`inconclusive` 表示证据不足，`no_changes` 表示游戏文件与初始输入一致。评测入口仍能为无改动候选记录官方成绩。
 - `changes.json` 列出新增、修改、移除的文件和修改前后 SHA-256。记录基于暂存后的源工程副本。
 - `diagnosis_and_repair.json` 记录定位假设、检查、复核意见及所保留的候选。`evidence_graph.json` 与 `events.jsonl` 可追到原生读取和具体编辑。`usage.json` 保存调用数、用量和耗时。
-- `events.jsonl` 记录协议错误、基线重测、阶段耗尽和每轮复修的预算分配。`reflection.attempts` 分别记录尝试写入的路径和实际字节发生变化的路径。`usage.json` 汇总报告恢复、批量读取恢复及跳过的定位探针。
+- `events.jsonl` 记录报告轮次、回复截断、基线重测、阶段耗尽和每轮复修的预算分配。诊断缺少有效报告时，已取得的工具读数仍可进入修复阶段，交接状态标为 `observations_only`。`reflection.attempts` 分别记录尝试写入的路径和实际字节发生变化的路径。
 
 运行自带测试可核验入口、文件权限、结构化交接和模型协议。
 

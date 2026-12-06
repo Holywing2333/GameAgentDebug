@@ -22,7 +22,7 @@ from gameplay_agent.harness import BudgetExceeded, Harness, Limits, Modules, Too
 from gameplay_agent.owner_trial import DESCRIPTION as TRIAL_DESCRIPTION, verify_owner_edit
 from gameplay_agent.ownership import Ownership
 from gameplay_agent.project import describe_changes, prepare_project
-from gameplay_agent.providers import create_provider, ProviderError
+from gameplay_agent.providers import concise_provider, create_provider, ProviderError
 from gameplay_agent.workspace import Workspace
 from calibrate import digest, save_json
 
@@ -255,10 +255,14 @@ def run_cell(args):
             return 0
         if sys.stdin.isatty() and not os.environ.get(provider.key_env):
             provider = replace(provider, api_key=getpass(f"{provider.key_env} ({provider.base_url}): "))
+        concise = concise_provider(provider)
+        if concise is not None:
+            receipt["concise_api_options"] = concise.options
         workspace = Workspace(task.workspace, can_write=task.writable)
         harness = Harness(task, workspace, provider, modules, limits, run, single=args.single,
                           review=not args.no_review, policy=args.probe_policy,
-                          reflection_policy=args.reflection_policy, developer_checks=developer_checks)
+                          reflection_policy=args.reflection_policy, developer_checks=developer_checks,
+                          concise_provider=concise)
         receipt["status"] = "generating"
         save_json(record, receipt)
         state = harness.execute()

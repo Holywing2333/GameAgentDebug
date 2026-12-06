@@ -196,15 +196,24 @@ class EvidenceGraph:
 
     def compact_history(self, history):
         """Keep the latest tool result whole and summarize older indexed results."""
+        def excerpt(row, threshold):
+            if "evidence_event" not in row or len(row.get("output", "")) <= threshold:
+                return row
+            return {"ok": row["ok"], "evidence_event": row["evidence_event"],
+                    "observed_revision": row["observed_revision"], "excerpt": row["output"][:400]}
+
         for message in history[1:-1:2]:
             content = message["content"]
             if len(content) <= 2000:
                 continue
             result = json.loads(content)
-            if "evidence_event" not in result:
+            if "reads" in result:
+                compact = {"reads": [excerpt(row, 1000) for row in result["reads"]]}
+            else:
+                compact = excerpt(result, 2000)
+            if compact == result:
                 continue
-            summary = _encode({"ok": result["ok"], "evidence_event": result["evidence_event"],
-                               "observed_revision": result["observed_revision"], "excerpt": result["output"][:400]})
+            summary = _encode(compact)
             self.counts["compacted_result_chars"] += len(content) - len(summary)
             message["content"] = summary
 

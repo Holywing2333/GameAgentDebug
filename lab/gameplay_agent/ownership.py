@@ -117,6 +117,10 @@ class Ownership:
             else:
                 notes.append("Instanced scene is not an external text scene")
             break
+        if entry is None and not rows and "/" not in node:
+            paths = sorted(name for name in sections if name.rpartition("/")[2] == node)
+            if paths:
+                notes.append("Use a full node path from the scene root. Matches include " + ", ".join(paths[:4]))
 
     def unity(self, ws, path, object_id, prop, target, rows, notes, seen, load):
         if (path, object_id) in seen or len(seen) >= 12:
@@ -239,7 +243,8 @@ class Ownership:
     def register(self, modules):
         modules.tools["trace_property"] = Tool(
             'args {path,object,property,source_id?}. Trace persistent declarations in Godot .tscn (object "." or '
-            'relative node path) and Unity text assets (object = local fileID string; for PrefabInstance also '
+            'full path relative to the scene root, such as Devices/MovingPlatform) and Unity text assets '
+            '(object = local fileID string; for PrefabInstance also '
             'source_id = source component fileID string). Returns native owners, versions and scalar edit anchors. '
             'These are serialized values; verify live behavior separately.', False, self.trace)
         modules.tools["set_observed_value"] = Tool(

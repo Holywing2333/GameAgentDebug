@@ -73,6 +73,18 @@ def _swe(source, run):
     workspace = run / "workspace"
     _copy_tree(package / "visible", workspace)
     prompt = (workspace / "PROMPT.md").read_text(encoding="utf-8-sig")
+    if mode == "bugfix":
+        # Give each role the public objective and step-by-step symptom at the outset.
+        material = []
+        for name in ("BUGFIX_TASK.md", "BUG_REPORT.md", "GAMEPLAY_REQUIREMENTS.md"):
+            path = workspace / name
+            if path.is_file():
+                with path.open(encoding="utf-8-sig") as stream:
+                    text = stream.read(4097)
+                suffix = "\n[Excerpt. Read the full file if needed.]" if len(text) > 4096 else ""
+                material.append(f"Public task material, {name}\n{text[:4096]}{suffix}")
+        if material:
+            prompt = "\n\n".join([*material, prompt])
     layout = {
         "brief": "Build the Godot project under game/. Write GDD.md and contractual tapes at workspace root.",
         "gdd": "Build the Godot project under game/. Write contractual tapes at workspace root.",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import itertools
 import os
 from pathlib import Path, PureWindowsPath
@@ -328,12 +329,25 @@ class WriteJournal:
         self.workspace = workspace
         self.backups = backups
         self.files = {}
+        self.original_digests = {}
         self.created_parents = set()
         self.can_restore = backups is not None
 
     @property
     def paths(self):
         return [path.relative_to(self.workspace.root).as_posix() for path in self.files]
+
+    @staticmethod
+    def _digest(path):
+        if not path.is_file():
+            return None
+        with path.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").digest()
+
+    @property
+    def changed_paths(self):
+        return [path.relative_to(self.workspace.root).as_posix()
+                for path, initial in self.original_digests.items() if self._digest(path) != initial]
 
     def record(self, path, *, single_destination):
         dest = self.workspace.path(path, writing=True)
@@ -344,6 +358,7 @@ class WriteJournal:
         self.can_restore = self.can_restore and single_destination
         if dest in self.files:
             return
+        self.original_digests[dest] = self._digest(dest)
         saved = None
         if self.can_restore:
             if dest.is_file():

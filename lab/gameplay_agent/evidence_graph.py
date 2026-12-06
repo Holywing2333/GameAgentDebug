@@ -11,7 +11,8 @@ from .replay import coordinate
 
 
 DESCRIPTION = (
-    'args {check_index?,observation_id?,path?,object?,property?,limit?}. Follow recorded gameplay evidence to '
+    'args {check_index?,observation_id?,path?,object?,property?,limit?}. Returns up to four locations. '
+    'Follow recorded gameplay evidence to '
     'serialized owners, Blueprint pins, or source lines. Use a frozen check index, observation ID, or visible asset path '
     'and its native object ID. Populate the graph with read/inspect, trace_property, bp_graph, and '
     'native replays such as godot_replay or ue_replay when available. Querying runs no engine. '
@@ -390,8 +391,9 @@ class EvidenceGraph:
         index, event, limit = args.get("check_index"), args.get("observation_id"), args.get("limit", 3)
         if any(type(value) is not int or value < 0 for value in (index, event) if value is not None):
             raise ValueError("check_index and observation_id require non-negative integers")
-        if type(limit) is not int or not 1 <= limit <= 4:
-            raise ValueError("limit must be from 1 to 4")
+        if type(limit) is not int or limit < 1:
+            raise ValueError("limit must be a positive integer")
+        limit = min(limit, 4)
         if any(not isinstance(args[k], str) for k in ("path", "object", "property") if k in args):
             raise ValueError("path, object and property must be strings")
         if "path" not in args and ("object" in args or "property" in args):

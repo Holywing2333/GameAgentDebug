@@ -10,6 +10,23 @@ from test_gameplay_godot import FIXTURE
 
 
 class OwnershipTests(unittest.TestCase):
+    def test_godot_short_name_points_to_a_full_node_path(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp)
+            (path / "world.tscn").write_text(
+                '[gd_scene format=3]\n[node name="World" type="Node3D"]\n'
+                '[node name="Devices" type="Node3D" parent="."]\n'
+                '[node name="Deck" type="Node3D" parent="Devices"]\nprocess_priority = 3\n',
+                encoding="utf-8",
+            )
+            ownership = Ownership()
+            spec = {"path": "world.tscn", "object": "Deck", "property": "process_priority"}
+            result = json.loads(ownership.trace(Workspace(path), spec, 1))
+            self.assertEqual(result["declarations"], [])
+            self.assertIn("Devices/Deck", result["notes"][0])
+            full = json.loads(ownership.trace(Workspace(path), {**spec, "object": "Devices/Deck"}, 1))
+            self.assertEqual(full["declarations"][0]["value"], "3")
+
     def test_godot_instance_template_and_script_order(self):
         with TemporaryDirectory() as temp:
             project = Path(temp) / "project"

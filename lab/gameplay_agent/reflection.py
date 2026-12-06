@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Callable
 
+from . import evidence
 from .workspace import WriteJournal
 
 
@@ -30,7 +31,7 @@ def route_by_evidence(previous, current):
     missing = tuple(i for i, row in enumerate(current) if row["matched"] is None)
     if missing or not current:
         return Route("inspect_unmeasured_checks", missing)
-    return Route("review_verified_candidate")
+    return Route("review_candidate")
 
 
 @dataclass(frozen=True)
@@ -48,25 +49,15 @@ POLICIES = {
 }
 
 
-def _linear(harness, state, specs):
-    """The v0.1 repair and review loop used for ablations."""
-    for revision in range(harness.limits.revisions + 1):
-        remaining = harness.limits.calls - harness.calls
-        reserve = max(2, remaining // 5) if harness.review else 0
-        state["repair"] = harness.stage("repair", state, max(1, remaining - reserve))
-        after = harness.check(specs)
-        state["after"] = after
-        if harness.guard_results:
-            state["derived_regressions"] = harness.guard_results
-        harness.log("candidate_checks", revision=revision, checks=after)
-        issues = any(row["matched"] is False for row in [*after, *harness.guard_results])
-        if harness.review:
-            state["review"] = harness.stage("review", state, max(1, min(reserve, harness.limits.calls-harness.calls)))
-            issues |= state["review"]["revise"]
-        if (not issues or revision == harness.limits.revisions
-                or harness.limits.calls - harness.calls < (2 if harness.review else 1)):
-            break
-    return state
+def _attempt_budget(harness, revision):
+    remaining = harness.limits.calls - harness.calls
+    review = min(max(1, remaining // 5), max(0, remaining - 2)) if harness.review else 0
+    repair = remaining - review
+    # Leave a later pass room for an actual edit, a report and an optional review.
+    minimum_retry = 2 + int(harness.review)
+    if revision < harness.limits.revisions and repair >= 2 + minimum_retry:
+        repair -= min(repair - 2, max(minimum_retry, remaining // 3))
+    return repair, review
 
 
 def _can_revise(harness, revision):
@@ -87,6 +78,10 @@ def _role_context(state, focus):
     summaries = {
         stage: _check_summary(state[stage], range(len(state[stage]))) for stage in ("before", "after")
     }
+    for initial, current in zip(summaries["before"], summaries["after"], strict=True):
+        if initial == current:
+            current.pop("observation")
+            current["same_as_before"] = True
     if state.get("derived_regressions"):
         summaries["derived_regressions"] = _guard_summary(state["derived_regressions"])
     return {**state, **summaries, **focus}
@@ -119,9 +114,6 @@ def repair(harness, state):
     """Run a bounded sequence of guarded repair attempts and retain the selected candidate."""
     policy = harness.reflection_policy
     specs = state["diagnosis"]["checks"]
-    if policy.choose is None:
-        return _linear(harness, state, specs)
-
     state["after"] = state["before"]
     selected = None  # The original visible project until a repair candidate is retained.
     focus = {}
@@ -130,8 +122,7 @@ def repair(harness, state):
         previous, parent = state["after"], selected
         previous_guards = harness.guards.copy()
         previous_guard_results = harness.guard_results
-        remaining = harness.limits.calls - harness.calls
-        reserve = min(max(1, remaining // 5), max(1, remaining - 2)) if harness.review else 0
+        allowance, reserve = _attempt_budget(harness, revision)
         guard_available = ("verify_owner_edit" in harness.modules.tools
                            and "verify_owner_edit" not in harness.modules.disabled)
         protect = policy.restore_passing and (guard_available or bool(previous_guards)
@@ -144,19 +135,24 @@ def repair(harness, state):
             journal = WriteJournal(harness.workspace, Path(folder) if folder else None)
             harness.write_journal = journal
             try:
-                patch = harness.stage("repair", _role_context(state, focus), max(1, remaining-reserve))
+                patch = harness.stage("repair", _role_context(state, focus), allowance, allow_incomplete=True)
             finally:
                 harness.write_journal = None
             after = harness.check(specs)
             guard_results = harness.guard_results
             guard_failures = [row for row in guard_results if row["matched"] is False]
+            changed = journal.changed_paths
             harness.log("candidate_checks", revision=revision, checks=after)
-            route = policy.choose(previous, after)
-            if guard_failures:
+            route = policy.choose(previous, after) if policy.choose else Route("review_candidate")
+            if guard_failures and policy.restore_passing:
                 route = Route("restore_affected_instances", restore=True, defer_review=True)
-            elif route.name == "review_verified_candidate" and any(row["matched"] is None for row in guard_results):
-                route = Route("inspect_unmeasured_affected_instances")
-            restored = bool(route.restore and journal.can_restore and journal.paths)
+            elif not changed and selected is None:
+                route = Route("persist_repair")
+            elif policy.choose and route.name == "review_candidate":
+                proof = evidence.verification([*after, *guard_results], before=state["before"])
+                route = Route("review_verified_candidate" if proof["status"] == "checks_passed"
+                              else "inspect_unverified_candidate")
+            restored = bool(route.restore and journal.can_restore and changed)
             tested_version = graph.revision if graph is not None else None
             changes = graph.changes(checkpoint, route.focus) if graph is not None else []
             if restored:
@@ -169,16 +165,26 @@ def repair(harness, state):
                 harness.guard_results = previous_guard_results
                 harness.reflection_usage["rollbacks"] += 1
 
-        if not restored:
+        if not restored and changed:
             selected = revision
-            state.update(repair=patch, after=after)
+        if not restored:
+            state["after"] = after
+            if changed or selected is None:
+                state["repair"] = patch if patch is not None else {"status": "stage_incomplete"}
+                state.pop("review", None)
             if guard_results:
                 state["derived_regressions"] = guard_results
-            state.pop("review", None)
+            else:
+                state.pop("derived_regressions", None)
 
         # Give the next role the observed failure and concrete write set, while
         # the ordinary handoff describes the candidate currently on disk.
-        focus = {"reflection_subgoal": _handoff(route, after, journal.paths, restored, selected)}
+        focus = {"reflection_subgoal": _handoff(route, after, changed, restored, selected)}
+        if route.name == "persist_repair":
+            focus["reflection_subgoal"]["instruction"] = (
+                "The workspace still has its initial gameplay files. Use the strongest measured cause to make "
+                "one small persistent repair, then read it back. Report any unresolved blocker precisely."
+            )
         if rejected_evidence is not None:
             focus["reflection_subgoal"]["rejected_evidence"] = rejected_evidence
         if changes:
@@ -188,6 +194,7 @@ def repair(harness, state):
         deferred = bool(harness.review and route.defer_review and _can_revise(harness, revision))
         attempt = {"revision": revision, "parent_revision": parent, "retained_revision": selected,
                    "route": route.name, "focus_check_indices": route.focus, "write_paths": journal.paths,
+                   "persisted_write_paths": changed, "repair_allowance": allowance, "review_allowance": reserve,
                    "check_matches": [row["matched"] for row in after], "rolled_back": restored,
                    "rollback_available": journal.can_restore, "review_deferred": deferred}
         if graph is not None:
@@ -197,14 +204,15 @@ def repair(harness, state):
             attempt["derived_regressions"] = _guard_summary(guard_results)
         attempts.append(attempt)
         harness.log("reflection_decision", **attempt)
-        issues = restored or bool(guard_failures) or any(row["matched"] is False for row in after)
+        issues = (restored or selected is None or patch is None or bool(guard_failures)
+                  or any(row["matched"] is False for row in after))
         if deferred:
             harness.reflection_usage["deferred_reviews"] += 1
-        elif harness.review:
-            allowance = max(1, min(reserve, harness.limits.calls-harness.calls))
-            state["review"] = harness.stage("review", _role_context(state, focus), allowance)
-            issues |= state["review"]["revise"]
-            if state["review"]["revise"] and not route.defer_review:
+        elif reserve:
+            feedback = harness.stage("review", _role_context(state, focus), reserve, allow_incomplete=True)
+            state["review"] = feedback if feedback is not None else {"status": "stage_incomplete"}
+            issues |= feedback is None or bool(feedback["revise"])
+            if feedback and feedback["revise"] and route.name != "persist_repair":
                 focus["reflection_subgoal"]["subgoal"] = "address_review_findings"
         if not issues or not _can_revise(harness, revision):
             break

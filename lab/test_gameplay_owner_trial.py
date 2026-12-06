@@ -95,7 +95,7 @@ class OwnerTrialTests(unittest.TestCase):
         plan = {"checks": [CHECKS[0]], "probes": []}
         before = self.harness.check(plan["checks"])
 
-        def stage(*_):
+        def stage(*_, **_options):
             self.assertTrue(self.trial(0, "true")["applied"])
             # A later ordinary edit damages a sibling that was only observed,
             # so only the adopted regression guard detects the damage.

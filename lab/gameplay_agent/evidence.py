@@ -139,19 +139,27 @@ def freeze_checks(developer, proposed):
     return frozen
 
 
-def verification(rows):
-    """Summarize observed candidate checks without promoting missing evidence to a pass."""
+def restored_targets(before, after):
+    """Identify unchanged check specifications that measured a failing target and now pass."""
+    return [index for index, (initial, current) in enumerate(zip(before, after))
+            if initial["check"] == current["check"] and initial["check"]["purpose"] == "target"
+            and initial["matched"] is False and current["matched"] is True]
+
+
+def verification(rows, *, before=()):
+    """Summarize results and require a measured target transition for a verified repair."""
     totals = {}
     for purpose in ("target", "regression"):
         matches = [row["matched"] for row in rows if row["check"]["purpose"] == purpose]
         totals[purpose] = {"passed": matches.count(True), "failed": matches.count(False),
                            "unmeasured": matches.count(None)}
+    restored = restored_targets(before, rows)
     status = "inconclusive"
     if any(row["matched"] is False for row in rows):
         status = "checks_failed"
-    elif totals["target"]["passed"] and all(row["matched"] is True for row in rows):
+    elif restored and all(row["matched"] is True for row in rows):
         status = "checks_passed"
-    return {"status": status, **totals}
+    return {"status": status, "restored_target_indices": restored, **totals}
 
 
 def probe(plan, policy, limit, observe):

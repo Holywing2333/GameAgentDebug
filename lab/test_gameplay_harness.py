@@ -159,7 +159,8 @@ class ProtocolTest(unittest.TestCase):
             self.assertEqual([r["matched"] for r in audit["before"]], [False, True])
             self.assertEqual([r["matched"] for r in audit["after"]], [True, True])
             usage = json.loads((run / "usage.json").read_text(encoding="utf-8"))
-            self.assertEqual(usage["protocol"], {"rejected_replies": 4, "recovered_reports": 1, "discarded_probes": 1})
+            self.assertEqual(usage["protocol"], {"rejected_replies": 4, "recovered_reports": 1,
+                                                 "recovered_read_batches": 0, "discarded_probes": 1})
             events = [json.loads(line) for line in (run / "events.jsonl").read_text(encoding="utf-8").splitlines()]
             errors = [r for r in events if r["kind"] == "protocol_error"]
             self.assertEqual([r["call"] for r in errors], [1, 2, 3, 4])
@@ -168,6 +169,83 @@ class ProtocolTest(unittest.TestCase):
             self.assertIn("expect", errors[3]["reason"])
             self.assertNotIn("game/malformed.tscn", [r["args"].get("path") for r in events if r["kind"] == "tool_call"])
             self.assertEqual(next(r for r in events if r["kind"] == "model_reply")["content"], markup)
+
+    def test_exploration_exhaustion_still_leaves_time_for_review_and_an_edit(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = root / "game"
+            project.mkdir()
+            (project / "doors.txt").write_text("door_A=closed\ndoor_B=open\n", encoding="utf-8")
+            prompt = root / "bug.md"
+            prompt.write_text("Open door A without closing door B.", encoding="utf-8")
+            read = action("read", path="doors.txt")
+            plan = report(hypotheses=["door wiring"], probes=[], checks=[
+                {**read, "purpose": "target", "expect": "door_A"},
+            ])
+            unsafe_batch = json.dumps(read) + json.dumps(action("edit", path="doors.txt", old="door_B=open",
+                                                                new="door_B=closed"))
+            read_batch = json.dumps(read) + json.dumps(action("search", path="doors.txt", query="door_B"))
+            turns = [plan, unsafe_batch, read_batch, read, report(revise=True, summary="No persisted fix"),
+                     action("edit", path="doors.txt", old="door_A=closed", new="door_A=open"),
+                     report(summary="Door A restored"), report(revise=False)]
+            run = root / "run"
+            with scripted_gateway(turns) as (route, requests), redirect_stdout(io.StringIO()):
+                status = main(["project", "--source", str(project), "--task-prompt", str(prompt),
+                               "--out", str(run), "--max-calls", "8", *route])
+            self.assertEqual(status, 0)
+            self.assertEqual(len(requests), 8)
+            receipt = json.loads((run / "experiment.json").read_text(encoding="utf-8"))
+            audit = json.loads((run / "diagnosis_and_repair.json").read_text(encoding="utf-8"))
+            attempts = audit["reflection"]["attempts"]
+            self.assertEqual(attempts[0]["route"], "persist_repair")
+            self.assertEqual(attempts[0]["persisted_write_paths"], [])
+            self.assertEqual(attempts[1]["persisted_write_paths"], ["doors.txt"])
+            self.assertEqual(audit["reflection"]["selected_revision"], 1)
+            self.assertEqual(receipt["verification"]["status"], "inconclusive")
+            self.assertEqual(receipt["verification"]["restored_target_indices"], [])
+            candidate = Path(receipt["candidate"])
+            self.assertEqual((candidate / "doors.txt").read_text(), "door_A=open\ndoor_B=open\n")
+            events = [json.loads(line) for line in (run / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertTrue(any(r["kind"] == "stage_incomplete" and r["stage"] == "repair" for r in events))
+            self.assertEqual([r["call"] for r in events if r["kind"] == "read_batch_recovered"], [3])
+            self.assertEqual([r["args"]["new"] for r in events
+                              if r["kind"] == "tool_call" and r["tool"] == "edit"], ["door_A=open"])
+            handoff, _ = json.JSONDecoder().raw_decode(requests[5]["messages"][1]["content"])
+            self.assertEqual(handoff["handoff"]["reflection_subgoal"]["subgoal"], "persist_repair")
+            self.assertTrue(handoff["handoff"]["review"]["revise"])
+
+    def test_swe_bugfix_keeps_an_unchanged_candidate_distinct_from_a_proven_repair(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = root / "package"
+            game = package / "visible/game"
+            game.mkdir(parents=True)
+            (package / "manifest.json").write_text(json.dumps({"game_id": "doors", "mode": "bugfix",
+                      "case_id": "one", "target_engine": "godot"}))
+            (game.parent / "PROMPT.md").write_text("Repair the visible game.", encoding="utf-8")
+            (game.parent / "BUG_REPORT.md").write_text("Door A stays closed when used.", encoding="utf-8")
+            (game / "project.godot").write_text("config_version=5\n", encoding="utf-8")
+            (game / "doors.txt").write_text("door_A=closed\n", encoding="utf-8")
+            read = action("read", path="game/doors.txt")
+            plan = report(hypotheses=["door"], probes=[], checks=[{**read, "purpose": "target", "expect": "door_A"}])
+            turns = [plan, action("edit", path="game/doors.txt", old="door_A", new="door_A"),
+                     report(summary="Reported a repair"), report(revise=False)]
+            run = root / "run"
+            with scripted_gateway(turns) as (route, requests), redirect_stdout(io.StringIO()) as stdout:
+                status = main(["swe-game", "--source", str(package), "--out", str(run),
+                               "--max-calls", "4", *route])
+            self.assertEqual(status, 0)
+            self.assertIn("Verification: no_changes", stdout.getvalue())
+            self.assertIn("Door A stays closed when used.", requests[0]["messages"][1]["content"])
+            receipt = json.loads((run / "experiment.json").read_text(encoding="utf-8"))
+            audit = json.loads((run / "diagnosis_and_repair.json").read_text(encoding="utf-8"))
+            self.assertEqual(receipt["status"], "submitted")
+            self.assertEqual(receipt["changed_files"], 0)
+            self.assertEqual(receipt["verification"]["status"], "no_changes")
+            self.assertIsNone(audit["reflection"]["selected_revision"])
+            attempt = audit["reflection"]["attempts"][0]
+            self.assertEqual(attempt["write_paths"], ["game/doors.txt"])
+            self.assertEqual(attempt["persisted_write_paths"], [])
 
     def test_probe_selection_and_inconclusive_results(self):
         h = ["a", "b", "c", "d"]

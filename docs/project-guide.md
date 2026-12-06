@@ -96,10 +96,12 @@ UE 回放使用 `ue_replay`，`scene` 指向工程内的关卡文件，例如 `C
 
 ## 审阅交付
 
-- `experiment.json` 的 `candidate` 指向候选工程。`verification` 分别记录目标和回归中通过、失败及未测的项，包括保存后复测的派生回归。`checks_passed` 表示至少有一条目标检查且所有检查通过。`checks_failed` 表示实测有失败，`inconclusive` 表示证据不足。
+启用原生重放后，当修复前的检查没有测到目标失败且没有开发者检查时，Harness 可在首次写入前追加一次短诊断。只有实际测到失败的重放目标才会被纳入新的冻结检查。配置了复修时，Harness 为复核后的修改与报告留出调用额度。
+
+- `experiment.json` 的 `candidate` 指向候选工程。`checks_passed` 要求至少一条冻结目标检查在修复前失败、在保存后的候选上通过，并且目标和回归检查全部通过。`checks_failed` 表示实测有失败，`inconclusive` 表示证据不足，`no_changes` 表示游戏文件与初始输入一致。评测入口仍能为无改动候选记录官方成绩。
 - `changes.json` 列出新增、修改、移除的文件和修改前后 SHA-256。记录基于暂存后的源工程副本。
 - `diagnosis_and_repair.json` 记录定位假设、检查、复核意见及所保留的候选。`evidence_graph.json` 与 `events.jsonl` 可追到原生读取和具体编辑。`usage.json` 保存调用数、用量和耗时。
-- 诊断阶段耗尽调用预算时，可在 `events.jsonl` 中按调用查看 `protocol_error` 和响应结束原因。`report_recovered` 记录去除 JSON 报告末尾多余的单个 `}`，`diagnostic_probes_skipped` 记录跳过的探针。`usage.json` 的 `protocol` 汇总这些事件。
+- `events.jsonl` 记录协议错误、基线重测、阶段耗尽和每轮复修的预算分配。`reflection.attempts` 分别记录尝试写入的路径和实际字节发生变化的路径。`usage.json` 汇总报告恢复、批量读取恢复及跳过的定位探针。
 
 运行自带测试可核验入口、文件权限、结构化交接和模型协议。
 

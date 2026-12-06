@@ -20,8 +20,12 @@
 ~~~mermaid
 %%{init: {"flowchart": {"nodeSpacing": 28, "rankSpacing": 30}}}%%
 flowchart TB
-    START(["工程副本与复现信息"]) --> BASE["定位 Agent 冻结检查<br/>读取修复前基线"]
-    BASE --> FIX["修复 Agent 提出编辑位置"]
+    START(["工程副本与复现信息"]) --> BASE["定位 Agent 读取修复前基线"]
+    BASE --> WITNESS{"有失败的原生目标读数？"}
+    WITNESS -->|可重放且待复现| RERUN["写入前追加短诊断"]
+    WITNESS -->|已测或按现有判据继续| FREEZE["冻结目标和回归检查"]
+    RERUN --> FREEZE
+    FREEZE --> FIX["修复 Agent 提出编辑位置<br/>Harness 预留复修预算"]
     FIX --> TRIAL{"单声明试改？"}
     TRIAL -->|先验证再写入| BRANCH["隔离试改 · 对齐重放<br/>通过后保存单资产"]
     TRIAL -->|直接编辑| REPLAY["同条件复测与读回"]
@@ -32,7 +36,8 @@ flowchart TB
     RESTORE --> RETRY{"预算允许复修？"}
     RETRY -->|派发子目标| FIX
     RETRY -->|本轮结束| REVIEW["复核 Agent 审阅候选"]
-    DECIDE -->|通过或未测| REVIEW
+    DECIDE -->|无持久化改动| REVIEW
+    DECIDE -->|其他结果| REVIEW
     REVIEW -->|需复修且有预算| FIX
     REVIEW -->|结束| OUTPUT(["候选工程 · 文件变更 · 复测证据"])
 
@@ -40,9 +45,9 @@ flowchart TB
     classDef role fill:#e7f1ff,stroke:#6186b7,color:#193255
     classDef measure fill:#e4f2ee,stroke:#558e80,color:#153d35
     classDef recover fill:#fff0dc,stroke:#b48046,color:#503413
-    class START,TRIAL,DECIDE,RETRY,OUTPUT neutral
+    class START,WITNESS,TRIAL,DECIDE,RETRY,OUTPUT neutral
     class FIX,REVIEW role
-    class BASE,BRANCH,REPLAY measure
+    class BASE,RERUN,FREEZE,BRANCH,REPLAY measure
     class RESTORE recover
 ~~~
 
@@ -64,7 +69,7 @@ flowchart TB
 
 ### 3.3 在写入前冻结目标与回归判据
 
-Harness 在修复前记录目标行为和相邻回归行为的初始读数，在候选上按同样的工具与参数重测。检查值包括匹配、实测不匹配和无法测量。实测不匹配或复核角色指出问题会在预算允许时触发复修。门体夹具覆盖一条失败目标和两条原本成立的行为，使只修了目标却伤及邻门的候选可被检出。
+Harness 在修复前记录目标行为和相邻回归行为的初始读数，在候选上按同样的工具与参数重测。原生工具可用且初始目标尚未复现时，可以在首次写入前尝试修订检查方案。已验证修复要求至少一项冻结目标从实测失败变为通过，同时通过全部回归检查。门体夹具覆盖一条失败目标和两条原本成立的行为，使只修了目标却伤及邻门的候选可被检出。
 
 用 `--no-review` 评估独立复核，用 `--single` 比较共享一个角色上下文的编排。对照可分别观察修复目标、邻近行为、修改范围和预算消耗。
 
@@ -73,7 +78,7 @@ Harness 在修复前记录目标行为和相邻回归行为的初始读数，在
 ReAcTree 用子目标组织智能体，并通过顺序和回退节点选择执行路径。这里将子目标落到游戏工程的一次候选修复上。冻结检查相当于候选分支的判据，文件恢复为下一个复修子目标建立已知的起点。 [ReAcTree 论文](https://arxiv.org/abs/2511.02424) · [作者实现](https://github.com/Choi-JaeWoo/ReAcTree)
 
 1. **保护已经通过的行为。** 若上一保留候选某项检查通过，本轮重放实测失败，优先处理这项退化。工作区仅备份本轮第一次尝试写入的各个文件，包含文本与原生资产。单目的地写入可撤销时，恢复上一候选，再把失败观测和写入路径交给修复角色。新建文件随该分支撤销。会写入多个未声明文件的扩展使本轮关闭自动恢复，依然保留读数用于复修。
-2. **按未满足的检查复修。** 目标仍失败时，将具体目标判据送入下一轮。只剩已存在的回归不匹配时，聚焦该回归。已有明确失败且预算够用时直接复修，最终候选仍进入独立复核。返回读取错误、缺失字段或环境未测量时，保留未知状态并交给复核。复修与复核的短交接用零起始的检查索引引用 `diagnosis.checks`，每条长回放参数只在定义中携带一次。
+2. **按未满足的检查复修。** Harness 在首轮修复前预留第二轮的调用额度。目标仍失败时，将具体目标判据送入下一轮。若候选没有持久化变更，复修接收待落盘的子目标与复核意见。已有明确失败且预算够用时，可直接复修。复修与复核的短交接用零起始索引引用 `diagnosis.checks`，相同的检查实参或读数共用一份记录。
 3. **同一候选共享一次原生读数。** 同一批冻结检查中，如果工具和实参完全一致，多条断言可从一次重放读取不同的 JSON 字段。候选被编辑后重新执行检查。自动恢复后，使用此前已验证的对应候选读数。这样把原生重放成本和复核调用保留给确实需要重新观察或判断的位置。
 
 门体对照中，第一次候选用共享规则打开了目标门，也误开了应保持锁定的邻门。反思层记录退化读数，恢复共享脚本，然后复修到故障门自己的场景实例。消融可将 `--reflection-policy` 切成 `linear`，以每轮修复、检查、复核的顺序作为对照。两组共用目标与回归判据，并比较实际模型调用、原生探针调用、token 与耗时。

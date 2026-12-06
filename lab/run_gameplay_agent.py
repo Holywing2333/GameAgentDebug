@@ -243,7 +243,8 @@ def run_cell(args):
             seconds = args.timeout
         limits = Limits(args.max_calls, seconds or None, args.reply_tokens, args.max_probes, args.max_revisions,
                         args.output_token_budget, args.max_native_calls)
-        before_files = {} if project and not args.dry_run else None
+        bugfix_package = task.benchmark == "swe-game" and task.metadata.get("mode") == "bugfix"
+        before_files = {} if (project or bugfix_package) and not args.dry_run else None
         receipt.update(task=task.task_id, engine=task.engine, task_metadata=task.metadata,
                        workspace=str(task.workspace), visible_input=fingerprint(task.workspace, file_hashes=before_files),
                        prompt_sha256=hashlib.sha256(task.prompt.encode("utf-8")).hexdigest(),
@@ -267,16 +268,27 @@ def run_cell(args):
         generation_usage = harness.usage()
         candidate = finalize(task)
         bundle = Path(task.metadata.get("candidate_bundle", candidate))
-        after_files = {} if project else None
+        after_files = {} if before_files is not None else None
         candidate_digest = fingerprint(bundle, file_hashes=after_files)
-        if project:
+        verified = [*state["after"], *state.get("derived_regressions", [])]
+        receipt["verification"] = {**evidence.verification(verified, before=state["before"]),
+                                   "review_requested_changes": state.get("review", {}).get("revise")}
+        if before_files is not None:
+            if bugfix_package and "game/project.godot" in before_files:
+                # Compare the delivered game rather than the surrounding task material.
+                before_files = {path: sha for path, sha in before_files.items() if path.startswith("game/")}
+                after_files = {path: sha for path, sha in after_files.items() if path.startswith("game/")}
+            elif bugfix_package:
+                # Older staged layouts can use another directory name before collection.
+                after_files = {}
+                fingerprint(task.workspace, file_hashes=after_files)
             changes = describe_changes(before_files, after_files)
             save_json(run / "changes.json", changes)
             receipt["changed_files"] = len(changes["files"])
-            verified = [*state["after"], *state.get("derived_regressions", [])]
-            receipt["verification"] = {**evidence.verification(verified),
-                                       "review_requested_changes": state.get("review", {}).get("revise")}
+            if not changes["files"]:
+                receipt["verification"]["status"] = "no_changes"
         receipt.update(status="submitted", candidate=str(candidate), candidate_digest=candidate_digest)
+        print(f"Verification: {receipt['verification']['status']}")
         print(f"Candidate: {candidate}")
         return 0
     except KeyboardInterrupt:

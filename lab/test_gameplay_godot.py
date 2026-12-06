@@ -97,7 +97,10 @@ class GodotTests(unittest.TestCase):
                               encoding="utf-8")
             spec = {"path": "world.tscn", "object": "door_a", "property": "opens_on_use"}
             anchor = json.loads(Ownership().trace(Workspace(project), spec, 1))["declarations"][0]["anchor"]
+            structural = {**action("read", path="world.tscn"), "purpose": "target", "expect": 'name="door_a"'}
             turns = iter([
+                report(hypotheses=["instance override"], probes=[], checks=[structural]),
+                action("godot_replay", **trace("door_a")),
                 action("trace_property", **spec),
                 report(hypotheses=["shared default", "instance override"],
                        probes=[{**probe("door_b"), "predictions": {"shared default": False, "instance override": True}}],
@@ -108,7 +111,7 @@ class GodotTests(unittest.TestCase):
                 report(summary="Repaired the saved instance override"),
                 report(summary="Verified target and both neighboring doors", revise=False),
             ])
-            with scripted_gateway(turns) as (route, _), redirect_stdout(io.StringIO()):
+            with scripted_gateway(turns) as (route, requests), redirect_stdout(io.StringIO()):
                 code = main(["project", "--source", str(project), "--task-prompt", str(prompt), "--out", str(run),
                              "--godot-bin", os.environ["GAMEPLAY_TEST_LINUX_GODOT"], "--timeout", "240", *route])
             self.assertEqual(code, 0)
@@ -116,6 +119,10 @@ class GodotTests(unittest.TestCase):
             self.assertEqual(audit["localization"]["remaining"], ["instance override"])
             self.assertEqual([r["matched"] for r in audit["before"]], [False, True, True])
             self.assertEqual([r["matched"] for r in audit["after"]], [True, True, True])
+            self.assertIn("The target failure is still unmeasured", requests[1]["messages"][1]["content"])
+            receipt = json.loads((run / "experiment.json").read_text(encoding="utf-8"))
+            self.assertEqual(receipt["verification"]["status"], "checks_passed")
+            self.assertEqual(receipt["verification"]["restored_target_indices"], [0])
             self.assertEqual(scene.read_text(encoding="utf-8").count("opens_on_use = false"), 2)
 
 

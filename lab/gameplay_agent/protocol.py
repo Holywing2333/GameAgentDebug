@@ -3,6 +3,22 @@
 import json
 
 
+MAX_READ_BATCH = 3
+
+
+def _adjacent_objects(first, suffix):
+    """Normalize a bounded sequence of complete objects for read-batch validation."""
+    decoder = json.JSONDecoder()
+    objects = [first]
+    while suffix and len(objects) < MAX_READ_BATCH:
+        item, end = decoder.raw_decode(suffix)
+        objects.append(item)
+        suffix = suffix[end:].strip()
+    if suffix:
+        raise ValueError("Too many adjacent JSON objects")
+    return {"reads": objects}
+
+
 def decode_action(content):
     raw = content.strip()
     if raw.startswith("```") and raw.endswith("```"):
@@ -15,13 +31,16 @@ def decode_action(content):
     try:
         action = json.loads(raw)
     except json.JSONDecodeError as error:
-        if error.msg != "Extra data" or raw[error.pos:].strip() != "}":
+        if error.msg != "Extra data":
             raise ValueError(f"Invalid JSON: {error.msg} at character {error.pos}.") from None
+        suffix = raw[error.pos:].strip()
         action = json.loads(raw[:error.pos])
-        if (not isinstance(action, dict) or not isinstance(action.get("report"), dict)
-                or {"tool", "args"}.intersection(action)):
-            raise ValueError("Unexpected content after JSON. Return one object.") from None
-        # Recover only an unambiguously delimited report. A malformed tool action cannot write.
+        if suffix.startswith("{"):
+            action = _adjacent_objects(action, suffix)
+        elif (suffix != "}" or not isinstance(action, dict) or not isinstance(action.get("report"), dict)
+              or {"tool", "args"}.intersection(action)):
+            raise ValueError(f"Invalid JSON: {error.msg} at character {error.pos}.") from None
+        # The harness validates the entire recovered batch as built-in read-only actions.
         recovered = True
     if not isinstance(action, dict):
         raise ValueError("Expected a JSON object")

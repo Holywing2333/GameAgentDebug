@@ -6,6 +6,18 @@ import json
 MAX_READ_BATCH = 3
 
 
+def report_body(action, stage):
+    """Accept a plain-language handoff with an explicit review decision."""
+    body = action.get("report")
+    if (stage in ("repair", "review") and isinstance(body, str) and body.strip()
+            and action.keys() <= {"report", "revise"}):
+        body = {"summary": body}
+    if (stage == "review" and isinstance(body, dict) and "revise" not in body
+            and action.keys() <= {"report", "revise"} and type(action.get("revise")) is bool):
+        body = {**body, "revise": action["revise"]}
+    return body
+
+
 def _adjacent_objects(first, suffix):
     """Normalize a bounded sequence of complete objects for read-batch validation."""
     decoder = json.JSONDecoder()

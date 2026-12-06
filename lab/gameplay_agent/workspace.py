@@ -196,7 +196,9 @@ class Workspace:
         limit = _integer(limit, 1, 250)
         lines = self._text(self.path(path)).splitlines()
         prefix = f"[{len(lines)} lines]"
-        return "\n".join([prefix] + [f"{i + 1}: {lines[i]}" for i in range(start - 1, min(start - 1 + limit, len(lines)))])
+        selected = enumerate(lines[start - 1:start - 1 + limit], start)
+        # Preserve source coordinates and indentation without spending context on blank padding.
+        return "\n".join([prefix, *(f"{number}: {line if line.strip() else ''}" for number, line in selected)])
 
     def _search(self, query, path=".", pattern="*", offset=0, limit=40):
         needle = _string(query, "search query").casefold()

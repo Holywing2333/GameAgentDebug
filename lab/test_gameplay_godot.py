@@ -120,6 +120,8 @@ class GodotTests(unittest.TestCase):
             self.assertEqual([r["matched"] for r in audit["before"]], [False, True, True])
             self.assertEqual([r["matched"] for r in audit["after"]], [True, True, True])
             self.assertIn("The target failure is still unmeasured", requests[1]["messages"][1]["content"])
+            self.assertIn("with a small native replay", requests[1]["messages"][0]["content"])
+            self.assertEqual(audit["diagnosis"]["runtime_observations"][0]["tool"], "godot_replay")
             receipt = json.loads((run / "experiment.json").read_text(encoding="utf-8"))
             self.assertEqual(receipt["verification"]["status"], "checks_passed")
             self.assertEqual(receipt["verification"]["restored_target_indices"], [0])

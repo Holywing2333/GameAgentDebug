@@ -231,7 +231,7 @@ class ProtocolTest(unittest.TestCase):
             unsafe_batch = json.dumps(read) + json.dumps(action("edit", path="doors.txt", old="door_B=open",
                                                                 new="door_B=closed"))
             read_batch = json.dumps(read) + json.dumps(action("search", path="doors.txt", query="door_B"))
-            turns = [plan, unsafe_batch, read_batch, read, report(revise=True, summary="No persisted fix"),
+            turns = [plan, unsafe_batch, read_batch, read, {"revise": True, "report": "No persisted fix"},
                      action("edit", path="doors.txt", old="door_A=closed", new="door_A=open"),
                      report(summary="Door A restored"), report(revise=False)]
             run = root / "run"
@@ -259,6 +259,7 @@ class ProtocolTest(unittest.TestCase):
             handoff, _ = json.JSONDecoder().raw_decode(requests[5]["messages"][1]["content"])
             self.assertEqual(handoff["handoff"]["reflection_subgoal"]["subgoal"], "persist_repair")
             self.assertTrue(handoff["handoff"]["review"]["revise"])
+            self.assertEqual(handoff["handoff"]["review"]["summary"], "No persisted fix")
 
     def test_swe_bugfix_keeps_an_unchanged_candidate_distinct_from_a_proven_repair(self):
         with TemporaryDirectory() as directory:

@@ -12,7 +12,7 @@ from . import evidence, reflection
 from .evidence_graph import compact_arguments, request_key
 from .graph_sources import EXTRACTORS, relative
 from .owner_trial import measure_guards
-from .protocol import MAX_READ_BATCH, decode_action
+from .protocol import MAX_READ_BATCH, decode_action, report_body
 from .roles import ROLES
 
 
@@ -167,10 +167,11 @@ class Harness:
             self.graph.capture(self.workspace, spec, output, self.observation_id)
         return ok, output
 
-    def stage(self, name, handoff, allowance, *, allow_incomplete=False):
+    def stage(self, name, handoff, allowance, *, allow_incomplete=False, start_with_replay=()):
         """Exchange one action or a final report per model turn until the stage ends."""
         role = self.modules.roles[name]
         writable = name == "repair" and role.writable
+        pending_replay = set(start_with_replay)
         tools = self.workspace.describe(writable=writable, disabled=self.modules.disabled | self.modules.tools.keys())
         for key, tool in self.modules.tools.items():
             if key not in self.modules.disabled and (writable or not tool.writable):
@@ -180,7 +181,8 @@ class Harness:
         if writable and "verify_owner_edit" in self.modules.tools and "verify_owner_edit" not in self.modules.disabled:
             instruction += (" For an uncertain asset owner, use verify_owner_edit with a failed frozen gameplay "
                             "check and one scoped edit. Promote only by that tool when possible. Inconclusive "
-                            "trials need additional observations. Derived peer checks stay frozen after acceptance.")
+                            "trials need additional observations. For an observed serialized value without an anchor, "
+                            "use an exact bounded edit and replay it. Derived peer checks stay frozen after acceptance.")
         graph_queries = self.graph is not None and "query_evidence" not in self.modules.disabled
         if name == "diagnose" and self.reflection_policy.share_observations:
             instruction += (" When multiple checks can observe the same input sequence, use identical tool "
@@ -215,6 +217,9 @@ class Harness:
         report_system = (f"{identity} {role.instruction}\nThis turn is reserved for the final report. "
                          'Return a single JSON object with a "report" field. Use observations already gathered. '
                          "Keep the report short, explicitly state uncertainty, and omit tool actions.")
+        replay_system = (f"{identity} Reproduce the symptom on the original candidate with a small native replay. "
+                         'Return one JSON action as {"tool":"name","args":{}}. Use one of these replay tools.\n'
+                         + "\n".join(f"{key}: {self.modules.tools[key].description}" for key in sorted(pending_replay)))
         context = {"engine": self.task.engine, "task_prompt": self.task.prompt, "handoff": handoff}
         prefix = [{"role": "system", "content": system}, {"role": "user", "content": encode(context)}]
 
@@ -253,6 +258,8 @@ class Harness:
             report_only = turns_left <= report_turns
             if report_only:
                 messages[0] = {"role": "system", "content": report_system}
+            elif pending_replay:
+                messages[0] = {"role": "system", "content": replay_system}
             next_action = "Choose your next action."
             if report_only:
                 next_action = 'Return the final JSON object with "report" now.'
@@ -289,13 +296,16 @@ class Harness:
                     counts = f" ({reasoned} reasoning tokens)" if type(reasoned) is int else ""
                     raise ValueError(f"Model reached its response limit before emitting JSON{counts}.")
                 action, recovered = decode_action(reply.text)
-                report = action.get("report")
+                report = report_body(action, name)
                 if isinstance(report, dict):
                     if name == "diagnose":
                         report, rejected = evidence.prepare_diagnosis(report)
                         if rejected:
                             self.protocol_usage["discarded_probes"] += len(rejected)
                             self.log("diagnostic_probes_skipped", stage=name, call=self.calls, probes=rejected)
+                    if pending_replay and not report_only and not any(
+                            spec["purpose"] == "target" and spec["tool"] in pending_replay for spec in report["checks"]):
+                        raise ValueError("Use a native replay action or propose a native target check.")
                     if name == "review" and not isinstance(report.get("revise"), bool):
                         raise ValueError("review requires boolean revise")
                     if recovered:
@@ -307,6 +317,9 @@ class Harness:
                     return report
                 if report_only:
                     raise ValueError('This turn requires a JSON object with a "report" field.')
+                action_tool = action.get("tool")
+                if pending_replay and (not isinstance(action_tool, str) or action_tool not in pending_replay):
+                    raise ValueError("This baseline turn requires a native replay action.")
                 if "reads" in action:
                     batch = action["reads"]
                     allowed = STATIC_READS - self.modules.disabled - self.modules.tools.keys()
@@ -328,6 +341,8 @@ class Harness:
                     raise ValueError("Expected tool and args, or report")
                 else:
                     feedback = result(action, writable)
+                    if pending_replay and feedback["ok"]:
+                        pending_replay.clear()
                 last_error = None
             except (ValueError, KeyError) as exc:
                 last_error = str(exc)
@@ -383,13 +398,16 @@ class Harness:
             return plan, before
         baseline = [{"check": row["check"], "matched": row["matched"],
                      "excerpt": row["observation"][:300]} for row in before]
+        previous_observation = self.observation_id
         retry = self.stage("diagnose", {
             "diagnosis": plan, "baseline_checks": baseline, "replay_tools": sorted(replay),
             "instruction": "The target failure is still unmeasured in gameplay. Work on the untouched input. "
                            "Use a small replay of the failing mechanic and a nearby control. Return checks "
                            "whose target expectation fails now and would pass if behavior were repaired. "
                            "Keep stable regressions. Use actual scalar readings and exact scene paths.",
-        }, allowance, allow_incomplete=True)
+        }, allowance, allow_incomplete=True, start_with_replay=replay)
+        observations = [row for row in self.diagnostic_observations
+                        if row["observation_id"] > previous_observation and row["tool"] in replay]
         if retry and any(spec["purpose"] == "target" and spec["tool"] in replay for spec in retry["checks"]):
             regressions = [row["check"] for row in before
                            if row["check"]["purpose"] == "regression" and row["matched"] is True]
@@ -399,12 +417,12 @@ class Harness:
             if any(row["matched"] is False and row["check"]["purpose"] == "target"
                    and row["check"]["tool"] in replay for row in reproduced):
                 self.log("baseline_replan", adopted=True, reason="measured failing replay target")
-                return retry, reproduced
+                return {**retry, "runtime_observations": observations}, reproduced
             if existing_checks is not None:
                 # Other observations remain valid on the same unedited workspace.
                 self.graph.checks = existing_checks
         self.log("baseline_replan", adopted=False, reason="no failing replay target measured")
-        return plan, before
+        return ({**plan, "runtime_observations": observations} if observations else plan), before
 
     def execute(self):
         """Measure the initial candidate, repair it, then verify with the same checks."""

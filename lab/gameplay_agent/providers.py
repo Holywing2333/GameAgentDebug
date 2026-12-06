@@ -154,7 +154,14 @@ class ChatProvider:
             payload = {"model": self.model, "messages": messages, token_field: max_tokens, "stream": False}
             if self.api_format == "chat-stream":
                 payload.update(stream=True, stream_options={"include_usage": True})
-        payload.update(self.options)
+        options = self.options.copy()
+        response_format = options.pop("response_format", None)
+        payload.update(options)
+        if response_format is not None:
+            if self.api_format == "responses":
+                payload["text"] = {"format": response_format}
+            else:
+                payload["response_format"] = response_format
         request = Request(
             self.base_url + endpoint,
             data=json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8"),
@@ -209,8 +216,9 @@ def create_provider(provider: str, model: str, base_url: str | None = None,
     if api_format not in ("chat", "chat-stream", "responses"):
         raise ValueError("Unknown API format")
     options = {} if options is None else options
-    # Only sampling/reasoning controls may enter a public experiment receipt.
-    allowed = {"temperature", "top_p", "seed", "enable_thinking", "reasoning_effort", "reasoning", "thinking"}
+    # Keep untrusted request overrides and credentials out of experiment receipts.
+    allowed = {"temperature", "top_p", "seed", "enable_thinking", "reasoning_effort", "reasoning",
+               "thinking", "response_format"}
     if not isinstance(options, dict) or set(options) - allowed:
         raise ValueError("Unsupported provider options (allowed: " + ", ".join(sorted(allowed)) + ")")
     for name in ("temperature", "top_p"):
@@ -227,4 +235,6 @@ def create_provider(provider: str, model: str, base_url: str | None = None,
         raise ValueError("reasoning requires an effort field")
     if "thinking" in options and options["thinking"] not in ({"type": "enabled"}, {"type": "disabled"}):
         raise ValueError("thinking requires type enabled or disabled")
-    return ChatProvider(provider, model, url, env, api_format, options)
+    if options.get("response_format") not in (None, {"type": "text"}, {"type": "json_object"}):
+        raise ValueError("response_format requires type text, json_object or null")
+    return ChatProvider(provider, model, url, env, api_format, options.copy())

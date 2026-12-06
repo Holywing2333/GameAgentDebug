@@ -42,7 +42,9 @@ def scripted_gateway(turns):
                 return
             if callable(action):
                 action = action(body)
-            data = json.dumps({"model": "scripted-fixture", "choices": [{"message": {"content": json.dumps(action)}}],
+            content = action if isinstance(action, str) else json.dumps(action)
+            data = json.dumps({"model": "scripted-fixture", "choices": [{"message": {"content": content},
+                                                                        "finish_reason": "stop"}],
                                "usage": {"prompt_tokens": 13, "completion_tokens": 7}}).encode()
             self.send_response(200)
             self.end_headers()
@@ -113,6 +115,59 @@ class ProtocolTest(unittest.TestCase):
             # A second attempt cannot overwrite this candidate.
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 main(args)
+
+    def test_deepseek_diagnosis_recovers_and_reaches_repair(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = root / "package"
+            game = package / "visible/game"
+            game.mkdir(parents=True)
+            (package / "manifest.json").write_text(json.dumps({"game_id": "doors", "mode": "bugfix",
+                      "case_id": "one", "target_engine": "godot"}))
+            (game.parent / "PROMPT.md").write_text("Repair door A and preserve door B.")
+            (game / "project.godot").write_text("config_version=5\n")
+            (game / "world.tscn").write_text("door_A=false\ndoor_B=true\n")
+            read = action("read", path="game/world.tscn")
+            probes = [{**read, "predictions": {"H1": "door_A=true", "H2": "door_A=false"}},
+                      {**read, "predictions": {"instance": "door_A=false"}}]
+            checks = [{**read, "purpose": "target", "expect": "door_A=true"},
+                      {**read, "purpose": "regression", "expect": "door_B=true"}]
+            plan = report(summary="H1: script; H2: instance", hypotheses=["H1", "H2"], probes=probes, checks=checks)
+            invalid_check = report(**{**plan["report"], "checks": [{**read, "purpose": "target"}]})
+            markup = "<\uFF5C\uFF5CDSML\uFF5C\uFF5C calls>read</\uFF5C\uFF5CDSML\uFF5C\uFF5C calls>"
+            turns = [markup, "   ", json.dumps(action("read", path="game/malformed.tscn")) + "}",
+                     invalid_check, json.dumps({**plan, "gaps": []}) + "}",
+                     action("edit", path="game/world.tscn", old="door_A=false", new="door_A=true"),
+                     report(summary="Edited the instance"), report(revise=False, summary="Verified")]
+            run = root / "experiment"
+            with scripted_gateway(turns) as (route, requests), redirect_stdout(io.StringIO()):
+                args = ["swe-game", "--source", str(package), "--out", str(run), "--max-calls", "20",
+                        "--reflection-policy", "linear", *route, "--provider", "deepseek"]
+                self.assertEqual(main(args), 0)
+            self.assertEqual(len(requests), len(turns))
+            self.assertTrue(all(r["response_format"] == {"type": "json_object"} for r in requests))
+            self.assertNotIn(markup, json.dumps(requests, ensure_ascii=False))
+            self.assertIn('exactly the same IDs', requests[0]["messages"][0]["content"])
+            receipt = json.loads((run / "experiment.json").read_text(encoding="utf-8"))
+            self.assertEqual(receipt["status"], "submitted")
+            candidate = Path(receipt["candidate"])
+            self.assertEqual((candidate / "game/world.tscn").read_text(), "door_A=true\ndoor_B=true\n")
+            audit = json.loads((run / "diagnosis_and_repair.json").read_text(encoding="utf-8"))
+            self.assertEqual(audit["diagnosis"]["probes"], probes[:1])
+            self.assertEqual(audit["diagnosis"]["checks"], checks)
+            self.assertEqual(audit["localization"]["remaining"], ["H2"])
+            self.assertEqual([r["matched"] for r in audit["before"]], [False, True])
+            self.assertEqual([r["matched"] for r in audit["after"]], [True, True])
+            usage = json.loads((run / "usage.json").read_text(encoding="utf-8"))
+            self.assertEqual(usage["protocol"], {"rejected_replies": 4, "recovered_reports": 1, "discarded_probes": 1})
+            events = [json.loads(line) for line in (run / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+            errors = [r for r in events if r["kind"] == "protocol_error"]
+            self.assertEqual([r["call"] for r in errors], [1, 2, 3, 4])
+            self.assertIn("tool markup", errors[0]["reason"])
+            self.assertIn("Empty model response", errors[1]["reason"])
+            self.assertIn("expect", errors[3]["reason"])
+            self.assertNotIn("game/malformed.tscn", [r["args"].get("path") for r in events if r["kind"] == "tool_call"])
+            self.assertEqual(next(r for r in events if r["kind"] == "model_reply")["content"], markup)
 
     def test_probe_selection_and_inconclusive_results(self):
         h = ["a", "b", "c", "d"]

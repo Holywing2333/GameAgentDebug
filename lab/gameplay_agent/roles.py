@@ -13,11 +13,15 @@ ROLES = {
     "diagnose": Role(
         "Localize the failed gameplay transition (input, state, observable effect). Inspect visible "
         "materials. Compare plausible persistent owners such as code, resource default, scene override, "
-        "event wiring or data. When the requested behavior is missing, identify the implementation gap. Return a report "
-        "with summary, hypotheses (1-6 distinct short strings), probes and checks. A probe is "
-        '{"tool":name,"args":{},"predictions":{"hypothesis name":"unique literal in tool output"}}. '
-        "Choose discriminating positive observations. A check is "
-        '{"purpose":"target" or "regression","tool":name,"args":{},"expect":"literal"}; '
+        "event wiring or data. When the requested behavior is missing, identify the implementation gap. "
+        'Return a JSON report such as {"report":{"summary":"H1 script condition, H2 scene override",'
+        '"hypotheses":["H1","H2"],"probes":[{"tool":"read","args":{"path":"scene.tscn"},'
+        '"predictions":{"H1":"door_a_locked = false","H2":"door_a_locked = true"}}],'
+        '"checks":[{"purpose":"target","tool":"read","args":{"path":"scene.tscn"},"expect":"door_a_locked = false"},'
+        '{"purpose":"regression","tool":"read","args":{"path":"scene.tscn"},"expect":"door_b_locked = true"}]}}. '
+        "Keep hypotheses as 1-6 short IDs alone and explain them in summary. A probe uses exactly the same IDs. "
+        "Choose discriminating positive observations. Omit a probe if any prediction is unavailable. "
+        "Give each check a target or regression purpose and "
         "use stable, precise literals on the same public observation before/after repair. For JSON results use "
         'an additional "select" JSON pointer, e.g. "/observations/0/value", with scalar boolean, number or string '
         "expect/predictions. Prefer a failing target and an initially passing neighboring instance or route. "

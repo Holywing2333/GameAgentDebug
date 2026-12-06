@@ -85,7 +85,7 @@ def parser(*, project_only=False):
     p.add_argument("--base-url")
     p.add_argument("--key-env")
     p.add_argument("--api-format", choices=("chat", "chat-stream", "responses"), default="chat")
-    p.add_argument("--api-options", type=Path, help="JSON file of sampling/reasoning options, retained with the run")
+    p.add_argument("--api-options", type=Path, help="JSON file of sampling, reasoning and response format options")
     p.add_argument("--single", action="store_true", help="One role with shared conversation across stages")
     p.add_argument("--no-review", action="store_true")
     p.add_argument("--probe-policy", default="adaptive", help="adaptive, fixed, off or a registered plugin policy")
@@ -176,7 +176,10 @@ def read_developer_checks(path, modules):
 
 
 def run_cell(args):
-    options = json.loads(args.api_options.read_text(encoding="utf-8-sig")) if args.api_options else None
+    options = json.loads(args.api_options.read_text(encoding="utf-8-sig")) if args.api_options else {}
+    if args.provider == "deepseek" and isinstance(options, dict):
+        # The gameplay loop exchanges JSON; keep the generic provider usable by other callers.
+        options.setdefault("response_format", {"type": "json_object"})
     provider = create_provider(args.provider, args.model, args.base_url, args.key_env,
                                api_format=args.api_format, options=options)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")

@@ -61,6 +61,7 @@ class ProviderTests(unittest.TestCase):
                     self.assertEqual((path, auth), ("/v1/chat/completions", "Bearer dummy"))
                     self.assertEqual(data[limit], 100)
                     self.assertEqual(data["messages"][0]["content"], "测试")
+                    self.assertNotIn("response_format", data)
                     self.assertNotIn("dummy", str(client.metadata))
 
     def test_no_retries_redirects_or_error_body_disclosure(self):
@@ -71,6 +72,20 @@ class ProviderTests(unittest.TestCase):
                     client.complete([], timeout=3, max_tokens=10)
                 self.assertNotIn("secret", str(exc.exception))
                 self.assertEqual(len(captured), 1)
+
+    def test_chat_response_format_can_be_enabled_or_omitted(self):
+        with gateway() as (url, captured):
+            for fmt in ({"type": "json_object"}, None):
+                client = create_provider("deepseek", "m", url, "GAMEPLAY_TEST_KEY",
+                                         options={"response_format": fmt, "temperature": 0.1})
+                client.complete([], timeout=3, max_tokens=10)
+                data = captured[-1][2]
+                self.assertEqual(data["temperature"], 0.1)
+                self.assertEqual(data.get("response_format"), fmt)
+                self.assertEqual("response_format" in data, fmt is not None)
+        for fmt in ("json", {"type": "json_object", "extra": "anything"}, {"type": "unsupported"}):
+            with self.subTest(fmt=fmt), self.assertRaisesRegex(ValueError, "response_format"):
+                create_provider("deepseek", "m", options={"response_format": fmt})
 
     def test_usage_missing_and_truncated_completion(self):
         body = {"model": "actual", "choices": [{"message": {"content": None}, "finish_reason": "length"}]}
@@ -105,13 +120,16 @@ class ProviderTests(unittest.TestCase):
                     "output": [{"type": "reasoning"}, {"type": "message", "content": [
                         {"type": "output_text", "text": "完成"}]}]}
         with gateway(body=response) as (url, captured):
-            client = create_provider("gpt", "m", url, "GAMEPLAY_TEST_KEY", api_format="responses")
+            client = create_provider("gpt", "m", url, "GAMEPLAY_TEST_KEY", api_format="responses",
+                                     options={"response_format": {"type": "json_object"}})
             reply = client.complete([{"role": "user", "content": "任务"}], timeout=3, max_tokens=100)
             self.assertEqual((reply.text, reply.usage["prompt_tokens"], reply.usage["completion_tokens"]), ("完成", 12, 6))
             path, _, data = captured[0]
             self.assertEqual(path, "/v1/responses")
             self.assertEqual(data["max_output_tokens"], 100)
             self.assertFalse(data["store"])
+            self.assertEqual(data["text"]["format"], {"type": "json_object"})
+            self.assertNotIn("response_format", data)
 
     def test_endpoint_validation(self):
         for url in ("", "ftp://localhost", "http://public.example", "https://host/?key=private",

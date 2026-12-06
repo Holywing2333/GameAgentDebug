@@ -58,9 +58,13 @@ def _excerpt(output, values):
     return output[:1800]
 
 
-def _validate_observations(items, group, hypotheses=None):
+def _validate_observation_list(items, group):
     if not isinstance(items, list) or len(items) > MAX_CHECKS:
         raise ValueError(f"Provide 0-{MAX_CHECKS} {group}")
+
+
+def _validate_observations(items, group, hypotheses=None):
+    _validate_observation_list(items, group)
     for spec in items:
         if not isinstance(spec, dict) or not isinstance(spec.get("tool"), str) or not isinstance(spec.get("args"), dict):
             raise ValueError(f"Each {group} entry needs tool and args")
@@ -86,14 +90,35 @@ def validate_checks(items):
     _validate_observations(items, "checks")
 
 
-def validate(plan):
+def _hypotheses(plan):
     hypotheses = plan.get("hypotheses")
     if not isinstance(hypotheses, list) or not 1 <= len(hypotheses) <= 6:
         raise ValueError("Provide 1-6 hypotheses")
     if not all(isinstance(h, str) and h.strip() for h in hypotheses) or len(set(hypotheses)) != len(hypotheses):
         raise ValueError("Hypotheses must be distinct names")
+    return hypotheses
+
+
+def validate(plan):
+    hypotheses = _hypotheses(plan)
     _validate_observations(plan.get("probes"), "probes", hypotheses)
     validate_checks(plan.get("checks"))
+
+
+def prepare_diagnosis(plan):
+    """Keep a valid handoff even when individual optional probes cannot discriminate."""
+    hypotheses = _hypotheses(plan)
+    validate_checks(plan.get("checks"))
+    _validate_observation_list(plan.get("probes"), "probes")
+    probes, rejected = [], []
+    for index, spec in enumerate(plan["probes"]):
+        try:
+            _validate_observations([spec], "probes", hypotheses)
+        except ValueError as error:
+            rejected.append({"index": index, "reason": str(error)})
+        else:
+            probes.append(spec)
+    return {**plan, "probes": probes}, rejected
 
 
 def freeze_checks(developer, proposed):

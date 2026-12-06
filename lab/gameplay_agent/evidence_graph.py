@@ -7,13 +7,15 @@ import json
 import os
 
 from .graph_sources import relative
+from .replay import coordinate
 
 
 DESCRIPTION = (
     'args {check_index?,observation_id?,path?,object?,property?,limit?}. Follow recorded gameplay evidence to '
     'serialized owners, Blueprint pins, or source lines. Use a frozen check index, observation ID, or visible asset path '
     'and its native object ID. Populate the graph with read/inspect, trace_property, bp_graph, and '
-    'godot_replay when available. Querying runs no engine. Returned locations are candidates to verify.'
+    'native replays such as godot_replay or ue_replay when available. Querying runs no engine. '
+    'Returned locations are candidates to verify.'
 )
 MAX_BATCHES = 96
 MAX_NODES = 320
@@ -221,16 +223,18 @@ class EvidenceGraph:
                 continue
 
             def aligned(batch):
-                return {(n.data["step"], n.data["property"]): n.data["value"] for n in batch.nodes.values()
+                return {(n.data["step"], n.data["property"]): n.data for n in batch.nodes.values()
                         if n.kind == "observation" and n.data["object"] == focus.data["object"]
                         and n.data["path"] == focus.data["path"]}
 
             before, after = aligned(old), aligned(new)
             for step, prop in sorted(before.keys() & after.keys()):
                 key = (step, prop)
-                if _encode(before[key]) != _encode(after[key]):
+                a, b = before[key], after[key]
+                point = coordinate(a)
+                if point is not None and point == coordinate(b) and _encode(a["value"]) != _encode(b["value"]):
                     changes.append({"check_index": index, "object": focus.data["object"], "step": step,
-                                    "property": prop, "before": before[key], "after": after[key],
+                                    "property": prop, "before": a["value"], "after": b["value"],
                                     "before_event": old.event, "after_event": new.event})
                     break
         return changes
@@ -251,18 +255,18 @@ class EvidenceGraph:
         return nodes, links
 
     def _contrast(self, check, nodes):
-        """Compare sibling readings only within one replay and expectation."""
+        """Compare siblings observed in the same replay phase and relative engine tick."""
         target = nodes.get(check.destination) if check else None
         if not target or target.kind != "observation" or check.matched is not False:
-            return []
+            return [], 0
         batch = self.batches.get(check.event)
         if not batch:
-            return []
+            return [], 0
         values = {}
         for node in batch.nodes.values():
             if node.kind == "observation":
                 values.setdefault((node.data["object"], node.data["property"]), []).append(node)
-        result = []
+        result, incomparable = [], 0
         left = target.data["object"]
         for peer in self.checks.values():
             right = nodes.get(peer.destination)
@@ -270,20 +274,28 @@ class EvidenceGraph:
                     or not right or right.kind != "observation" or right.data["property"] != target.data["property"]
                     or right.data["object"] == left):
                 continue
+            point = coordinate(target.data)
+            if point is None or coordinate(right.data) != point:
+                incomparable += 1
+                continue
             for (actor, prop), observations in values.items():
-                # Skip repeated readings of the same property at potentially different steps.
                 others = values.get((right.data["object"], prop), [])
-                if actor != left or prop == target.data["property"] or len(observations) != 1 or len(others) != 1:
+                if actor != left or prop == target.data["property"] or not others:
                     continue
-                a, b = observations[0], others[0]
+                here = [row for row in observations if coordinate(row.data) == point]
+                there = [row for row in others if coordinate(row.data) == point]
+                if len(here) != 1 or len(there) != 1:
+                    incomparable += 1
+                    continue
+                a, b = here[0], there[0]
                 if _encode(a.data["value"]) == _encode(b.data["value"]):
                     continue
                 result.append({"event": check.event, "path": a.data["path"], "property": prop,
                                "failing": {key: a.data[key] for key in ("object", "step", "value")},
                                "passing": {key: b.data[key] for key in ("object", "step", "value")}})
                 if len(result) == 3:
-                    return result
-        return result
+                    return result, incomparable
+        return result, incomparable
 
     @staticmethod
     def _walk(roots, links):
@@ -335,7 +347,7 @@ class EvidenceGraph:
     def locate(self, *, check_index=None, event=None, path=None, owner=None, prop=None, limit=3):
         nodes, links = self._view()
         roots, check = self._seeds(nodes, check_index, event, path, owner, prop)
-        contrasts = self._contrast(check, nodes)
+        contrasts, incomparable = self._contrast(check, nodes)
         differences = {(row["path"], row["failing"]["object"], row["property"]) for row in contrasts}
         visited, distances, parents = self._walk(roots, links)
         paths = []
@@ -358,6 +370,8 @@ class EvidenceGraph:
                   "matched": check.matched if check else None, "contrast": contrasts,
                   "locations": [row for _, _, row in sorted(paths)[:limit]],
                   "partial": len(visited) >= MAX_VISITED or any(b.partial for b in self.batches.values())}
+        if incomparable:
+            result["incomparable_pairs"] = incomparable
         if event is not None:
             result.update(observation_id=event, observation_available=event in self.batches)
         known_owners = {link.src for link in links if link.relation == "declared_at"}

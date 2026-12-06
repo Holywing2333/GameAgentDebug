@@ -1,0 +1,180 @@
+"""Verify an asset declaration by changing it in an isolated replay candidate."""
+
+import filecmp
+import hashlib
+import json
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+from tempfile import TemporaryDirectory
+
+from .evidence_graph import request_key
+from .replay import coordinate, samples
+from .staging import copy_tree, tree
+from .workspace import IGNORED, Workspace
+
+
+DESCRIPTION = (
+    'args {check_index,path,change:{tool:"set_observed_value" or "ue_set_level_value",args:{path,...}}}. '
+    'Run the frozen failed target on a separate candidate, try one declared scalar edit and replay again. '
+    'Promote the verified file only if the aligned target passes and previously passing or observed peer '
+    'checks are preserved. The original source and rejected files are untouched.'
+)
+SELECT = re.compile(r"/observations/(0|[1-9]\d*)/value")
+
+
+def _index(spec):
+    match = SELECT.fullmatch(spec.get("select", ""))
+    return int(match[1]) if match else None
+
+
+def _equal(a, b):
+    return type(a) is type(b) and a == b
+
+
+def _digest(file):
+    with file.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _guard(spec, row):
+    return {"check": spec, "coordinate": coordinate(row)}
+
+
+def _guard_result(guard, rows):
+    spec = guard["check"]
+    index = _index(spec)
+    if (rows is None or index is None or index >= len(rows) or guard["coordinate"] is None
+            or coordinate(rows[index]) != guard["coordinate"]):
+        return {"check": spec, "matched": None, "observation": "No aligned sample"}
+    value = rows[index]["value"]
+    return {"check": spec, "matched": _equal(value, spec["expect"]), "observation": value}
+
+
+def measure_guards(guards, outputs, observe):
+    """Read derived checks from the native result already used by frozen checks."""
+    readings, results = {}, []
+    for guard in guards:
+        spec = guard["check"]
+        key = request_key(spec)
+        if key not in readings:
+            ok, output = outputs[key] if key in outputs else observe(spec)
+            try:
+                readings[key] = samples(spec["args"], output) if ok else None
+            except (ValueError, TypeError, KeyError):
+                readings[key] = None
+        results.append(_guard_result(guard, readings[key]))
+    return results
+
+
+def _protect(harness, spec, before, target):
+    key = request_key(spec)
+    related = [row for row in harness.frozen_checks if request_key(row) == key]
+    covered = {_index(row) for row in related}
+    guards = [guard for (request, _), guard in harness.guards.items() if request == key]
+    for row in related:
+        index = _index(row)
+        if index is not None and index < len(before) and _equal(before[index]["value"], row["expect"]):
+            guards.append(_guard(row, before[index]))
+    derived = []
+    for index, row in enumerate(before):
+        if (index in covered or (key, index) in harness.guards or row["node"] == target["node"]
+                or row["property"] != target["property"] or coordinate(row) != coordinate(target)
+                or type(row["value"]) not in (bool, int, float, str, type(None))):
+            continue
+        check = {**spec, "select": f"/observations/{index}/value", "purpose": "regression", "expect": row["value"]}
+        derived.append(_guard(check, row))
+    return guards, derived
+
+
+def _assert_footprint(workspace, branch, changed):
+    def files(root):
+        return {relative.as_posix(): path for relative, path in tree(root, omit_names=IGNORED) if path.is_file()}
+
+    old, new = files(workspace.root), files(branch.root)
+    if old.keys() != new.keys():
+        raise ValueError("The trial changed the set of candidate files")
+    changed_paths = [path for path in old if not filecmp.cmp(old[path], new[path], shallow=False)]
+    if changed_paths != [changed]:
+        raise ValueError("The trial must change only the declared persistent asset")
+
+
+def verify_owner_edit(harness, args, _timeout):
+    """Test a registered one-declaration editor, then atomically promote its bytes."""
+    index, change = args["check_index"], args["change"]
+    tool = change["tool"]
+    editor = harness.modules.tools.get(tool)
+    if (type(index) is not int or not 0 <= index < len(harness.frozen_checks)
+            or tool not in harness.modules.trial_editors or tool in harness.modules.disabled
+            or not editor or not editor.writable or not editor.single_destination or editor.contextual):
+        raise ValueError("Select a frozen target and an enabled single-declaration trial editor")
+    spec = harness.frozen_checks[index]
+    target_index = _index(spec)
+    replay_tool = harness.modules.tools.get(spec["tool"])
+    if (spec["tool"] not in harness.modules.replay_tools or spec["tool"] in harness.modules.disabled
+            or not replay_tool or replay_tool.writable or replay_tool.contextual
+            or spec["purpose"] != "target" or target_index is None):
+        raise ValueError("The target must select a scalar from an enabled native replay")
+    limit = harness.limits.native_calls
+    if limit is not None and limit - harness.native_calls < 2 * int(replay_tool.native) + int(editor.native):
+        raise ValueError("The native budget cannot cover both sides of this trial")
+    workspace = harness.workspace
+    asset = workspace.path(args["path"], writing=True)
+    if asset != workspace.path(change["args"]["path"]):
+        raise ValueError("The trial must address the declared destination")
+    path = asset.relative_to(workspace.root).as_posix()
+    version = _digest(asset)
+    receipt = {"check_index": index, "path": path, "asset_before": version, "applied": False}
+
+    def replay(project):
+        ok, output = harness.observe(spec, trial_workspace=project)
+        if not ok:
+            raise ValueError(output)
+        return samples(spec["args"], output)
+
+    with TemporaryDirectory(dir=harness.run, prefix="owner-trial-") as temp:
+        root = Path(temp) / "candidate"
+        copy_tree(workspace.root, root, omit_names=IGNORED)
+        branch = Workspace(root, can_write=harness.task.writable)
+        before = replay(branch)
+        if target_index >= len(before):
+            raise ValueError("The selected target index is outside the replay result")
+        target = before[target_index]
+        if target["physics_tick"] is None or _equal(target["value"], spec["expect"]):
+            return json.dumps({**receipt, "status": "inconclusive", "reason": "Target was not measured failing at a known tick"})
+        guard_specs, derived = _protect(harness, spec, before, target)
+        if any(_guard_result(guard, before)["matched"] is not True for guard in guard_specs):
+            return json.dumps({**receipt, "status": "inconclusive", "reason": "A previously protected reading was not reproduced"})
+        folder = spec["args"].get("project", ".").replace("\\", "/")
+        scene = (PurePosixPath(folder) / spec["args"]["scene"].removeprefix("res://")).as_posix()
+        peers = sorted({row["node"] for row in before if row["property"] == target["property"]
+                        and coordinate(row) == coordinate(target)})
+        impact = harness.modules.trial_editors[tool](workspace, scene, change["args"], peers)
+        ok, output = harness.observe(change, writable=True, trial_workspace=branch)
+        if not ok:
+            raise ValueError(output)
+        after = replay(branch)
+        observed = after[target_index] if target_index < len(after) else None
+        guard_results = [_guard_result(guard, after) for guard in [*guard_specs, *derived]]
+        receipt.update(impact=impact, before=target, after=observed, regression_checks=[
+            {"select": row["check"]["select"], "expect": row["check"]["expect"],
+             "matched": row["matched"], "observation": row["observation"]} for row in guard_results
+        ])
+        if (observed is None or coordinate(target) != coordinate(observed)
+                or any(row["matched"] is None for row in guard_results)):
+            return json.dumps({**receipt, "status": "inconclusive"})
+        if not _equal(observed["value"], spec["expect"]) or any(row["matched"] is False for row in guard_results):
+            return json.dumps({**receipt, "status": "rejected"})
+
+        _assert_footprint(workspace, branch, path)
+        if _digest(asset) != version:
+            raise ValueError("The candidate asset changed during the trial")
+        verified = branch.path(path)
+        harness.remaining()
+        harness.record_write(path, single_destination=True)
+        workspace._save(asset, lambda destination: shutil.copyfile(verified, destination), replace=True)
+        for guard in derived:
+            harness.guards[(request_key(spec), _index(guard["check"]))] = guard
+        receipt.update(status="verified", applied=True, asset_after=_digest(asset),
+                       derived_regressions=len(derived))
+        return json.dumps(receipt)

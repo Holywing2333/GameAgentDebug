@@ -10,6 +10,7 @@ from typing import Callable
 from . import evidence, reflection
 from .evidence_graph import compact_arguments, request_key
 from .graph_sources import EXTRACTORS, relative
+from .owner_trial import measure_guards
 from .roles import ROLES
 
 
@@ -43,6 +44,8 @@ class Tool:
     native: bool = False
     # Writable extensions may opt into rollback by editing only args.path.
     single_destination: bool = False
+    # A contextual tool uses the harness ledger and records its write at promotion.
+    contextual: bool = False
 
 
 class Modules:
@@ -56,6 +59,8 @@ class Modules:
         self.graph_extractors = dict(EXTRACTORS)
         self.graph = None
         self.disabled = set()
+        self.replay_tools = set()
+        self.trial_editors = {}
 
 
 class Harness:
@@ -75,6 +80,9 @@ class Harness:
         self.developer_checks = developer_checks
         self.observation_id = 0
         self.write_journal = None
+        self.frozen_checks = ()
+        self.guards = {}
+        self.guard_results = []
         self.reflection_usage = {"policy": reflection_policy, "shared_check_reads": 0,
                                  "deferred_reviews": 0, "rollbacks": 0}
         self.calls = 0
@@ -96,7 +104,13 @@ class Harness:
         with (self.run / "events.jsonl").open("a", encoding="utf-8") as stream:
             stream.write(encode({"kind": kind, "t": round(time.monotonic()-self.started, 3), **data}) + "\n")
 
-    def observe(self, spec, writable=False):
+    def record_write(self, path, *, single_destination):
+        if self.write_journal is not None:
+            self.write_journal.record(path, single_destination=single_destination)
+        if self.graph is not None:
+            self.graph.invalidate(relative(self.workspace, path) if single_destination else None)
+
+    def observe(self, spec, writable=False, *, trial_workspace=None):
         # Frozen checks and hypothesis probes use the default read-only permission.
         # Model-selected writes additionally pass through the task's file policy.
         name, args = spec["tool"], spec["args"]
@@ -107,22 +121,23 @@ class Harness:
                 raise ValueError("Tool disabled for this experiment")
             extra = self.modules.tools.get(name)
             writing = extra.writable if extra else name in {"create", "edit", "copy", "archive"}
+            if trial_workspace is not None and (extra is None or extra.contextual
+                                                 or (writing and not extra.single_destination)):
+                raise ValueError("An isolated trial requires a replay or a single-destination editor")
             if writing and (not writable or not self.task.writable(args.get("path", ""))):
                 raise ValueError("Write outside role or task permission")
             if extra and extra.native and self.limits.native_calls is not None:
                 if self.native_calls >= self.limits.native_calls:
                     raise ValueError("Native tool-call budget exhausted")
-            if writing and self.write_journal is not None:
-                self.write_journal.record(args["path"], single_destination=extra is None or extra.single_destination)
-            if writing and self.graph is not None:
-                dest = relative(self.workspace, args["path"]) if extra is None or extra.single_destination else None
-                self.graph.invalidate(dest)
+            if writing and trial_workspace is None and not (extra and extra.contextual):
+                self.record_write(args["path"], single_destination=extra is None or extra.single_destination)
             if extra:
                 if extra.native:
                     self.native_calls += 1
                 # Tool plugins must not mutate the replay specification that
                 # will be reused on later candidates.
-                output = extra.handler(self.workspace, deepcopy(args), self.remaining())
+                context = self if extra.contextual else (trial_workspace or self.workspace)
+                output = extra.handler(context, deepcopy(args), self.remaining())
             else:
                 output = self.workspace.run(name, args, writable=writable)
             ok = True
@@ -132,12 +147,12 @@ class Harness:
         if len(output) > 20000:
             output = output[:20000] + "\n[truncated]"
         self.observation_id += 1
-        provenance = {}
-        if self.graph is not None:
+        provenance = {"scope": "owner_trial"} if trial_workspace is not None else {}
+        if self.graph is not None and trial_workspace is None:
             provenance = {"observation_id": self.observation_id, "evidence_revision": self.graph.revision}
         self.log("tool_call", tool=name, args=args, ok=ok, output=output, seconds=round(time.monotonic()-started, 3),
                  **provenance)
-        if self.graph is not None and ok and not writing:
+        if self.graph is not None and ok and not writing and trial_workspace is None:
             self.graph.capture(self.workspace, spec, output, self.observation_id)
         return ok, output
 
@@ -151,6 +166,10 @@ class Harness:
                 tools += f"\n{key}: {tool.description}"
         identity = "Continue as the same gameplay engineer." if self.single else f"You are the {name} agent."
         instruction = role.instruction
+        if writable and "verify_owner_edit" in self.modules.tools and "verify_owner_edit" not in self.modules.disabled:
+            instruction += (" For an uncertain asset owner, use verify_owner_edit with a failed frozen gameplay "
+                            "check and one scoped edit. Promote only by that tool when possible. Inconclusive "
+                            "trials need additional observations. Derived peer checks stay frozen after acceptance.")
         graph_queries = self.graph is not None and "query_evidence" not in self.modules.disabled
         if name == "diagnose" and self.reflection_policy.share_observations:
             instruction += (" When multiple checks can observe the same input sequence, use identical tool "
@@ -244,19 +263,23 @@ class Harness:
     def check(self, specs):
         reads = 0
         event_ids = {}
+        outputs = {}
 
         def observe(spec):
             nonlocal reads
             reads += 1
             result = self.observe(spec)
+            key = request_key(spec)
+            outputs[key] = result
             if self.graph is not None:
-                event_ids[request_key(spec)] = self.observation_id
+                event_ids[key] = self.observation_id
             return result
 
         rows = evidence.check(specs, observe, share_observations=self.reflection_policy.share_observations)
         if self.graph is not None:
             self.graph.bind_checks(rows, event_ids)
         self.reflection_usage["shared_check_reads"] += len(specs) - reads
+        self.guard_results = measure_guards(self.guards.values(), outputs, observe)
         return rows
 
     def execute(self):
@@ -269,6 +292,7 @@ class Harness:
         if self.developer_checks:
             plan["checks"] = evidence.freeze_checks(self.developer_checks, plan["checks"])
             plan["developer_check_count"] = len(self.developer_checks)
+        self.frozen_checks = tuple(plan["checks"])
         measured = self.modules.policies[self.policy](plan, limit=self.limits.probes, observe=self.observe)
         # Capture observations on the untouched copy before granting any write permission.
         before = self.check(plan["checks"])

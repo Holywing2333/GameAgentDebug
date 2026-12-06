@@ -7,6 +7,8 @@ from pathlib import PurePosixPath
 import re
 from typing import Callable
 
+from .replay import samples
+
 
 @dataclass(frozen=True)
 class Extractor:
@@ -50,11 +52,12 @@ def replay(workspace, args, output, batch):
             actions[index] = current
             last = current
 
-    for index, row in enumerate(json.loads(output)["observations"]):
+    for index, row in enumerate(samples(args, output)):
         name, prop = row["node"], row["property"]
         state = _state(batch, scene, name, prop)
         reading = batch.node("observation", [batch.event, index], f"{name}.{prop}",
-                             path=scene, object=name, property=prop, step=row["step"], value=row["value"])
+                             path=scene, object=name, property=prop, step=row["step"], value=row["value"],
+                             phase=row["phase"], physics_tick=row["physics_tick"])
         batch.link(batch.root, "observed", reading)
         batch.link(reading, "measures", state)
         preceding = next((actions[i] for i in reversed(actions) if i < row["step"]), None)
@@ -189,6 +192,7 @@ def location(workspace, args, output, batch):
 
 EXTRACTORS = {
     "godot_replay": Extractor("runtime", replay, runtime=True),
+    "ue_replay": Extractor("runtime", replay, runtime=True),
     "trace_property": Extractor("ownership", ownership),
     "bp_graph": Extractor("blueprint", blueprint),
     "inspect": Extractor("source", location),

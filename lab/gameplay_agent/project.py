@@ -49,7 +49,7 @@ def detect_engine(source):
     return "generic"
 
 
-def prepare_project(source, run, prompt_file, engine=None):
+def prepare_project(source, run, prompt_file, engine=None, *, keep_unreal_binaries=False):
     source = source.resolve(strict=True)
     workspace = run / "workspace"
     prompt = prompt_file.read_text(encoding="utf-8-sig")
@@ -60,7 +60,10 @@ def prepare_project(source, run, prompt_file, engine=None):
         raise ValueError("The engine label cannot be blank")
     # A folder such as Binaries or Library can contain real inputs in another
     # engine. Apply engine-specific exclusions only at this project's root.
-    copy_tree(source, workspace, ENGINE_OUTPUT.get(engine, ()), omit_names=OMIT_NAMES)
+    generated = set(ENGINE_OUTPUT.get(engine, ()))
+    if engine == "unreal" and keep_unreal_binaries:
+        generated.discard("Binaries")
+    copy_tree(source, workspace, generated, omit_names=OMIT_NAMES)
     return ProjectTask(workspace, prompt, engine, source.name,
                        {"project_source": str(source), "prompt": str(prompt_file.resolve()),
                         "scene": "developer", "agent_budget_seconds": 1200})

@@ -21,8 +21,11 @@
 %%{init: {"flowchart": {"nodeSpacing": 28, "rankSpacing": 30}}}%%
 flowchart TB
     START(["工程副本与复现信息"]) --> BASE["定位 Agent 冻结检查<br/>读取修复前基线"]
-    BASE --> FIX["修复 Agent 落盘候选"]
-    FIX --> REPLAY["同条件复测与读回"]
+    BASE --> FIX["修复 Agent 提出编辑位置"]
+    FIX --> TRIAL{"单声明试改？"}
+    TRIAL -->|先验证再写入| BRANCH["隔离试改 · 对齐重放<br/>通过后保存单资产"]
+    TRIAL -->|直接编辑| REPLAY["同条件复测与读回"]
+    BRANCH --> REPLAY
     REPLAY --> DECIDE{"本轮检查结果"}
     DECIDE -->|可回退的退化| RESTORE["恢复文件与证据图"]
     DECIDE -->|其他已测失败| RETRY
@@ -37,9 +40,9 @@ flowchart TB
     classDef role fill:#e7f1ff,stroke:#6186b7,color:#193255
     classDef measure fill:#e4f2ee,stroke:#558e80,color:#153d35
     classDef recover fill:#fff0dc,stroke:#b48046,color:#503413
-    class START,DECIDE,RETRY,OUTPUT neutral
+    class START,TRIAL,DECIDE,RETRY,OUTPUT neutral
     class FIX,REVIEW role
-    class BASE,REPLAY measure
+    class BASE,BRANCH,REPLAY measure
     class RESTORE recover
 ~~~
 
@@ -75,12 +78,21 @@ ReAcTree 用子目标组织智能体，并通过顺序和回退节点选择执�
 
 门体对照中，第一次候选用共享规则打开了目标门，也误开了应保持锁定的邻门。反思层记录退化读数，恢复共享脚本，然后复修到故障门自己的场景实例。消融可将 `--reflection-policy` 切成 `linear`，以每轮修复、检查、复核的顺序作为对照。两组共用目标与回归判据，并比较实际模型调用、原生探针调用、token 与耗时。
 
+### 3.5 用对齐重放检验声明级修复
+
+每个原生观测携带在回放计划中的步骤、前一个动作或等待步骤，以及相对于进入回放时的引擎帧。两条观测只有阶段和帧均对应才参与实例差分。无法对齐时，查询返回 `incomparable_pairs`。对候选前后的状态差分也使用同一坐标。
+
+`verify_owner_edit` 从一条冻结且实测失败的玩法检查出发，在隔离副本试改一个已声明的资产位置。Godot 用属性覆盖顺序预测哪些已观测对象会接收该值，Unreal 用关卡 Actor 的唯一标签定位该实例。试改按相同输入重放，检验目标及此前通过的同组检查，并为同相位、已观测的非目标实例补充回归判据。只有比较对齐、目标通过且这些判据均成立时，才原子写入经检验的单文件。最终 Harness 再从保存后的候选复测，并在回归时恢复文件、证据图与对应的派生判据。 [试改和写入](../lab/gameplay_agent/owner_trial.py) · [回退测试](../lab/test_gameplay_owner_trial.py)
+
+在 Godot 4.5.1 与 Unreal 5.8.4 的同一三门玩法契约中，固定模型回复都将目标门从失败修到通过。冻结检查保住门 B，派生检查保住门 C。对照组使用同一个预先选定的写入位置和五次原生调用预算。两组各修改一个场景资产，最终三个门的读数相同。启用试改时，Godot 的原生调用由 2 次增至 4 次，Unreal 由 3 次增至 5 次，两边都多冻结并复测了一条邻门检查。影响预测当前覆盖回放已观测的实例和受支持的声明类型。
+
 ## 4. 插件接口
 
 通过 `--plugin /path/to/local_extension.py` 为一次运行注册扩展。插件由实验者维护，在宿主 Python 中加载。模块在每次运行开始时组装，每个插件文件的摘要写入凭据。
 
 - **角色**在 `modules.roles` 中替换 `diagnose`、`repair`、`review`。保留各阶段报告字段，定位返回 `hypotheses`、`probes`、`checks`，复核返回布尔值 `revise`。
 - **工具**以 `Tool(description, writable, handler, native=False, single_destination=False)` 注册在 `modules.tools`。处理函数接收 `(workspace, args, remaining_seconds)` 并返回文本。写工具用 `args.path` 接收目的路径并通过工作区写入。确认候选侧变化限于该文件及新建的父目录后，可声明 `single_destination=True` 参与恢复。原生调用计入共享预算。
+- **声明试改**通过 `modules.replay_tools` 注册符合步骤、对象、属性、相对帧和值约定的原生重放工具。将一次只改一个声明的受信编辑器注册进 `modules.trial_editors`，其影响回调接收 `(workspace, scene, edit_args, observed_peers)`。Harness 单独验证试改的文件范围与实际行为。
 - **策略**在 `modules.policies` 中注册接受 `(plan, *, limit, observe)` 的函数。函数用只读 `observe` 获得 `(ok, output)`，返回 `remaining` 与 `trace`。下面注册一个沿用固定序执行的策略以验证装载和阶段交接。
 
 ~~~python
@@ -111,7 +123,7 @@ def register(modules):
 
 ## 5. 实现边界与诊断记录
 
-- Godot 原生重放需要本地容器镜像或 Linux 用户命名空间和 Godot ELF。UE 蓝图工具需要 Windows 上的 UE 5.8 CLI Editor，能够在最小临时项目中加载的资产才适用。Unity 当前的原生资产支持集中在文本序列化溯源；Roblox 和 Defold 通过通用文本、资源和打包工具交付，原生评分继续使用各轨官方工具链。
+- Godot 原生重放需要本地容器镜像或 Linux 用户命名空间和 Godot ELF。UE 蓝图工具需要 Windows 上的 UE 5.8 CLI Editor。UE 玩法重放需启用 `--ue-replay`，并提供可信的已构建工程。可用的 Level Editor 子系统或项目提供的 PIE 入口负责启动运行世界。Unity 当前支持文本序列化溯源。Roblox 和 Defold 可接入通用源码与资源工具。
 - 原生工具、角色报告和 `diagnosis_and_repair.json` 中的检查是生成期证据。`reflection.attempts` 记录分支、各项检查是否匹配和是否恢复，`selected_revision` 指向实际归档候选，空值表示恢复到初始输入。`events.jsonl` 留有每次尝试的完整检查结果和路由事件。`usage.json` 记录预算、用量、共享读数次数、延后复核数和恢复次数。原版分数、缺测和基线差值由独立的评分与比较步骤记录。
 - `agent_git.commit` 标识生成时的检出提交。`source_dirty` 表示参与哈希的源码相对于 Git 的状态；本地改动和无 Git 环境均应以 `agent_files` 的摘要追溯实际字节。正式实验建议从已提交版本运行并固定扩展和引擎版本。
 - [项目入口测试](../lab/test_gameplay_project.py)验证开发者判据、工具参数复用、源工程隔离和实际文件清单。[Harness 测试](../lab/test_gameplay_harness.py)验证结构化交接、受限写入和复修。[原生 Godot 测试](../lab/test_gameplay_godot.py)覆盖目标门恢复和邻门保留。
@@ -144,6 +156,7 @@ def register(modules):
 
 - 默认启用图。`--no-evidence-graph` 关闭索引、查图和图相关上下文整理。配合 `--reflection-policy linear` 可对照早期线性编排。
 - `--graph-exclude-source runtime` 和 `--graph-exclude-source ownership` 可分别去掉图里的运行观测或资产溯源，原工具仍在。内置来源还有 `blueprint` 和 `source`。同组比较使用相同题包、模型、原生工具和预算。
+- `--disable-tool verify_owner_edit` 用于同条件比较直接编辑与声明试改。记录首选声明命中、共享资产误改、相邻实例验收、原生调用和用时，同时保留相同的初始目标与开发者检查。
 - 插件可在 `modules.graph_extractors` 以工具名注册 `Extractor(kind, extract, runtime=False)`。回调接收 `(workspace, args, output, batch)`，用 `batch.node` 和 `batch.link` 录入事实，通过 `batch.depends_on` 登记依赖。原生观测记录同一候选内的路径、对象、属性、步号和值。使用 `runtime=True` 让写入后重新取得读数。 [适配实现](../lab/gameplay_agent/graph_sources.py)
 - 对照以对象属性或蓝图引脚级责任点计算 Top‑1／Top‑3，并同时看目标修复率、回归保留率、输入 token 和端到端耗时。图构建与查询的开销计入生成时间。
 

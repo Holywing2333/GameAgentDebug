@@ -217,6 +217,25 @@ class Ownership:
         return json.dumps({"path": source.path, "object": record["object"], "property": record["property"],
                            "before": record["value"], "after": value, "version": saved.version})
 
+    def impact(self, ws, scene, args, peers):
+        record, _ = self.observed.get(args["anchor"], (None, None))
+        if record is None or record["path"] != args["path"]:
+            raise ValueError("Use an anchor returned by trace_property")
+        if self.source(ws, record["path"]).version != record["version"]:
+            raise ValueError("Asset changed since inspection; trace it again")
+        affected, shadowed, unresolved = [], [], []
+        for node in peers:
+            trace = json.loads(self.trace(ws, {"path": scene, "object": node, "property": record["property"]}, 0))
+            owners = trace["declarations"]
+            if not owners or trace["notes"]:
+                unresolved.append(node)
+            elif owners[0].get("anchor") == args["anchor"]:
+                affected.append(node)
+            elif any(owner.get("anchor") == args["anchor"] for owner in owners[1:]):
+                shadowed.append(node)
+        return {"predicted_affected": affected, "shadowed": shadowed, "unresolved": unresolved,
+                "basis": "serialized_precedence"}
+
     def register(self, modules):
         modules.tools["trace_property"] = Tool(
             'args {path,object,property,source_id?}. Trace persistent declarations in Godot .tscn (object "." or '
@@ -227,3 +246,4 @@ class Ownership:
             "args {path,anchor,value}. Set the exact scalar owner from trace_property. Copy its path and anchor, "
             "supply value as serialized text. Stale observations require a new trace.",
             True, self.edit, single_destination=True)
+        modules.trial_editors["set_observed_value"] = self.impact

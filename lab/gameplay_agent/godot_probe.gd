@@ -44,6 +44,7 @@ func _replay() -> void:
 		_fail("Could not load scene")
 		return
 	await scene_changed
+	var start_tick := Engine.get_physics_frames()
 	var observations := []
 	for index in range(spec.steps.size()):
 		var step: Dictionary = spec.steps[index]
@@ -81,6 +82,7 @@ func _replay() -> void:
 					_fail("Missing property: " + str(step.observe))
 					return
 				observations.append({"step": index, "node": node_path, "property": step.observe,
+					"physics_tick": Engine.get_physics_frames() - start_tick,
 					"value": _value(node.get(StringName(step.observe)))})
 	print("GAMEPLAY_REPLAY_RESULT=", JSON.stringify({"observations": observations}))
 	quit(0)

@@ -19,6 +19,7 @@ from gameplay_agent import __version__, evidence
 from gameplay_agent.benchmarks import NoEditsError, prepare, finalize
 from gameplay_agent.evidence_graph import DESCRIPTION as GRAPH_DESCRIPTION, EvidenceGraph
 from gameplay_agent.harness import BudgetExceeded, Harness, Limits, Modules, Tool
+from gameplay_agent.owner_trial import DESCRIPTION as TRIAL_DESCRIPTION, verify_owner_edit
 from gameplay_agent.ownership import Ownership
 from gameplay_agent.project import describe_changes, prepare_project
 from gameplay_agent.providers import create_provider, ProviderError
@@ -104,6 +105,8 @@ def parser(*, project_only=False):
     p.add_argument("--timeout", type=float, help="Total generation seconds (0 for no wall limit), default from task")
     p.add_argument("--repeat", type=int, default=1)
     p.add_argument("--ue-root", type=Path, help="Enable native UE 5.8 Blueprint graph tools")
+    p.add_argument("--ue-replay", action="store_true",
+                   help="Enable gameplay replay in trusted, prebuilt Unreal project copies; requires --ue-root")
     godot = p.add_mutually_exclusive_group()
     godot.add_argument("--godot-image", help="Enable isolated gameplay replay using a preloaded Docker image")
     godot.add_argument("--godot-bin", type=Path, help="Godot Linux editor binary for replay in a private unshare namespace")
@@ -118,10 +121,16 @@ def assemble(args, run):
     if args.ue_root:
         from gameplay_agent.blueprint import Blueprint
         Blueprint(args.ue_root.resolve(), run).register(modules)
+    if args.ue_replay:
+        if not args.ue_root:
+            raise ValueError("--ue-replay requires --ue-root")
+        from gameplay_agent.unreal import UnrealReplay
+        UnrealReplay(args.ue_root.resolve(), run).register(modules)
     if args.godot_image or args.godot_bin:
         from gameplay_agent.godot import DESCRIPTION, GodotReplay
         replay = GodotReplay(args.godot_image, binary=args.godot_bin)
         modules.tools["godot_replay"] = Tool(DESCRIPTION, False, replay.run, native=True)
+        modules.replay_tools.add("godot_replay")
     for path in args.plugin:
         spec = importlib.util.spec_from_file_location("gameplay_ext_" + digest(path)[:16], path)
         if spec is None or spec.loader is None:
@@ -144,10 +153,14 @@ def assemble(args, run):
     if args.reflection_policy not in modules.reflection_policies:
         raise ValueError(f"Unknown reflection policy {args.reflection_policy!r}. "
                          f"Available: {', '.join(modules.reflection_policies)}")
+    modules.tools.setdefault("verify_owner_edit", Tool(TRIAL_DESCRIPTION, True, verify_owner_edit,
+                                                        single_destination=True, contextual=True))
     unknown = set(args.disable_tool) - BUILTIN_TOOLS - modules.tools.keys()
     if unknown:
         raise ValueError(f"Unknown tool(s) to disable: {sorted(unknown)}")
     modules.disabled.update(args.disable_tool)
+    if not (modules.replay_tools - modules.disabled and modules.trial_editors.keys() - modules.disabled):
+        modules.disabled.add("verify_owner_edit")
     return modules
 
 
@@ -184,6 +197,7 @@ def run_cell(args):
                "ownership": not args.no_ownership, "disabled_tools": args.disable_tool,
                "host": {"system": platform.system(), "release": platform.release(), "python": platform.python_version()},
                "godot_image": args.godot_image, "ue_root": str(args.ue_root) if args.ue_root else None,
+               "ue_replay": args.ue_replay,
                "godot_bin": str(args.godot_bin.resolve()) if args.godot_bin else None,
                "status": "preparing", "candidate": None, "official_score": None}
     record = run / "experiment.json"
@@ -198,6 +212,8 @@ def run_cell(args):
         if args.ue_root:
             sources.extend([lab / "craftbench_blueprint.py", *[lab.parent / "scripts/ue" / name for name in
                             ("bp_ir_dump.py", "bp_apply_agent_patch.py")]])
+        if args.ue_replay:
+            sources.append(lab.parent / "scripts/ue/gameplay_replay.py")
         receipt["agent_files"] = {f.relative_to(lab.parent).as_posix(): digest(f) for f in sources}
         receipt["agent_git"] = git_provenance(lab.parent, receipt["agent_files"])
         receipt["plugins"] = [{"path": str(f.resolve()), "sha256": digest(f)} for f in args.plugin]
@@ -208,7 +224,8 @@ def run_cell(args):
         if modules.graph is not None:
             receipt["graph_extractors"] = {name: extractor.kind for name, extractor in modules.graph.extractors.items()}
         if project:
-            task = prepare_project(args.source, run, args.task_prompt, args.engine)
+            task = prepare_project(args.source, run, args.task_prompt, args.engine,
+                                   keep_unreal_binaries=args.ue_replay)
         else:
             task = prepare(args.benchmark, args.source.resolve(), run,
                            sample=args.sample.resolve() if args.sample else None)
@@ -253,7 +270,8 @@ def run_cell(args):
             changes = describe_changes(before_files, after_files)
             save_json(run / "changes.json", changes)
             receipt["changed_files"] = len(changes["files"])
-            receipt["verification"] = {**evidence.verification(state["after"]),
+            verified = [*state["after"], *state.get("derived_regressions", [])]
+            receipt["verification"] = {**evidence.verification(verified),
                                        "review_requested_changes": state.get("review", {}).get("revise")}
         receipt.update(status="submitted", candidate=str(candidate), candidate_digest=candidate_digest)
         print(f"Candidate: {candidate}")

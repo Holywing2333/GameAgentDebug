@@ -42,3 +42,4 @@
 /scripts/ue/*
 !/scripts/ue/bp_ir_dump.py
 !/scripts/ue/bp_apply_agent_patch.py
+!/scripts/ue/gameplay_replay.py

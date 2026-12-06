@@ -41,12 +41,43 @@ def faulty_door(root):
 
 
 def replay_output(values):
-    rows = [{"step": i + 5, "node": step["node"], "property": step["observe"], "value": values[i]}
+    rows = [{"step": i + 5, "node": step["node"], "property": step["observe"],
+             "value": values[i], "physics_tick": 1}
             for i, step in enumerate(REPLAY["args"]["steps"][5:])]
     return json.dumps({"observations": rows})
 
 
 class EvidenceGraphTests(unittest.TestCase):
+    def test_different_action_phases_and_engine_ticks_are_not_sibling_evidence(self):
+        for mismatch in ("wait", "tick", "missing_tick"):
+            with self.subTest(mismatch=mismatch), TemporaryDirectory() as tmp:
+                project = faulty_door(Path(tmp))
+                actions = [{"observe": "is_open", "node": name} for name in ("door_a", "door_b")]
+                actions += [{"observe": "opens_on_use", "node": "door_a"}]
+                if mismatch == "wait":
+                    actions.append({"wait": 30})
+                actions.append({"observe": "opens_on_use", "node": "door_b"})
+                replay = action("godot_replay", scene="res://world.tscn", steps=actions)
+                output = {"observations": [
+                    {"step": step, "node": row["node"], "property": row["observe"],
+                     "physics_tick": int(mismatch == "tick" and step == 3),
+                     "value": row["node"] == "door_b"}
+                    for step, row in enumerate(actions) if "observe" in row
+                ]}
+                if mismatch == "missing_tick":
+                    del output["observations"][-1]["physics_tick"]
+                graph = EvidenceGraph(EXTRACTORS)
+                graph.capture(Workspace(project), replay, json.dumps(output), 1)
+                graph.bind_checks([
+                    {"check": {**replay, "purpose": purpose, "expect": True, "select": f"/observations/{i}/value"},
+                     "matched": i == 1}
+                    for i, purpose in enumerate(("target", "regression"))
+                ], {request_key(replay): 1})
+                query = graph.locate(check_index=0)
+                self.assertEqual(query["contrast"], [])
+                self.assertEqual(query["incomparable_pairs"], 1)
+                self.assertNotIn("untraced_property", query)
+
     def test_paired_runtime_evidence_prioritizes_the_instance_owner(self):
         with TemporaryDirectory() as tmp:
             project = faulty_door(Path(tmp))

@@ -33,7 +33,7 @@ python -B gameagentdebug.py --source "/path/to/game" --task-prompt "/path/to/bug
 
 ## 原生观测与开发者检查
 
-Godot 重放使用 Linux 或 WSL 的 `--godot-bin /path/to/godot`，或使用预先装有 Godot 的本地镜像 `--godot-image <镜像>`。Linux 进程入口需要无特权用户命名空间。Windows 上用 `--ue-root "D:\Epic\UE_5.8"` 启用 Blueprint 读图、重连和重新打开验证。Unity 文本场景与 Prefab 溯源随通用工具启用。可以用可信 Python 插件为自己的项目接入构建、输入回放或其他观测。
+Godot 重放使用 Linux 或 WSL 的 `--godot-bin /path/to/godot`，或使用预先装有 Godot 的本地镜像 `--godot-image <镜像>`。Linux 进程入口需要无特权用户命名空间。Windows 上用 `--ue-root "D:\Epic\UE_5.8"` 启用 Blueprint 读图、重连和重新打开验证。另加 `--ue-replay` 可在兼容该编辑器、启用了 Python 的已构建工程副本中运行 PIE 重放。Unity 文本场景与 Prefab 溯源随通用工具启用。可信 Python 插件可以接入其他构建、重放或观测。
 
 已有验收条件时，把它写成 JSON 列表并传给 `--checks checks.json`。下面用可见的门体项目和一次 Godot 重放检查两条行为。
 
@@ -84,9 +84,17 @@ Godot 重放使用 Linux 或 WSL 的 `--godot-bin /path/to/godot`，或使用预
 python -B gameagentdebug.py --source ./game --task-prompt bug.md --checks checks.json --godot-bin /path/to/godot
 ~~~
 
+### 验证一个可疑声明
+
+在同一动作序列结束后连续读目标与关心的邻近实例。等待和其他状态改变会开启新的观测阶段。Agent 可以用 `verify_owner_edit` 引用失败的检查索引，对 `trace_property` 给出的标量锚点或 UE 关卡实例属性试改。验证通过后，派生回归与开发者检查一起在落盘候选上复测。
+
+UE 回放使用 `ue_replay`，`scene` 指向工程内的关卡文件，例如 `Content/DoorStudy/L_DoorStudy.umap`。`node` 为场景中的唯一 Actor 标签。用 `{"actor":"door_a"}` 给反射方法传入另一个 Actor。显式提供的 `play_bridge` 指向可信项目的 Unreal Python 类，类应提供 `start_replay()` 和 `end_replay()`。未指定时使用编辑器的 Level Editor 子系统。已校准的门体工程可使用 `DoorAuthorLibrary`。
+
+声明试改的独立对照使用 `--disable-tool verify_owner_edit`。若一个插件回放可提供相对帧且能读到持久化属性，可加入同一机制。
+
 ## 审阅交付
 
-- `experiment.json` 的 `candidate` 指向候选工程。`verification` 分别记录目标和回归中通过、失败及未测的项。`checks_passed` 表示至少有一条目标检查且所有检查通过。`checks_failed` 表示实测有失败，`inconclusive` 表示证据不足。
+- `experiment.json` 的 `candidate` 指向候选工程。`verification` 分别记录目标和回归中通过、失败及未测的项，包括保存后复测的派生回归。`checks_passed` 表示至少有一条目标检查且所有检查通过。`checks_failed` 表示实测有失败，`inconclusive` 表示证据不足。
 - `changes.json` 列出新增、修改、移除的文件和修改前后 SHA-256。记录基于暂存后的源工程副本。
 - `diagnosis_and_repair.json` 记录定位假设、检查、复核意见及所保留的候选。`evidence_graph.json` 与 `events.jsonl` 可追到原生读取和具体编辑。`usage.json` 保存调用数、用量和耗时。
 

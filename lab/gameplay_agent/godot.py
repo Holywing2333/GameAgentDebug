@@ -22,7 +22,8 @@ DESCRIPTION = (
     'Args {project,scene,steps}. Replay in a fresh Godot 4 instance. Use a res:// scene path and '
     'set project to the workspace-relative Godot folder when needed. Use exact scene-relative node '
     'paths, with . for the scene root. Each step has one of call, action, input, wait, or observe. Call existing script methods '
-    'with JSON scalar arguments or vectors such as {"vector3":[1,2,3]}, send InputMap events, '
+    'with JSON scalar arguments, vectors such as {"vector3":[1,2,3]}, or a live world position such as '
+    '{"position_of":"Landmarks/Start","offset":[0,0.25,0]}. Send InputMap events, '
     'wait 1-240 physics frames per step, and observe named '
     'properties or numeric components such as global_position.x. For several properties on a node, '
     'use an array such as {"node":"Actor","observe":["position.x","position.y"]}. To read '
@@ -67,15 +68,21 @@ def _node(value):
     return value
 
 
+def _vector_components(components, count):
+    return (isinstance(components, list) and len(components) == count
+            and all(type(component) in (int, float) and abs(component) <= MAX_VECTOR_COMPONENT
+                    for component in components))
+
+
 def _method_arg(value):
     if not isinstance(value, dict):
         return value is None or type(value) in (bool, int, float, str)
+    if "position_of" in value and value.keys() <= {"position_of", "offset"}:
+        _node(value["position_of"])
+        return "offset" not in value or any(_vector_components(value["offset"], size) for size in (2, 3))
     for field, size in (("vector2", 2), ("vector3", 3)):
         if value.keys() == {field}:
-            components = value[field]
-            return (isinstance(components, list) and len(components) == size
-                    and all(type(component) in (int, float) and abs(component) <= MAX_VECTOR_COMPONENT
-                            for component in components))
+            return _vector_components(value[field], size)
     return False
 
 
@@ -148,7 +155,7 @@ def _spec(args):
                 _node(owner)
             values = step.get("args", [])
             if not isinstance(values, list) or len(values) > 12 or not all(_method_arg(v) for v in values):
-                raise ValueError("Use up to 12 scalar or finite vector2/vector3 method arguments.")
+                raise ValueError("Use up to 12 method arguments: scalars, finite vectors or scene-relative position references.")
             if "capture" in step:
                 pointers = step["capture"]
                 if (not isinstance(pointers, list) or not 1 <= len(pointers) <= 8 or any(

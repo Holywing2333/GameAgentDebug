@@ -70,6 +70,12 @@ class GodotTests(unittest.TestCase):
                       {"vector3": [10**1000, 0, 0]}, {"vector2": [0, 0], "other": 1}, [1, 2]):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "method arguments"):
                 _spec(replay(value))
+        landmark = {"position_of": "Actors/Start", "offset": [0, 0.5, 0]}
+        self.assertEqual(json.loads(_spec(replay(landmark))[1])["steps"][0]["args"], [landmark])
+        for value in ({**landmark, "position_of": "/root/Start"}, {**landmark, "position_of": "../Start"},
+                      {**landmark, "offset": [0, True]}, {**landmark, "offset": [0]}):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                _spec(replay(value))
 
     def test_scene_relative_nodepath_reads_preserve_the_original_sample_step(self):
         trace = {"scene": TRACE["scene"], "steps": [{"wait": 5},
@@ -280,10 +286,12 @@ class GodotTests(unittest.TestCase):
                              '\t$Walker2D.move_and_slide()\n\t$Walker3D.move_and_slide()\n')
             with (project / "world.tscn").open("a", encoding="utf-8") as scene:
                 scene.write('\n[node name="Walker2D" type="CharacterBody2D" parent="."]\n'
-                            '\n[node name="Walker3D" type="CharacterBody3D" parent="."]\n')
+                            '\n[node name="Walker3D" type="CharacterBody3D" parent="."]\n'
+                            '\n[node name="Landmark" type="Node3D" parent="."]\n'
+                            'transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 1.5, 0, 0)\n')
             trace = {**TRACE, "steps": [*TRACE["steps"][:3],
                      {"observe": ["./door_c:is_open", "./door_c:opens_on_use", ".:player_has_key"]},
-                     {"call": "snapshot", "args": [{"vector3": [2.5, 0, 0]}],
+                     {"call": "snapshot", "args": [{"position_of": "Landmark", "offset": [1, 0, 0]}],
                       "capture": ["/position/x", "/nodes/0", "/on_floor"]},
                      {"observe": ["Walker2D:is_on_floor()", "Walker2D:get_platform_velocity().x",
                                   "Walker3D:is_on_floor()", "Walker3D:get_platform_velocity().z"]}]}

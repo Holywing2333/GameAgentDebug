@@ -205,7 +205,9 @@ class Harness:
         if name == "reproduce" and self.interactions:
             instruction += (" Use the declared actions listed in input_context. Baseline targets must use samples "
                             "marked after_input. Measure the reported outcome and a nearby passing interaction. "
-                            "For longer routes, sample the important transitions as well as the final result.")
+                            "When a calibration started elsewhere in the scene, locate the reported interaction "
+                            "and use a verified local setup or play the approach. For longer routes, sample the "
+                            "important transitions as well as the final result.")
         if writable and "baseline_replay_failure" in handoff.get("diagnosis", {}):
             instruction += (" The baseline replay failure records an unexecuted or incomplete attempt, not a measured "
                             "gameplay result. Use its concrete error and the actor and action names from the measured "
@@ -275,7 +277,8 @@ class Harness:
         if self.interactions.keys() & (pending_replay | reserved_replay):
             replay_system += ("\nDispatch an actual gameplay input, advance physics, and sample the result. "
                               "Choose a configured action from input_context. Put setup calls before the input. "
-                              "If a calibration was returned, use its live actor addresses to probe the reported interaction.")
+                              "If a calibration was returned, use its live actor addresses and move to the reported "
+                              "interaction before checking the outcome.")
         context = {"engine": self.task.engine, "task_prompt": self.task.prompt, "handoff": handoff}
         prefix = [{"role": "system", "content": system}, {"role": "user", "content": encode(context)}]
 

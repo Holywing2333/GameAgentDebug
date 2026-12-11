@@ -121,18 +121,31 @@ func _value(value: Variant) -> Variant:
 			return {"type": type_string(typeof(value))}
 
 
-func _method_args(values: Array) -> Array:
+func _vector(components: Array) -> Variant:
+	if components.size() == 2:
+		return Vector2(components[0], components[1])
+	return Vector3(components[0], components[1], components[2])
+
+
+func _method_args(values: Array) -> Dictionary:
 	var arguments := []
 	for value in values:
-		if value is Dictionary and value.has("vector2"):
-			var components: Array = value.vector2
-			arguments.append(Vector2(components[0], components[1]))
-		elif value is Dictionary and value.has("vector3"):
-			var components: Array = value.vector3
-			arguments.append(Vector3(components[0], components[1], components[2]))
-		else:
+		if not value is Dictionary:
 			arguments.append(value)
-	return arguments
+		elif value.has("position_of"):
+			var landmark := current_scene.get_node_or_null(NodePath(value.position_of))
+			if not (landmark is Node2D or landmark is Node3D):
+				return {"error": "Expected a 2D or 3D position node: " + str(value.position_of)}
+			var position: Variant = landmark.get("global_position")
+			if value.has("offset"):
+				var offset: Variant = _vector(value.offset)
+				if typeof(position) != typeof(offset):
+					return {"error": "Position offset must match the landmark dimension: " + str(value.position_of)}
+				position += offset
+			arguments.append(position)
+		else:
+			arguments.append(_vector(value.vector2 if value.has("vector2") else value.vector3))
+	return {"arguments": arguments}
 
 
 func _capture(value: Variant, pointer: String) -> Dictionary:
@@ -302,7 +315,11 @@ func _replay() -> void:
 				if not _has_name(methods, step["call"]):
 					_fail("Missing script method: " + str(step["call"]) + " on " + node_path + _method_hint(methods))
 					return
-				var returned: Variant = node.callv(StringName(step["call"]), _method_args(step.get("args", [])))
+				var inputs := _method_args(step.get("args", []))
+				if inputs.has("error"):
+					_fail(inputs.error)
+					return
+				var returned: Variant = node.callv(StringName(step["call"]), inputs.arguments)
 				for pointer in step.get("capture", []):
 					var reading := _capture(returned, pointer)
 					if reading.is_empty():

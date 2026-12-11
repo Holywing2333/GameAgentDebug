@@ -6,7 +6,7 @@ import json
 import re
 from typing import Callable
 
-from .replay import samples, scene_path
+from .replay import normalize_step, samples, scene_path
 
 
 @dataclass(frozen=True)
@@ -38,11 +38,12 @@ def replay(workspace, args, output, batch):
     batch.depends_on.add(scene)
     actions = {}
     last = None
-    for index, step in enumerate(args["steps"]):
-        if "call" in step or "action" in step:
-            label = step.get("call", step.get("action"))
+    for index, raw_step in enumerate(args["steps"]):
+        step = normalize_step(raw_step)
+        if "call" in step or "action" in step or "input" in step:
+            label = " + ".join(step["input"]) if "input" in step else step.get("call", step.get("action"))
             current = batch.node("action", [batch.event, index], label, step=index, object=step.get("node", "."),
-                                 inputs=step.get("args", [])[:12], pressed=step.get("pressed"))
+                                 inputs=step.get("args", step.get("input", []))[:12], pressed=step.get("pressed"))
             batch.link(batch.root, "plays", current)
             batch.link(current, "follows", last)
             actions[index] = current
@@ -55,7 +56,8 @@ def replay(workspace, args, output, batch):
         state = _state(batch, scene, name, prop)
         reading = batch.node("observation", [batch.event, index], f"{name}.{prop}",
                              path=scene, object=name, property=prop, step=row["step"], value=row["value"],
-                             phase=row["phase"], physics_tick=row["physics_tick"])
+                             phase=row["phase"], physics_tick=row["physics_tick"],
+                             **({"checkpoint": row["checkpoint"]} if "checkpoint" in row else {}))
         batch.link(batch.root, "observed", reading)
         batch.link(reading, "measures", state)
         reference = row.get("node_reference")

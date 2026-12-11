@@ -277,7 +277,9 @@ class ReflectionTests(unittest.TestCase):
             read = {"observe": ["door_a:is_open", "door_b:is_open"]}
             passive = action("godot_replay", scene="res://world.tscn", steps=[{"wait": 2}, read])
             active = action("godot_replay", scene="res://world.tscn", steps=[
-                {"observe": "door_a:is_open"}, {"input": ["interact"], "frames": 2}, read,
+                {"observe": "door_a:is_open"},
+                {"input": ["interact"], "frames": 8, "until": {"node": "door_a", "observe": "is_open", "expect": True}},
+                read,
             ])
             static_target = {**action("read", path="world.tscn"), "purpose": "target", "expect": "opens_on_use = true"}
             turns = [
@@ -287,7 +289,7 @@ class ReflectionTests(unittest.TestCase):
                 report(summary="A fails after Interact while B opens", checks=[
                     {"observation_id": 2, "sample": 2, "purpose": "target", "expect": True},
                     *({"observation_id": 3, "sample": i, "purpose": purpose, "expect": True}
-                      for i, purpose in enumerate(("target", "target", "regression"))),
+                      for i, purpose in ((0, "target"), (1, "target"), (3, "regression"))),
                 ]),
                 action("edit", path="world.tscn", old=faulty, new=anchor + "\nopens_on_use = true"),
                 report(summary="Instance repaired"), report(summary="Both opened", revise=False),
@@ -303,11 +305,12 @@ class ReflectionTests(unittest.TestCase):
             self.assertEqual(usage["native_calls"], 3)
             self.assertEqual(usage["reflection"]["input_evidence"], "native")
             events = [json.loads(line) for line in (run/"events.jsonl").read_text(encoding="utf-8").splitlines()]
-            args = [event["args"] for event in events
-                    if event["kind"] == "tool_call" and event.get("tool") == "godot_replay"]
-            self.assertEqual(args[1:], [active["args"], active["args"]])
-            self.assertEqual(args[0]["steps"][2]["input"], ["interact"])
-            self.assertTrue(args[0]["sample_bodies"])
+            replays = [event for event in events if event["kind"] == "tool_call" and event.get("tool") == "godot_replay"]
+            self.assertEqual([row["args"] for row in replays[1:]], [active["args"], active["args"]])
+            self.assertEqual(replays[0]["args"]["steps"][2]["input"], ["interact"])
+            self.assertTrue(replays[0]["args"]["sample_bodies"])
+            initial, repaired = [json.loads(row["output"])["observations"][1] for row in replays[1:]]
+            self.assertLess(repaired["physics_tick"], initial["physics_tick"])
             self.assertTrue(any(event["kind"] == "interaction_calibration" for event in events))
             skipped = [row["reason"] for event in events if event["kind"] == "replay_checks_skipped"
                        for row in event["checks"]]

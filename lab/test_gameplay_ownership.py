@@ -23,7 +23,7 @@ class OwnershipTests(unittest.TestCase):
             row = json.loads(ownership.trace(ws, query, 1))["declarations"][0]
             edit = {"path": row["path"], "anchor": row["anchor"], "value": "Vector3(3.25, -1, 0)"}
             for bad in ("Vector2(1, 2)", "Vector3(1, 2)", "Vector3(1e999, 0, 0)", "Vector3(1,\n2, 3)"):
-                with self.subTest(value=bad), self.assertRaisesRegex(ValueError, "vector type"):
+                with self.subTest(value=bad), self.assertRaisesRegex(ValueError, "type and dimension"):
                     ownership.edit(ws, {**edit, "value": bad}, 1)
             receipt = json.loads(ownership.edit(ws, edit, 1))
             self.assertEqual(receipt["object"], "Deck")
@@ -31,6 +31,26 @@ class OwnershipTests(unittest.TestCase):
                              source.replace("Vector3(2.5, 0, 0)", edit["value"], 1))
             with self.assertRaisesRegex(ValueError, "changed since inspection"):
                 ownership.edit(ws, edit, 1)
+
+    def test_godot_scene_transform_is_anchored_and_keeps_its_dimension(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            scene = root / "world.tscn"
+            source = ('[gd_scene format=3]\n[node name="World" type="Node3D"]\n'
+                      '[node name="Actor" type="Node3D" parent="."]\n'
+                      'transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -4, 1, 0)\n')
+            scene.write_text(source, encoding="utf-8")
+            ownership, ws = Ownership(), Workspace(root)
+            spec = {"path": "world.tscn", "object": "Actor", "property": "transform"}
+            row = json.loads(ownership.trace(ws, spec, 1))["declarations"][0]
+            edit = {"path": row["path"], "anchor": row["anchor"]}
+            for invalid in ("Transform2D(1,0,0,1,2,3)", "Transform3D(1,0,0)", row["value"].replace("-4", "1e999")):
+                with self.subTest(value=invalid), self.assertRaisesRegex(ValueError, "type and dimension"):
+                    ownership.edit(ws, {**edit, "value": invalid}, 1)
+            value = row["value"].replace("-4", "-3.5")
+            receipt = json.loads(ownership.edit(ws, {**edit, "value": value}, 1))
+            self.assertEqual(receipt["after"], value)
+            self.assertEqual(scene.read_text(encoding="utf-8"), source.replace(row["value"], value, 1))
 
     def test_godot_short_name_points_to_a_full_node_path(self):
         with TemporaryDirectory() as temp:

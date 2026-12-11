@@ -94,6 +94,7 @@ def samples(args, output):
     """Match each reported read to its declared step and last state-changing action."""
     expected = []
     phase = -1
+    conditional_phases = set()
     for index, raw_step in enumerate(args["steps"]):
         step = normalize_step(raw_step)
         node = step.get("node", ".")
@@ -105,6 +106,10 @@ def samples(args, output):
             phase = index
             expected.extend((index, phase, node, f"{step['call']}(){pointer}")
                             for pointer in step.get("capture", ()))
+            if "until" in step:
+                condition = step["until"]
+                conditional_phases.add(index)
+                expected.append((index, phase, condition.get("node", "."), f"until({condition['observe']})"))
     rows = json.loads(output)["observations"]
     result = []
     for row, (index, phase, node, prop) in zip(rows, expected, strict=True):
@@ -119,7 +124,13 @@ def samples(args, output):
         if reference is not None and (not isinstance(reference, str) or reference != row.get("value")
                                       or not reference or reference.startswith("/") or ".." in reference.split("/")):
             raise ValueError("Replay references must name a node within the observed scene")
-        result.append({**row, "phase": phase, "physics_tick": tick})
+        reading = {**row, "phase": phase, "physics_tick": tick}
+        reading.pop("checkpoint", None)
+        if phase in conditional_phases:
+            if phase == index and "value" in row and type(row["value"]) is not bool:
+                raise ValueError("A conditional checkpoint must report whether its condition was reached")
+            reading["checkpoint"] = "condition_end"
+        result.append(reading)
     return result
 
 
@@ -127,7 +138,7 @@ def coordinate(sample):
     """A read-only batch can share a phase; any action or wait opens a new phase."""
     tick = sample.get("physics_tick")
     if "phase" in sample and tick is not None:
-        return sample["phase"], tick
+        return sample["phase"], sample.get("checkpoint", tick)
 
 
 def observed_after_step(args, output):

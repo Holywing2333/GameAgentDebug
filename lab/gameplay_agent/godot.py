@@ -14,6 +14,7 @@ import uuid
 from itertools import islice
 from pathlib import Path, PurePosixPath
 
+from . import evidence
 from .replay import normalize_step, observation_members, samples
 
 
@@ -29,6 +30,8 @@ DESCRIPTION = (
     'Put wait in a separate step. Use {"input":["move_right","jump"],"frames":16} to press '
     'listed InputMap actions together, advance physics, and release them. On CharacterBody2D or '
     'CharacterBody3D, read is_on_floor() and get_platform_velocity().x through observe. '
+    'An input or wait can stop early with until:{node:"Player",observe:"position.x",expect:{min:3}}. '
+    'Its boolean observation records whether the condition was reached within the step limit. '
     'Put the actor path in node, method arguments in args, and a boolean pressed value on action steps. '
     'To sample a verified script getter, attach capture with JSON pointers into its actual return value. '
     'Use capture:[""] for a scalar return or a scene-relative path returned by a Node getter. '
@@ -76,6 +79,17 @@ def _method_arg(value):
     return False
 
 
+def _validate_until(condition):
+    if (not isinstance(condition, dict) or condition.keys() - {"node", "observe", "expect"}
+            or not isinstance(condition.get("observe"), str) or not re.fullmatch(PROPERTY, condition["observe"])
+            or "expect" not in condition):
+        raise ValueError("until requires one observe property, expect, and an optional node.")
+    expectation = condition["expect"]
+    if not (evidence._scalar(expectation) or evidence._interval(expectation)):
+        raise ValueError("until expects a JSON scalar or an inclusive numeric interval.")
+    _node(condition.get("node", "."))
+
+
 def _spec(args):
     scene = args.get("scene")
     if not isinstance(scene, str) or not scene.startswith("res://") or not scene.endswith((".tscn", ".scn")):
@@ -99,14 +113,21 @@ def _spec(args):
             raise ValueError("Each step is an object.")
         step = normalize_step(raw_step)
         normalized.append(step)
-        if set(step) == {"wait"}:
+        fields = set(step)
+        if "until" in fields:
+            fields.remove("until")
+            if fields not in ({"wait"}, {"input", "frames"}):
+                raise ValueError("until can be used in a wait or combined input step.")
+            _validate_until(step["until"])
+            observations += 1
+        if fields == {"wait"}:
             if type(step["wait"]) is not int or not 1 <= step["wait"] <= 240:
                 raise ValueError("Wait 1-240 physics frames per step.")
             frames += step["wait"]
-        elif set(step) == {"action", "pressed"}:
+        elif fields == {"action", "pressed"}:
             if type(step["pressed"]) is not bool or not isinstance(step["action"], str) or not step["action"]:
                 raise ValueError("InputMap step requires an action name and a pressed boolean.")
-        elif set(step) == {"input", "frames"}:
+        elif fields == {"input", "frames"}:
             actions, count = step["input"], step["frames"]
             if (not isinstance(actions, list) or not 1 <= len(actions) <= 4
                     or any(not isinstance(action, str) or not action.strip() for action in actions)
@@ -173,7 +194,7 @@ def planned_interaction(args):
             advanced = False
         elif pressed and "wait" in step:
             advanced = True
-        elif advanced and ("observe" in step or "capture" in step):
+        if advanced and ("observe" in step or "capture" in step or "until" in step):
             return True
     return False
 
@@ -201,7 +222,7 @@ def interaction_samples(args, output):
         if "value" not in row or row["physics_tick"] is None:
             continue
         last_setup = max((i for i in setup_steps if i < row["step"]), default=-1)
-        last_input = max((step for step in ticks if last_setup < step < row["step"]), default=-1)
+        last_input = max((step for step in ticks if last_setup < step <= row["step"]), default=-1)
         if last_input >= 0 and ticks[last_input] < row["physics_tick"]:
             measured.append(index)
     return frozenset(measured)

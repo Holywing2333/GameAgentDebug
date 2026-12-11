@@ -189,6 +189,54 @@ func _wait_frames(count: int) -> void:
 	await process_frame
 
 
+func _condition_match(value: Variant, expected: Variant) -> Variant:
+	var numeric := typeof(value) in [TYPE_INT, TYPE_FLOAT]
+	if expected is Dictionary:
+		if numeric:
+			return expected.get("min", -INF) <= value and value <= expected.get("max", INF)
+	elif typeof(value) == typeof(expected) or (numeric and typeof(expected) in [TYPE_INT, TYPE_FLOAT]):
+		return value == expected
+	return null
+
+
+func _wait_until(step: Dictionary, count: int, index: int, start_tick: int) -> Dictionary:
+	if not step.has("until"):
+		await _wait_frames(count)
+		return {}
+	var condition: Dictionary = step.until
+	var node_path := str(condition.get("node", "."))
+	var property_name := str(condition.observe)
+	var observed: Variant
+	var met := false
+	var unavailable := ""
+	for frame in range(count):
+		await physics_frame
+		await process_frame
+		var node := current_scene.get_node_or_null(NodePath(node_path)) if current_scene != null else null
+		if node == null:
+			unavailable = "Missing condition node: " + node_path
+			break
+		var reading := _read_property(node, property_name)
+		if reading.has("error"):
+			unavailable = reading.error
+			break
+		observed = reading.value
+		var matches: Variant = _condition_match(observed, condition.expect)
+		if matches == null:
+			unavailable = "Incompatible condition value for " + property_name
+			break
+		met = matches
+		if met:
+			break
+	var row := {"step": index, "node": node_path, "property": "until(" + property_name + ")",
+		"physics_tick": Engine.get_physics_frames() - start_tick}
+	if unavailable.is_empty():
+		row.merge({"value": met, "observed": observed})
+	else:
+		row["error"] = unavailable
+	return row
+
+
 func _send_inputs(actions: Array, pressed: bool) -> void:
 	for action in actions:
 		var event := InputEventAction.new()
@@ -222,8 +270,9 @@ func _replay() -> void:
 	var start_bodies := _body_positions() if sample_bodies else {}
 	for index in range(spec.steps.size()):
 		var step: Dictionary = spec.steps[index]
+		var condition_result: Dictionary = {}
 		if step.has("wait"):
-			await _wait_frames(int(step.wait))
+			condition_result = await _wait_until(step, int(step.wait), index, start_tick)
 		elif step.has("action") or step.has("input"):
 			var actions: Array = step.input if step.has("input") else [step.action]
 			for action in actions:
@@ -236,7 +285,7 @@ func _replay() -> void:
 			if press:
 				input_events.append({"step": index, "actions": actions, "physics_tick": tick})
 			if step.has("input"):
-				await _wait_frames(int(step.frames))
+				condition_result = await _wait_until(step, int(step.frames), index, start_tick)
 				_send_inputs(actions, false)
 		else:
 			if current_scene == null:
@@ -279,6 +328,11 @@ func _replay() -> void:
 					reading.merge({"step": index, "node": node_path, "property": property_name,
 						"physics_tick": Engine.get_physics_frames() - start_tick})
 					observations.append(reading)
+		if not condition_result.is_empty():
+			if condition_result.has("error") and not spec.get("allow_partial", false):
+				_fail(condition_result.error)
+				return
+			observations.append(condition_result)
 	var result := {
 		"observations": observations, "input_actions": input_actions, "input_events": input_events,
 		"scene_methods": scene_methods,

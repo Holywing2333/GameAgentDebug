@@ -138,6 +138,28 @@ class GodotTests(unittest.TestCase):
         setup = {**trace, "steps": [{"call": "reset"}, *trace["steps"]]}
         self.assertIsNone(calibrate_interaction(setup, context, "Jump."))
 
+    def test_input_deadline_observation_keeps_the_checkpoint_across_different_ticks(self):
+        condition = {"node": "Actor", "observe": "position.x", "expect": {"min": 2}}
+        step = {"input": ["right"], "frames": 20, "until": condition}
+        trace = {"scene": TRACE["scene"], "steps": [step, {"node": "Actor", "observe": "position.x"}]}
+        self.assertTrue(planned_interaction(trace))
+
+        def output(tick, reached, value):
+            return json.dumps({"input_events": [{"step": 0, "actions": ["right"], "physics_tick": 0}],
+                "observations": [{"step": 0, "node": "Actor", "property": "until(position.x)",
+                                  "physics_tick": tick, "value": reached, "observed": value},
+                                 {"step": 1, "node": "Actor", "property": "position.x",
+                                  "physics_tick": tick, "value": value}]})
+
+        before, after = output(20, False, 1.3), output(13, True, 2.1)
+        self.assertEqual(interaction_samples(trace, after), {0, 1})
+        self.assertEqual([coordinate(row) for row in samples(trace, before)], [(0, "condition_end")] * 2)
+        self.assertEqual([coordinate(row) for row in samples(trace, after)], [(0, "condition_end")] * 2)
+        with self.assertRaisesRegex(ValueError, "condition was reached"):
+            samples(trace, output(13, 1, 2.1))
+        with self.assertRaisesRegex(ValueError, "inclusive numeric interval"):
+            _spec({**trace, "steps": [{**step, "until": {**condition, "expect": {"min": 3, "max": 2}}}]})
+
     def test_grouped_partial_read_does_not_turn_a_missing_value_into_null(self):
         trace = {"scene": TRACE["scene"], "allow_partial": True, "steps": [
             {"action": "observe", "observe": {"node": ".", "props": ["player_has_key", "unknown"]}},

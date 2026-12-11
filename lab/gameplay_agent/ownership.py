@@ -12,7 +12,8 @@ from .harness import Tool
 
 SCALAR = re.compile(r'(?:true|false|[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?|"(?:[^"\\\r\n]|\\.)*")')
 NUMBER = re.compile(r'[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?')
-GODOT_VECTOR = re.compile(r'(Vector[234])\(([^()\r\n]*)\)')
+GODOT_COMPONENTS = {"Vector2": 2, "Vector3": 3, "Vector4": 4, "Transform2D": 6, "Transform3D": 12}
+GODOT_LITERAL = re.compile(r'(Vector[234]|Transform[23]D)\(([^()\r\n]*)\)')
 ATTRIBUTE = re.compile(r'(\w+)="([^"]*)"')
 GODOT_SECTION = re.compile(r'^\[(\w+)\b(.*)\]\s*$')
 UNITY_DOC = re.compile(r'^--- !u!(\d+) &(-?\d+)(?: stripped)?\s*$')
@@ -23,11 +24,11 @@ FILE_ID = re.compile(r'\bfileID:\s*(-?\d+)\b')
 def editable_type(path, value):
     if SCALAR.fullmatch(value):
         return "scalar"
-    vector = GODOT_VECTOR.fullmatch(value) if path.endswith(".tscn") else None
-    if vector is not None:
-        kind = vector[1]
-        components = [part.strip() for part in vector[2].split(",")]
-        if len(components) == int(kind[-1]) and all(
+    literal = GODOT_LITERAL.fullmatch(value) if path.endswith(".tscn") else None
+    if literal is not None:
+        kind = literal[1]
+        components = [part.strip() for part in literal[2].split(",")]
+        if len(components) == GODOT_COMPONENTS[kind] and all(
             NUMBER.fullmatch(part) and math.isfinite(float(part)) for part in components
         ):
             return kind
@@ -229,7 +230,7 @@ class Ownership:
         old_type = editable_type(source.path, record["value"])
         new_type = editable_type(source.path, value) if isinstance(value, str) else None
         if new_type is None or old_type != new_type:
-            raise ValueError("Use a serialized scalar or keep the observed Godot vector type and dimension")
+            raise ValueError("Use a serialized scalar or keep the observed Godot vector or transform type and dimension")
         i = record["line"] - 1
         old = source.lines[i]
         new = old[:start] + value + old[end:]
@@ -265,10 +266,10 @@ class Ownership:
             'full path relative to the scene root, such as Devices/MovingPlatform) and Unity text assets '
             '(object = local fileID string; for PrefabInstance also '
             'source_id = source component fileID string). Returns native owners and version-bound edit anchors for '
-            'scalars and Godot scene vectors. Use bounded text edit for other forms without an anchor. '
+            'scalars and Godot scene vectors and transforms. Use bounded text edit for other forms without an anchor. '
             'These are serialized values; verify live behavior separately.', False, self.trace)
         modules.tools["set_observed_value"] = Tool(
             "args {path,anchor,value}. Set one exact declaration from trace_property. Copy its path and anchor, "
-            "supply value as serialized text. Keep the vector type and dimension. Retrace stale observations.",
+            "supply value as serialized text. Keep the vector or transform type and dimension. Retrace stale observations.",
             True, self.edit, single_destination=True)
         modules.trial_editors["set_observed_value"] = self.impact

@@ -55,7 +55,8 @@ class Readback:
         output = json.loads(self.output)
         context = {key: output[key] for key in ("input_actions", "scene_methods", "body_motion") if key in output}
         summary = {"observation_id": self.event, "tool": self.spec["tool"], **context, "samples": [
-            {"sample": i, **{field: self.samples[i][field] for field in fields}} for i in indices
+            {"sample": i, **{field: self.samples[i][field] for field in (*fields, "checkpoint", "observed")
+                             if field in self.samples[i]}} for i in indices
         ]}
         if self.input_samples is not None:
             summary["input_sample_count"] = len(self.input_samples)

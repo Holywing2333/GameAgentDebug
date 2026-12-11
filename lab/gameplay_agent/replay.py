@@ -12,8 +12,25 @@ def normalize_observe(step):
     observe = step.get("observe")
     if isinstance(observe, dict):
         if step.keys() != {"observe"} or observe.keys() - {"node", "props"}:
-            raise ValueError("Grouped observation objects require node and props fields.")
-        return {"node": observe.get("node", "."), "observe": observe.get("props")}
+            raise ValueError("Grouped observation objects accept props and an optional node.")
+        step = {"observe": observe.get("props")}
+        if "node" in observe:
+            step["node"] = observe["node"]
+        observe = step["observe"]
+    fields = observe if isinstance(observe, list) else [observe]
+    if any(isinstance(field, str) and ":" in field for field in fields):
+        if not all(isinstance(field, str) and field.count(":") == 1 for field in fields):
+            raise ValueError("Use a separate observation step for each node path.")
+        addresses = [field.split(":", 1) for field in fields]
+        nodes = {node.removeprefix("./") for node, _ in addresses}
+        if len(nodes) != 1:
+            raise ValueError("A grouped observation must name one scene-relative node.")
+        node = nodes.pop()
+        declared = step.get("node", node)
+        if not isinstance(declared, str) or declared.removeprefix("./") != node:
+            raise ValueError("The observation path must agree with its node field.")
+        props = [prop for _, prop in addresses]
+        step = {**step, "node": node, "observe": props if isinstance(observe, list) else props[0]}
     return step
 
 

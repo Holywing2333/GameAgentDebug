@@ -90,7 +90,7 @@ python -B gameagentdebug.py --source ./game --task-prompt bug.md --checks checks
 
 Godot 重放可以通过 `call` 的 `capture` 参数采样项目已有方法的返回值。例如 `capture` 为 `["/position/x", "/carrying"]`，表示读取返回字典中的坐标和携带状态。返回场景节点时，用 `[""]` 采样其场景相对路径。冻结检查仍通过 `/observations/0/value` 等 JSON Pointer 选择对应读数。
 
-可以用 `observe` 数组在同一物理帧读出一个节点的多项属性。探索阶段启用 `allow_partial` 后，重放会保留有效读数，并记录不可用的属性和节点。冻结检查读取不到对应值时记为未测。
+可以用 `observe` 数组在同一物理帧读出一个节点的多项属性，也可以用 Godot 场景相对地址指定属性，例如 `Child/Actor:position.x`。探索阶段启用 `allow_partial` 后，重放会保留有效读数，并记录不可用的属性和节点。冻结检查读取不到对应值时记为未测。
 
 隔离重放可通过 `{"vector3":[1,2,3]}` 或 `{"vector2":[1,2]}` 向项目现有方法传入坐标。复现涉及物理的交互时，先注明局部重放的初始条件，再发送实际输入并等待物理帧。采样可以同时覆盖触发条件、落脚对象和后续玩法状态。
 

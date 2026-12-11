@@ -41,11 +41,15 @@ class ReflectionPolicy:
     choose: Callable[..., Route] | None = None
     share_observations: bool = False
     restore_passing: bool = False
+    independent_reproduction: bool = False
+    retain_measured_candidate: bool = False
 
 
 POLICIES = {
     "linear": ReflectionPolicy(),
     "evidence": ReflectionPolicy(route_by_evidence, share_observations=True, restore_passing=True),
+    "replay-review": ReflectionPolicy(route_by_evidence, share_observations=True, restore_passing=True,
+                                     independent_reproduction=True, retain_measured_candidate=True),
 }
 
 
@@ -100,7 +104,7 @@ def _handoff(route, after, paths, restored, candidate_revision):
         "attempt_write_paths": paths,
         "focus": _check_summary(after, route.focus),
         "instruction": (
-            "The workspace is back at the preceding candidate. Use the failed readings from the "
+            "The workspace is back at the preceding candidate. Use the affected readings from the "
             "rejected attempt to select a different, localized repair. The after summaries describe "
             "the restored candidate. Preserve earlier passing checks."
             if restored else
@@ -144,8 +148,14 @@ def repair(harness, state):
             changed = journal.changed_paths
             harness.log("candidate_checks", revision=revision, checks=after)
             route = policy.choose(previous, after) if policy.choose else Route("review_candidate")
+            missing = ()
+            if policy.retain_measured_candidate and parent is not None:
+                missing = tuple(i for i, (old, new) in enumerate(zip(previous, after, strict=True))
+                                if old["matched"] is True and new["matched"] is None)
             if guard_failures and policy.restore_passing:
                 route = Route("restore_affected_instances", restore=True, defer_review=True)
+            elif missing and not route.restore:
+                route = Route("retain_measured_candidate", missing, restore=True, defer_review=True)
             elif not changed and selected is None:
                 route = Route("persist_repair")
             elif policy.choose and route.name == "review_candidate":

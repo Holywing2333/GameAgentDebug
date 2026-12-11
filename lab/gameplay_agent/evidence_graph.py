@@ -431,6 +431,39 @@ class EvidenceGraph:
             result["checks"].append(found)
         return result
 
+    def recent_reads(self, context=""):
+        """Carry small readbacks from active facts even before a check is bound."""
+        node_types = {"runtime": "observation", "ownership": "declaration", "blueprint": "blueprint_node"}
+        recent = {}
+        source_paths = set()
+        for batch in reversed(self.batches.values()):
+            if batch.kind == "source" and context and len(source_paths) < 2:
+                path = next(iter(batch.depends_on), None)
+                if path and path in context and path not in source_paths:
+                    lines = [{**row.data, "text": row.label} for row in batch.nodes.values()
+                             if row.kind == "source_line"][:6]
+                    if lines:
+                        source_paths.add(path)
+                        recent[("source", path)] = {"observation_id": batch.event, "tool": batch.tool,
+                                                    "observed_revision": batch.revision, "facts": lines}
+                continue
+            if batch.kind not in node_types:
+                continue
+            facts = [row.data for row in batch.nodes.values() if row.kind == node_types[batch.kind]]
+            if not facts:
+                continue
+            key, sample = batch.kind, facts[:4]
+            if batch.runtime:
+                # Preserve both same-tick readings and replays spanning physics ticks.
+                ticks = {row["physics_tick"] for row in facts if row.get("physics_tick") is not None}
+                key = (batch.kind, len(ticks) > 1)
+                if len(facts) > 4:
+                    sample = facts[:2] + facts[-2:]
+            if key not in recent:
+                recent[key] = {"observation_id": batch.event, "tool": batch.tool,
+                               "observed_revision": batch.revision, "facts": sample}
+        return list(recent.values())
+
     def export(self):
         nodes, links = self._view()
         origins = [{"event": b.event, "tool": b.tool, "source": b.kind, "observed_revision": b.revision,

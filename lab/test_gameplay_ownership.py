@@ -10,6 +10,28 @@ from test_gameplay_godot import FIXTURE
 
 
 class OwnershipTests(unittest.TestCase):
+    def test_godot_vector_anchor_binds_type_file_version_and_owner(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            scene = root / "world.tscn"
+            source = ('[gd_scene format=3]\n[node name="World" type="Node3D"]\n'
+                      '[node name="Deck" type="Node3D" parent="."]\ntravel = Vector3(2.5, 0, 0)\n'
+                      '[node name="Control" type="Node3D" parent="."]\ntravel = Vector3(2.5, 0, 0)\n')
+            scene.write_text(source, encoding="utf-8")
+            ownership, ws = Ownership(), Workspace(root)
+            query = {"path": "world.tscn", "object": "Deck", "property": "travel"}
+            row = json.loads(ownership.trace(ws, query, 1))["declarations"][0]
+            edit = {"path": row["path"], "anchor": row["anchor"], "value": "Vector3(3.25, -1, 0)"}
+            for bad in ("Vector2(1, 2)", "Vector3(1, 2)", "Vector3(1e999, 0, 0)", "Vector3(1,\n2, 3)"):
+                with self.subTest(value=bad), self.assertRaisesRegex(ValueError, "vector type"):
+                    ownership.edit(ws, {**edit, "value": bad}, 1)
+            receipt = json.loads(ownership.edit(ws, edit, 1))
+            self.assertEqual(receipt["object"], "Deck")
+            self.assertEqual(scene.read_text(encoding="utf-8"),
+                             source.replace("Vector3(2.5, 0, 0)", edit["value"], 1))
+            with self.assertRaisesRegex(ValueError, "changed since inspection"):
+                ownership.edit(ws, edit, 1)
+
     def test_godot_short_name_points_to_a_full_node_path(self):
         with TemporaryDirectory() as temp:
             path = Path(temp)

@@ -14,6 +14,8 @@ ROLES = {
         "Localize the failed gameplay transition (input, state, observable effect). Inspect visible "
         "materials. Compare plausible persistent owners such as code, resource default, scene override, "
         "event wiring or data. When the requested behavior is missing, identify the implementation gap. "
+        "For a task with several reported failures, name each failing interaction and its possible "
+        "owner separately in the summary. Keep measured failures distinct from cases not yet inspected. "
         'Return a JSON report such as {"report":{"summary":"H1 script condition, H2 scene override",'
         '"hypotheses":["H1","H2"],"probes":[{"tool":"read","args":{"path":"scene.tscn"},'
         '"predictions":{"H1":"door_a_locked = false","H2":"door_a_locked = true"}}],'
@@ -28,17 +30,37 @@ ROLES = {
         'an additional "select" JSON pointer, e.g. "/observations/0/value", with scalar boolean, number or string '
         "expect/predictions. Prefer a failing target and an initially passing neighboring instance or route. "
         "When an engine replay is available, reproduce a small part of the failing input and outcome early. "
+        "For timing or movement symptoms sample before the trigger and through the reported transition. "
+        "Observe the interaction with the affected object, for instance contact, attachment, reversal or delivery. "
+        "Use public script getters when they expose the outcome. Treat motion of a device by itself as partial evidence. "
+        "Check the affected instance and any relevant override before attributing its behavior to a shared default. "
         "Use a nearby passing mechanic as a control. Trace serialized owners when a default and a local override could both "
         "explain a symptom. Carry their paths, object IDs and observed edit anchors into the handoff. "
         "Up to six probes/checks each. Use empty lists for unavailable probes. "
         "Give the repairer actual relative paths and evidence, including competing explanations."
     ),
+    "reproduce": Role(
+        "Independently reproduce the reported gameplay outcome in the untouched project. Use the diagnosis and "
+        "actual scene paths, public actions and observable state. Inspect a source or asset first if the actor or "
+        "entry point is uncertain. Reproduce a short segment starting just before the reported failure, then "
+        "measure the affected interaction and a nearby behavior that should keep working. If setup uses a project "
+        "method, state that precondition and use gameplay inputs for the interaction under test. Prefer the "
+        "reported result, such as contact, carrying, reversal, or delivery, over a property that only describes "
+        "configuration. A check uses the observation_id and zero-based sample from a returned runtime replay. "
+        'Return {"report":{"summary":"measured behavior and remaining uncertainty","checks":['
+        '{"observation_id":17,"sample":2,"purpose":"target","expect":true}]}}. '
+        "Set expect to the public desired value. Use purpose regression for a neighboring passing behavior. "
+        "Use an empty checks list when the attempt did not measure a relevant outcome."
+    ),
     "repair": Role(
         "Resolve the reported gameplay problem in the candidate workspace. Inspect the handoff and measured "
         "evidence. Once an observed mechanism explains the symptom, persist one tightly scoped change and measure "
-        "it in the candidate. Spend the remaining turns on the failing gameplay path and a nearby control. Use a verified "
+        "it in the candidate. For multiple requested behaviors, review each after the first edit and leave "
+        "a specific note on any unresolved path. Use an exact readback for graph or text edits and a nearby control. Use a verified "
         "property anchor or native graph edit when available. Preserve "
         "adjacent gameplay behavior and complete required deliverables. Use readback before finishing. "
+        "If an asset value differs from a shared default, use the actual level, route or runtime contract "
+        "to decide the intended value before changing the override. "
         "Return a report with summary, changed paths, observed results and outstanding limitations.",
         writable=True,
     ),

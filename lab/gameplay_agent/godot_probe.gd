@@ -1,6 +1,12 @@
 extends SceneTree
 ## Short public gameplay experiment. Scene and actions come from a JSON file.
 
+const COMPONENTS := {
+	TYPE_VECTOR2: "xy", TYPE_VECTOR2I: "xy",
+	TYPE_VECTOR3: "xyz", TYPE_VECTOR3I: "xyz",
+	TYPE_VECTOR4: "xyzw", TYPE_VECTOR4I: "xyzw", TYPE_COLOR: "rgba",
+}
+
 
 func _initialize() -> void:
 	call_deferred("_replay")
@@ -18,6 +24,39 @@ func _has_name(properties: Array, wanted: String) -> bool:
 	return false
 
 
+func _method_hint(methods: Array) -> String:
+	var names := PackedStringArray()
+	for entry in methods:
+		var method := str(entry.name)
+		if not method.begins_with("_"):
+			names.append(method)
+		if names.size() >= 16:
+			break
+	return "" if names.is_empty() else " (public script methods: " + ", ".join(names) + ")"
+
+
+func _node_hint(requested: String) -> String:
+	# Serialized or generated nodes can differ in case or sit beneath an ancestor.
+	var leaf := requested.get_file()
+	var matches := PackedStringArray()
+	var pending: Array[Node] = [current_scene]
+	var visited := 0
+	while not pending.is_empty() and visited < 4096 and matches.size() < 4:
+		var candidate: Node = pending.pop_back()
+		visited += 1
+		if str(candidate.name).nocasecmp_to(leaf) == 0:
+			var script: Script = candidate.get_script()
+			var methods: Array = script.get_script_method_list() if script != null else []
+			matches.append(str(current_scene.get_path_to(candidate)) + _method_hint(methods))
+		pending.append_array(candidate.get_children())
+	if not matches.is_empty():
+		return ". Matching scene paths: " + " | ".join(matches)
+	var roots := PackedStringArray()
+	for child in current_scene.get_children().slice(0, 16):
+		roots.append(str(child.name))
+	return "" if roots.is_empty() else ". Top-level scene nodes: " + ", ".join(roots)
+
+
 func _value(value: Variant) -> Variant:
 	match typeof(value):
 		TYPE_NIL, TYPE_BOOL, TYPE_INT, TYPE_FLOAT:
@@ -28,6 +67,61 @@ func _value(value: Variant) -> Variant:
 			return {"type": type_string(typeof(value)), "size": value.size()}
 		_:
 			return {"type": type_string(typeof(value))}
+
+
+func _method_args(values: Array) -> Array:
+	var arguments := []
+	for value in values:
+		if value is Dictionary and value.has("vector2"):
+			var components: Array = value.vector2
+			arguments.append(Vector2(components[0], components[1]))
+		elif value is Dictionary and value.has("vector3"):
+			var components: Array = value.vector3
+			arguments.append(Vector3(components[0], components[1], components[2]))
+		else:
+			arguments.append(value)
+	return arguments
+
+
+func _capture(value: Variant, pointer: String) -> Dictionary:
+	# Resolve the selected scalar while the native values and scene objects are live.
+	for token in pointer.split("/").slice(1):
+		var key: String = token.replace("~1", "/").replace("~0", "~")
+		if value is Dictionary and value.has(key):
+			value = value[key]
+		elif value is Array:
+			var offset: int = key.to_int()
+			if str(offset) != key or offset < 0 or offset >= value.size():
+				return {}
+			value = value[offset]
+		else:
+			var axes: String = COMPONENTS.get(typeof(value), "")
+			var component := axes.find(key) if key.length() == 1 else -1
+			if component < 0:
+				return {}
+			value = value[component]
+	if value is Node and (value == current_scene or current_scene.is_ancestor_of(value)):
+		var reference := "." if value == current_scene else str(current_scene.get_path_to(value))
+		return {"value": reference, "node_reference": reference}
+	if typeof(value) in [TYPE_NIL, TYPE_BOOL, TYPE_INT, TYPE_STRING, TYPE_STRING_NAME, TYPE_NODE_PATH]:
+		return {"value": _value(value)}
+	if typeof(value) == TYPE_FLOAT and is_finite(value):
+		return {"value": value}
+	return {}
+
+
+func _read_property(node: Node, property_name: String) -> Dictionary:
+	var parts := property_name.split(".", false, 1)
+	if not _has_name(node.get_property_list(), parts[0]):
+		return {"error": "Missing property: " + property_name}
+	var value: Variant = node.get(StringName(parts[0]))
+	if parts.size() == 2:
+		var axes: String = COMPONENTS.get(typeof(value), "")
+		var component := axes.find(parts[1])
+		if component < 0:
+			return {"error": "Unsupported component: " + property_name}
+		value = value[component]
+	return {"value": _value(value)}
 
 
 func _replay() -> void:
@@ -68,21 +162,35 @@ func _replay() -> void:
 				return
 			var node_path := str(step.get("node", "."))
 			var node := current_scene.get_node_or_null(NodePath(node_path))
-			if node == null:
-				_fail("Missing node: " + node_path)
-				return
+			var unavailable := "Missing node: " + node_path + _node_hint(node_path) if node == null else ""
 			if step.has("call"):
+				if node == null:
+					_fail(unavailable)
+					return
 				var script: Script = node.get_script()
-				if script == null or not _has_name(script.get_script_method_list(), step["call"]):
-					_fail("Missing script method: " + str(step["call"]))
+				var methods: Array = script.get_script_method_list() if script != null else []
+				if not _has_name(methods, step["call"]):
+					_fail("Missing script method: " + str(step["call"]) + " on " + node_path + _method_hint(methods))
 					return
-				node.callv(StringName(step["call"]), step.get("args", []))
+				var returned: Variant = node.callv(StringName(step["call"]), _method_args(step.get("args", [])))
+				for pointer in step.get("capture", []):
+					var reading := _capture(returned, pointer)
+					if reading.is_empty():
+						_fail("Missing or non-scalar value at capture pointer: " + pointer)
+						return
+					reading.merge({"step": index, "node": node_path,
+						"property": str(step["call"]) + "()" + pointer,
+						"physics_tick": Engine.get_physics_frames() - start_tick})
+					observations.append(reading)
 			else:
-				if not _has_name(node.get_property_list(), step.observe):
-					_fail("Missing property: " + str(step.observe))
-					return
-				observations.append({"step": index, "node": node_path, "property": step.observe,
-					"physics_tick": Engine.get_physics_frames() - start_tick,
-					"value": _value(node.get(StringName(step.observe)))})
+				var properties: Array = step.observe if step.observe is Array else [step.observe]
+				for property_name in properties:
+					var reading := _read_property(node, property_name) if node != null else {"error": unavailable}
+					if reading.has("error") and not spec.get("allow_partial", false):
+						_fail(reading.error)
+						return
+					reading.merge({"step": index, "node": node_path, "property": property_name,
+						"physics_tick": Engine.get_physics_frames() - start_tick})
+					observations.append(reading)
 	print("GAMEPLAY_REPLAY_RESULT=", JSON.stringify({"observations": observations}))
 	quit(0)

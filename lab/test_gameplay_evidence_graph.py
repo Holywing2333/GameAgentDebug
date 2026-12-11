@@ -7,8 +7,10 @@ import shutil
 from tempfile import TemporaryDirectory
 import unittest
 
+from gameplay_agent.blueprint import Blueprint
 from gameplay_agent.evidence_graph import EvidenceGraph, compact_arguments, request_key
 from gameplay_agent.graph_sources import EXTRACTORS
+from gameplay_agent.harness import Harness, Limits, Modules
 from gameplay_agent.ownership import Ownership
 from gameplay_agent.workspace import Workspace
 from test_gameplay_godot import FIXTURE
@@ -48,6 +50,50 @@ def replay_output(values):
 
 
 class EvidenceGraphTests(unittest.TestCase):
+    def test_handoff_keeps_observed_lines_for_assets_named_in_diagnosis(self):
+        with TemporaryDirectory() as tmp:
+            ws = Workspace(faulty_door(Path(tmp)))
+            graph = EvidenceGraph(EXTRACTORS)
+            graph.capture(ws, action("read", path="world.tscn"), '84: [node name="door_a" parent="."]', 1)
+            graph.capture(ws, action("read", path="gate.gd"), '13: func use(key):', 2)
+            handoff = graph.recent_reads("Reproduce the instance described in world.tscn")
+            self.assertEqual([row["observation_id"] for row in handoff], [1])
+            self.assertEqual(handoff[0]["facts"][0]["text"], '[node name="door_a" parent="."]')
+            graph.invalidate("world.tscn")
+            self.assertFalse(graph.recent_reads("world.tscn"))
+
+    def test_handoff_keeps_both_same_tick_and_timed_replay_readbacks(self):
+        with TemporaryDirectory() as tmp:
+            ws = Workspace(faulty_door(Path(tmp)))
+            graph = EvidenceGraph(EXTRACTORS)
+            steps = [{"observe": "is_open", "node": "door_a"}, {"wait": 1}] * 6
+            replay = action("godot_replay", scene="res://world.tscn", steps=steps)
+            readings = [{"step": 2 * i, "node": "door_a", "property": "is_open",
+                         "physics_tick": i, "value": i > 2} for i in range(6)]
+            graph.capture(ws, replay, json.dumps({"observations": readings}), 1)
+            graph.capture(ws, action("godot_replay", scene="res://world.tscn", steps=steps[:1]),
+                          json.dumps({"observations": readings[:1]}), 2)
+            handoff = graph.recent_reads()
+            self.assertEqual([row["observation_id"] for row in handoff], [2, 1])
+            self.assertEqual([row["physics_tick"] for row in handoff[1]["facts"]], [0, 1, 4, 5])
+
+    def test_returned_node_reference_follows_runtime_observation_to_owner(self):
+        with TemporaryDirectory() as tmp:
+            ws = Workspace(faulty_door(Path(tmp)))
+            graph = EvidenceGraph(EXTRACTORS)
+            spec = action("godot_replay", scene="res://world.tscn",
+                          steps=[{"call": "focused_door", "capture": [""]}])
+            output = {"observations": [{"step": 0, "node": ".", "property": "focused_door()",
+                                        "physics_tick": 0, "value": "door_a"}]}
+            graph.capture(ws, spec, json.dumps(output), 1)
+            graph.capture(ws, TRACE_OWNER, Ownership().trace(ws, TRACE_OWNER["args"], 1), 2)
+            self.assertFalse(graph.locate(event=1)["locations"])
+            output["observations"][0]["node_reference"] = "door_a"
+            graph.capture(ws, spec, json.dumps(output), 3)
+            declaration = graph.locate(event=3)["locations"][0]
+            self.assertEqual(declaration["object"], "door_a")
+            self.assertIn("references_instance", [edge["relation"] for edge in declaration["evidence_path"]])
+
     def test_different_action_phases_and_engine_ticks_are_not_sibling_evidence(self):
         for mismatch in ("wait", "tick", "missing_tick"):
             with self.subTest(mismatch=mismatch), TemporaryDirectory() as tmp:
@@ -101,11 +147,13 @@ class EvidenceGraphTests(unittest.TestCase):
             self.assertTrue(owner["anchor"])
             self.assertIn("guard_rule", {node["kind"] for node in graph.export()["nodes"]})
             self.assertEqual([edge["event"] for edge in owner["evidence_path"]][-1], 2)
+            self.assertEqual([row["observation_id"] for row in graph.recent_reads()], [2, 1])
             graph.capture(ws, action("inspect", path="project.godot"), "1: config_version=5", 3)
 
             checkpoint = graph.checkpoint()
             graph.invalidate("gate.gd")  # Includes the script behind the instance, not just the edited .tscn.
             self.assertEqual([row["event"] for row in graph.export()["origins"]], [3])
+            self.assertEqual(graph.recent_reads(), [])
             self.assertEqual(graph.locate(check_index=0)["locations"], [])
             graph.restore(checkpoint)
             self.assertEqual(graph.locate(check_index=0), original)
@@ -155,6 +203,38 @@ PrefabInstance:
             self.assertEqual((pin["object"], pin["pin"], pin["direction"]), ("Timeline", "PlayFromStart", "in"))
             self.assertEqual(result["locations"][1]["evidence_path"][-1],
                              {"from": "Use.then", "relation": "wired_to", "to": "Timeline.PlayFromStart", "event": 1})
+
+    def test_blueprint_link_only_patch_defaults_absent_operation_lists(self):
+        link = {"from_node": "Action", "from_pin": "then", "to_node": "Effect", "to_pin": "execute"}
+        draft = {"graph": "EventGraph", "add_links": [link]}
+        self.assertEqual(Blueprint._patch(draft),
+                         {**draft, "add_nodes": [], "remove_links": []})
+        self.assertNotIn("add_nodes", draft)
+        with self.assertRaisesRegex(ValueError, "add_links"):
+            Blueprint._patch({**draft, "add_links": [dict(link, to_pin="")]})
+
+    def test_blueprint_cache_reads_survive_a_spent_engine_budget(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            editor = root / "Engine/Binaries/Win64/UnrealEditor-Cmd.exe"
+            editor.parent.mkdir(parents=True)
+            editor.touch()
+            asset = root / "Content/Door.uasset"
+            asset.parent.mkdir()
+            asset.write_bytes(b"original")
+            ws = Workspace(root)
+            adapter = Blueprint(root, root)
+            adapter.graphs[asset] = (adapter._signature(asset), {"graphs": [{"name": "EventGraph", "nodes": []}]})
+            modules = Modules()
+            adapter.register(modules)
+            harness = Harness(None, ws, None, modules, Limits(native_calls=0), root)
+            spec = action("bp_graph", path="Content/Door.uasset")
+            ok, payload = harness.observe(spec)
+            self.assertTrue(ok)
+            self.assertEqual(json.loads(payload), [{"name": "EventGraph", "nodes": 0}])
+            self.assertEqual(harness.native_calls, 0)
+            asset.write_bytes(b"different")
+            self.assertEqual(harness.observe(spec), (False, "Native tool-call budget exhausted"))
 
     def test_handoff_shares_replay_arguments_without_changing_checks(self):
         plan = {"checks": CHECKS, "probes": []}

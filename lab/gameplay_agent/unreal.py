@@ -12,7 +12,7 @@ import time
 from uuid import uuid4
 
 from .harness import Tool
-from .replay import samples
+from .replay import observed_after_step, samples
 from .staging import copy_tree
 from .workspace import Workspace, IGNORED
 
@@ -152,7 +152,7 @@ class UnrealReplay:
             'args {scene:"Content/Level.umap",steps:[{node:"player",call:"take_key"},'
             '{node:"player",call:"use_door",args:[{actor:"door_a"}]},{wait:1},'
             '{node:"door_a",observe:"is_open"}],play_bridge?}. Run trusted UE gameplay in a fresh fixed-step PIE world.',
-            False, self.replay, native=True)
+            False, self.replay, native=True, replay_observed=observed_after_step)
         modules.tools["ue_set_level_value"] = Tool(
             'args {path:"Content/Level.umap",node:"unique_actor_tag",property:"opens_on_use",expect:false,value:true}. '
             'Change one serialized level actor property. Prefer verify_owner_edit when a replay can verify it.',

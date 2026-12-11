@@ -8,7 +8,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from gameplay_agent import evidence
 from gameplay_agent.godot import GodotReplay, MARKER, PROBE, _spec
+from gameplay_agent.harness import Harness, Limits, Modules, Tool
+from gameplay_agent.replay import coordinate, observed_after_step, samples, scene_path
+from gameplay_agent.workspace import Workspace
 
 
 FIXTURE = Path(__file__).resolve().parent / "door" / "godot"
@@ -27,6 +31,91 @@ class GodotTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             _spec({**TRACE, "scene": "res://../outsider.tscn"})
         self.assertEqual(_spec(TRACE)[0], "world.tscn")
+
+    def test_observation_component_remains_a_read_only_selector(self):
+        step = {"observe": "global_position.x"}
+        replay = {"scene": TRACE["scene"], "steps": [step]}
+        self.assertEqual(json.loads(_spec(replay)[1])["steps"], [step])
+        for bad in ({"observe": "global_position.unknown"}, {"call": "global_position.x"}):
+            with self.subTest(step=bad), self.assertRaisesRegex(ValueError, "method or property"):
+                _spec({"scene": TRACE["scene"], "steps": [bad, step]})
+
+    def test_method_result_selectors_are_bound_to_the_call(self):
+        steps = [{"wait": 5}, {"call": "snapshot", "capture": ["/position/x", "/on_floor"]},
+                 {"observe": "player_has_key"}]
+        replay = {"scene": TRACE["scene"], "steps": steps}
+        self.assertEqual(json.loads(_spec(replay)[1])["steps"], steps)
+        result = {"observations": [
+            {"step": 1, "node": ".", "property": "snapshot()/position/x", "physics_tick": 5, "value": 2.5},
+            {"step": 1, "node": ".", "property": "snapshot()/on_floor", "physics_tick": 5, "value": True},
+            {"step": 2, "node": ".", "property": "player_has_key", "physics_tick": 5, "value": False},
+        ]}
+        self.assertEqual([coordinate(sample) for sample in samples(replay, json.dumps(result))], [(1, 5)] * 3)
+        result["observations"][0]["step"] = 2
+        with self.assertRaisesRegex(ValueError, "declared step"):
+            samples(replay, json.dumps(result))
+        for capture in (True, [], ["position"], ["/malformed~2"], ["/same", "/same"]):
+            with self.subTest(capture=capture), self.assertRaisesRegex(ValueError, "distinct JSON pointers"):
+                _spec({**replay, "steps": [{"call": "snapshot", "capture": capture}]})
+
+    def test_method_argument_uses_a_bounded_typed_vector_literal(self):
+        def replay(value):
+            return {"scene": TRACE["scene"], "steps": [
+                {"call": "snapshot", "args": [value], "capture": ["/position/x"]}]}
+
+        typed = {"vector3": [2.5, 0, 0]}
+        self.assertEqual(json.loads(_spec(replay(typed))[1])["steps"][0]["args"], [typed])
+        for value in ({"vector3": [True, 0, 0]}, {"vector2": [0, 0, 0]}, {"vector3": [float('inf'), 0, 0]},
+                      {"vector3": [10**1000, 0, 0]}, {"vector2": [0, 0], "other": 1}, [1, 2]):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "method arguments"):
+                _spec(replay(value))
+
+    def test_grouped_partial_read_does_not_turn_a_missing_value_into_null(self):
+        trace = {"scene": TRACE["scene"], "allow_partial": True, "steps": [
+            {"action": "observe", "observe": {"node": ".", "props": ["player_has_key", "unknown"]}},
+        ]}
+        self.assertEqual(json.loads(_spec(trace)[1])["steps"], [
+            {"node": ".", "observe": ["player_has_key", "unknown"]},
+        ])
+        rows = [
+            {"node": ".", "step": 0, "physics_tick": 0, "property": "player_has_key", "value": False},
+            {"node": ".", "step": 0, "physics_tick": 0, "property": "unknown", "error": "Missing property: unknown"},
+        ]
+        output = json.dumps({"observations": rows})
+        self.assertEqual([coordinate(row) for row in samples(trace, output)], [(-1, 0), (-1, 0)])
+        checks = [{"tool": "godot_replay", "args": trace, "purpose": "target", "select": f"/observations/{i}/value",
+                   "expect": expected} for i, expected in enumerate((False, None))]
+        self.assertEqual([row["matched"] for row in evidence.check(checks, lambda _: (True, output))], [True, None])
+        incompatible = {**trace["steps"][0], "pressed": True}
+        with self.assertRaises(ValueError):
+            _spec({**trace, "steps": [incompatible]})
+
+    def test_reproduction_requires_observation_after_a_declared_trigger(self):
+        first = {"step": 0, "node": ".", "property": "open", "physics_tick": 0, "value": False}
+        actions = [{"observe": "open"}, {"wait": 10}, {"observe": "open"}]
+        self.assertTrue(observed_after_step({"steps": actions[:1]}, json.dumps({"observations": [first]})))
+        self.assertFalse(observed_after_step({"steps": actions[:2]}, json.dumps({"observations": [first]})))
+        second = {**first, "step": 2, "physics_tick": 10, "value": True}
+        self.assertTrue(observed_after_step({"steps": actions}, json.dumps({"observations": [first, second]})))
+        second.pop("value")
+        second["error"] = "Unavailable observation"
+        self.assertFalse(observed_after_step({"steps": actions}, json.dumps({"observations": [first, second]})))
+
+    def test_malformed_godot_steps_do_not_charge_native_budget(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            runner = GodotReplay("godot:local")
+            modules = Modules()
+            modules.tools["godot_replay"] = Tool(
+                "Godot replay", False, runner.run, native=True, requires_engine=runner.requires_engine)
+            harness = Harness(None, Workspace(root), None, modules, Limits(native_calls=1), root)
+            spec = {"tool": "godot_replay", "args": {
+                "scene": TRACE["scene"], "steps": [{"wait": 2, "observe": "position.x"}],
+            }}
+            ok, error = harness.observe(spec)
+            self.assertFalse(ok)
+            self.assertIn("own step", error)
+            self.assertEqual(harness.native_calls, 0)
 
     def test_docker_wiring_and_normalization(self):
         log = b'noise\n' + MARKER + b'{"observations":[{"value":false,"node":"door_c"}]}\n'
@@ -47,14 +136,61 @@ class GodotTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "SCRIPT ERROR"):
                 GodotReplay("godot:local").run(SimpleNamespace(root=FIXTURE), TRACE, 3)
 
+    def test_native_replay_error_preserves_actionable_node_path(self):
+        log = b'Asset import progress\nREPLAY ERROR: Missing node: x. Matching scene paths: Devices/X\nEngine shutdown\n'
+        with patch("gameplay_agent.godot._run_bounded", return_value=(2, log, False)):
+            with self.assertRaisesRegex(ValueError, r"^Godot replay failed: Missing node: x\. Matching scene paths: Devices/X$"):
+                GodotReplay("godot:local").run(SimpleNamespace(root=FIXTURE), TRACE, 3)
+
+    def test_replay_resolves_single_nested_project_for_asset_evidence(self):
+        output = MARKER + b'{"observations":[]}\n'
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            game = root / "game"
+            shutil.copytree(FIXTURE, game)
+            runner = GodotReplay("godot:local")
+            workspace = Workspace(root)
+            with patch("gameplay_agent.godot._run_bounded", return_value=(0, output, False)) as run:
+                replay = runner.run(workspace, TRACE, 20)
+                self.assertIn(f"{game.resolve()}:/candidate:ro", run.call_args.args[0])
+                self.assertEqual(scene_path(TRACE, replay), "game/world.tscn")
+                shutil.copytree(FIXTURE, root / "other")
+                with self.assertRaisesRegex(ValueError, "workspace-relative folder"):
+                    runner.run(workspace, TRACE, 20)
+                runner.run(workspace, {**TRACE, "project": "game"}, 20)
+
+    def test_replay_reports_unique_corrected_scene_and_rejects_ambiguous_names(self):
+        result = MARKER + b'{"observations":[]}\n'
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            game = root / "game"
+            shutil.copytree(FIXTURE, game)
+            replay = {**TRACE, "scene": "res://misspelled/world.tscn"}
+            adapter = GodotReplay("godot:local")
+            workspace = Workspace(root)
+            with patch("gameplay_agent.godot._run_bounded", return_value=(0, result, False)):
+                output = adapter.run(workspace, replay, 20)
+                self.assertEqual(json.loads(output)["resolved_scene"], "res://world.tscn")
+                self.assertEqual(scene_path(replay, output), "game/world.tscn")
+                (game / "other").mkdir()
+                shutil.copyfile(game / "world.tscn", game / "other/world.tscn")
+                with self.assertRaisesRegex(ValueError, "Matching names"):
+                    adapter.run(workspace, replay, 20)
+
     @unittest.skipUnless(os.getenv("GAMEPLAY_TEST_GODOT"), "set GAMEPLAY_TEST_GODOT for the trusted native fixture")
     def test_trusted_fixture_with_real_godot(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             project = root / "project"
             shutil.copytree(FIXTURE, project)
+            with (project / "world.gd").open("a", encoding="utf-8") as script:
+                script.write('\n\nfunc snapshot(position: Vector3) -> Dictionary:\n\treturn {"position": position, '
+                             '"nodes": [get_node("door_c")], "on_floor": true}\n')
+            trace = {**TRACE, "steps": [*TRACE["steps"],
+                     {"call": "snapshot", "args": [{"vector3": [2.5, 0, 0]}],
+                      "capture": ["/position/x", "/nodes/0", "/on_floor"]}]}
             spec = root / "spec.json"
-            spec.write_text(_spec(TRACE)[1], encoding="utf-8")
+            spec.write_text(_spec(trace)[1], encoding="utf-8")
             cmd = [os.environ["GAMEPLAY_TEST_GODOT"], "--headless", "--fixed-fps", "60", "--path", str(project),
                    "--log-file", str(root / "godot.log"), "--script", str(PROBE.resolve()), "--", str(spec)]
             env = {**os.environ, "APPDATA": temp, "LOCALAPPDATA": temp, "XDG_DATA_HOME": temp,
@@ -62,8 +198,26 @@ class GodotTests(unittest.TestCase):
             result = subprocess.run(cmd, capture_output=True, env=env, timeout=20)
             self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
             report = next(line for line in result.stdout.splitlines() if line.startswith(MARKER))
-            observations = json.loads(report[len(MARKER):])["observations"]
-            self.assertEqual([o["value"] for o in observations], [False, True])
+            observations = samples(trace, report[len(MARKER):])
+            self.assertEqual([o["value"] for o in observations], [False, True, 2.5, "door_c", True])
+            self.assertEqual(observations[-2]["node_reference"], "door_c")
+            bad = {**TRACE, "steps": [{"call": "unknown", "node": "DOOR_C", "capture": [""]}]}
+            spec.write_text(_spec(bad)[1], encoding="utf-8")
+            result = subprocess.run(cmd, capture_output=True, env=env, timeout=20)
+            self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
+            self.assertIn(b"Missing node: DOOR_C. Matching scene paths: door_c", result.stderr)
+            partial = {**TRACE, "allow_partial": True, "steps": [
+                {"observe": {"node": ".", "props": ["unknown", "player_has_key"]}},
+                {"observe": "is_open", "node": "absent"},
+                {"call": "take_key", "args": ["player"]}, {"observe": "player_has_key"},
+            ]}
+            spec.write_text(_spec(partial)[1], encoding="utf-8")
+            result = subprocess.run(cmd, capture_output=True, env=env, timeout=20)
+            self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+            report = next(line for line in result.stdout.splitlines() if line.startswith(MARKER))
+            rows = samples(partial, report[len(MARKER):])
+            self.assertEqual([row["value"] for row in rows if "value" in row], [False, True])
+            self.assertEqual([row["step"] for row in rows if "error" in row], [0, 1])
 
     @unittest.skipUnless(os.getenv("GAMEPLAY_TEST_LINUX_GODOT"), "set GAMEPLAY_TEST_LINUX_GODOT in Linux or WSL")
     def test_native_harness_probes_target_and_regression(self):

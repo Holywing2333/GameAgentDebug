@@ -105,20 +105,30 @@ def validate(plan):
     validate_checks(plan.get("checks"))
 
 
-def prepare_diagnosis(plan):
-    """Keep a valid handoff even when individual optional probes cannot discriminate."""
-    hypotheses = _hypotheses(plan)
-    validate_checks(plan.get("checks"))
-    _validate_observation_list(plan.get("probes"), "probes")
-    probes, rejected = [], []
-    for index, spec in enumerate(plan["probes"]):
+def _usable_observations(specs, group, hypotheses=None):
+    _validate_observation_list(specs, group)
+    usable, rejected = [], []
+    for index, spec in enumerate(specs):
         try:
-            _validate_observations([spec], "probes", hypotheses)
+            _validate_observations([spec], group, hypotheses)
         except ValueError as error:
             rejected.append({"index": index, "reason": str(error)})
         else:
-            probes.append(spec)
-    return {**plan, "probes": probes}, rejected
+            usable.append(spec)
+    return usable, rejected
+
+
+def prepare_diagnosis(plan, *, last_report_turn=False):
+    """Retain valid parts of a model report, discarding invalid checks only on its last turn."""
+    hypotheses = _hypotheses(plan)
+    checks = plan.get("checks")
+    if last_report_turn:
+        checks, rejected_checks = _usable_observations(checks, "checks")
+    else:
+        validate_checks(checks)
+        rejected_checks = []
+    probes, rejected_probes = _usable_observations(plan.get("probes"), "probes", hypotheses)
+    return {**plan, "checks": checks, "probes": probes}, {"checks": rejected_checks, "probes": rejected_probes}
 
 
 def freeze_checks(developer, proposed):

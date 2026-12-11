@@ -3,11 +3,10 @@
 from dataclasses import dataclass
 import hashlib
 import json
-from pathlib import PurePosixPath
 import re
 from typing import Callable
 
-from .replay import samples
+from .replay import samples, scene_path
 
 
 @dataclass(frozen=True)
@@ -35,10 +34,7 @@ def _state(batch, scene, name, prop):
 
 
 def replay(workspace, args, output, batch):
-    scene = args["scene"].removeprefix("res://")
-    if args.get("project", ".") != ".":
-        scene = (PurePosixPath(args["project"].replace("\\", "/")) / scene).as_posix()
-    scene = relative(workspace, scene)
+    scene = relative(workspace, scene_path(args, output))
     batch.depends_on.add(scene)
     actions = {}
     last = None
@@ -53,6 +49,8 @@ def replay(workspace, args, output, batch):
             last = current
 
     for index, row in enumerate(samples(args, output)):
+        if "value" not in row:
+            continue
         name, prop = row["node"], row["property"]
         state = _state(batch, scene, name, prop)
         reading = batch.node("observation", [batch.event, index], f"{name}.{prop}",
@@ -60,8 +58,16 @@ def replay(workspace, args, output, batch):
                              phase=row["phase"], physics_tick=row["physics_tick"])
         batch.link(batch.root, "observed", reading)
         batch.link(reading, "measures", state)
-        preceding = next((actions[i] for i in reversed(actions) if i < row["step"]), None)
-        batch.link(reading, "sampled_after", preceding)
+        reference = row.get("node_reference")
+        if reference is not None:
+            other = batch.node("instance", [scene, reference], reference, path=scene, object=reference)
+            batch.link(reading, "references_instance", other, cost=2)
+        action = actions.get(row["step"])
+        if action is not None:
+            batch.link(reading, "returned_by", action)
+        else:
+            preceding = next((actions[i] for i in reversed(actions) if i < row["step"]), None)
+            batch.link(reading, "sampled_after", preceding)
         batch.selectors[f"/observations/{index}/value"] = reading
 
 

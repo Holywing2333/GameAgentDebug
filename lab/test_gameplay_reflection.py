@@ -9,6 +9,7 @@ import shutil
 from tempfile import TemporaryDirectory
 import unittest
 
+from gameplay_agent import replay_review
 from gameplay_agent.reflection import route_by_evidence
 from gameplay_agent.workspace import Workspace, WorkspaceError, WriteJournal
 from run_gameplay_agent import main
@@ -28,6 +29,55 @@ def run_case(project, prompt, run, policy, turns, *options):
 
 
 class ReflectionTests(unittest.TestCase):
+    def test_replay_review_binds_checks_to_measured_rows_after_the_trigger(self):
+        spec = action("godot_replay", scene="res://world.tscn", steps=[
+            {"observe": "is_open"}, {"wait": 1}, {"observe": "is_open"},
+        ])
+        rows = [{"step": i, "physics_tick": i, "node": ".", "property": "is_open", "value": False}
+                for i in (0, 2)]
+        saved = replay_review.Readback.from_result(4, spec, json.dumps({"observations": rows}))
+        early = {"observation_id": 4, "sample": 0, "purpose": "target", "expect": True}
+        later = {**early, "sample": 1}
+        with self.assertRaisesRegex(ValueError, "after a step"):
+            replay_review.bind_report([early, later], {4: saved})
+        checks, reused, rejected = replay_review.bind_report([early, later], {4: saved}, allow_partial=True)
+        self.assertEqual(checks, [{**spec, "purpose": "target", "expect": True, "select": "/observations/1/value"}])
+        self.assertEqual([row.event for row in reused.values()], [4])
+        self.assertEqual([row["index"] for row in rejected], [0])
+
+    def test_replay_review_retains_the_candidate_with_measured_support(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            project.mkdir()
+            (project / "rules.json").write_text('{"open":false}', encoding="utf-8")
+            prompt = root / "task.txt"
+            prompt.write_text("Open the door.", encoding="utf-8")
+            plugin = root / "readback.py"
+            plugin.write_text(
+                "from gameplay_agent.harness import Tool\n"
+                "def readback(workspace, args, timeout):\n"
+                "    return workspace.path(args['path']).read_text(encoding='utf-8')\n"
+                "def register(modules):\n"
+                "    modules.tools['readback'] = Tool('Read state', False, readback)\n", encoding="utf-8")
+            check = {**action("readback", path="rules.json"), "purpose": "target", "expect": True, "select": "/open"}
+            checks = root / "checks.json"
+            checks.write_text(json.dumps([check]), encoding="utf-8")
+            turns = [report(hypotheses=["rule"], probes=[], checks=[]),
+                     action("edit", path="rules.json", old="false", new="true"),
+                     report(summary="Verified the door is open"), report(revise=True, summary="Try a revised rule"),
+                     action("edit", path="rules.json", old='"open"', new='"renamed"'),
+                     report(summary="Renamed the state"), report(revise=False)]
+            audit, usage, _ = run_case(project, prompt, root / "run", "replay-review", turns,
+                                       "--plugin", str(plugin), "--checks", str(checks))
+            self.assertEqual(audit["reflection"]["selected_revision"], 0)
+            rejected = audit["reflection"]["attempts"][1]
+            self.assertEqual(rejected["route"], "retain_measured_candidate")
+            self.assertEqual(rejected["check_matches"], [None])
+            self.assertTrue(rejected["rolled_back"] and audit["after"][0]["matched"])
+            self.assertEqual(usage["reflection"]["rollbacks"], 1)
+            self.assertEqual((root / "run/workspace/rules.json").read_text(encoding="utf-8"), '{"open":true}')
+
     def test_unknown_measurement_is_not_a_regression_or_a_pass(self):
         previous = [{"matched": True, "check": {"purpose": "regression"}}]
         current = [{**previous[0], "matched": None}]
@@ -126,6 +176,40 @@ class ReflectionTests(unittest.TestCase):
             self.assertEqual((root / "evidence/workspace/rules.txt").read_bytes(),
                              (root / "linear/workspace/rules.txt").read_bytes())
             self.assertEqual((project / "rules.txt").read_text(encoding="utf-8"), "A=closed\nB=open\n")
+
+    @unittest.skipUnless(os.getenv("GAMEPLAY_TEST_LINUX_GODOT"), "set GAMEPLAY_TEST_LINUX_GODOT in Linux or WSL")
+    def test_native_replay_review_freezes_and_reuses_baseline_evidence(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "door"
+            shutil.copytree(FIXTURE, project)
+            scene = project / "world.tscn"
+            anchor = '[node name="door_a" parent="." instance=ExtResource("2_gate")]'
+            faulty = anchor + "\nopens_on_use = false"
+            scene.write_text(scene.read_text(encoding="utf-8").replace(anchor, faulty), encoding="utf-8")
+            prompt = root / "task.txt"
+            prompt.write_text("Open A with the key, and preserve B.", encoding="utf-8")
+            replay = action("godot_replay", scene="res://world.tscn", steps=[
+                {"call": "take_key", "args": ["player"]},
+                *({"call": "use_door", "args": ["player", d]} for d in ("door_a", "door_b")),
+                {"wait": 1}, *({"observe": "is_open", "node": d} for d in ("door_a", "door_b")),
+            ])
+            turns = [report(summary="Door A has a local override", hypotheses=["override"], probes=[], checks=[]),
+                     replay, report(summary="Reproduced A after interact and checked B", checks=[
+                         {"observation_id": 1, "sample": i, "purpose": purpose, "expect": True}
+                         for i, purpose in enumerate(("target", "regression"))
+                     ]), action("edit", path="world.tscn", old=faulty, new=anchor + "\nopens_on_use = true"),
+                     report(summary="Repair was saved"), report(revise=False, summary="Both doors open")]
+            run = root / "run"
+            audit, usage, requests = run_case(project, prompt, run, "replay-review", turns,
+                                              "--godot-bin", os.environ["GAMEPLAY_TEST_LINUX_GODOT"],
+                                              "--max-native-calls", "2")
+            self.assertEqual(audit["diagnosis"]["reproduction"]["events"], [1])
+            self.assertEqual([row["matched"] for row in audit["before"]], [False, True])
+            self.assertEqual([row["matched"] for row in audit["after"]], [True, True])
+            self.assertEqual(usage["native_calls"], 2)
+            self.assertIn("You are the reproduce agent", requests[1]["messages"][0]["content"])
+            self.assertIn("baseline_replay_reused", (run / "events.jsonl").read_text(encoding="utf-8"))
 
     @unittest.skipUnless(os.getenv("GAMEPLAY_TEST_LINUX_GODOT"), "set GAMEPLAY_TEST_LINUX_GODOT in Linux or WSL")
     def test_native_pair_saves_replays_and_keeps_the_same_candidate(self):

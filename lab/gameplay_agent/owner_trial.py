@@ -3,20 +3,20 @@
 import filecmp
 import hashlib
 import json
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import re
 import shutil
 from tempfile import TemporaryDirectory
 
 from .evidence_graph import request_key
-from .replay import coordinate, samples
+from .replay import coordinate, samples, scene_path
 from .staging import copy_tree, tree
 from .workspace import IGNORED, Workspace
 
 
 DESCRIPTION = (
     'args {check_index,path,change:{tool:"set_observed_value" or "ue_set_level_value",args:{path,...}}}. '
-    'Run the frozen failed target on a separate candidate, try one declared scalar edit and replay again. '
+    'Run the frozen failed target on a separate candidate, try one declared edit and replay again. '
     'Promote the verified file only if the aligned target passes and previously passing or observed peer '
     'checks are preserved. The original source and rejected files are untouched.'
 )
@@ -45,7 +45,7 @@ def _guard_result(guard, rows):
     spec = guard["check"]
     index = _index(spec)
     if (rows is None or index is None or index >= len(rows) or guard["coordinate"] is None
-            or coordinate(rows[index]) != guard["coordinate"]):
+            or "value" not in rows[index] or coordinate(rows[index]) != guard["coordinate"]):
         return {"check": spec, "matched": None, "observation": "No aligned sample"}
     value = rows[index]["value"]
     return {"check": spec, "matched": _equal(value, spec["expect"]), "observation": value}
@@ -74,13 +74,14 @@ def _protect(harness, spec, before, target):
     guards = [guard for (request, _), guard in harness.guards.items() if request == key]
     for row in related:
         index = _index(row)
-        if index is not None and index < len(before) and _equal(before[index]["value"], row["expect"]):
+        if (index is not None and index < len(before) and "value" in before[index]
+                and _equal(before[index]["value"], row["expect"])):
             guards.append(_guard(row, before[index]))
     derived = []
     for index, row in enumerate(before):
         if (index in covered or (key, index) in harness.guards or row["node"] == target["node"]
                 or row["property"] != target["property"] or coordinate(row) != coordinate(target)
-                or type(row["value"]) not in (bool, int, float, str, type(None))):
+                or "value" not in row or type(row["value"]) not in (bool, int, float, str, type(None))):
             continue
         check = {**spec, "select": f"/observations/{index}/value", "purpose": "regression", "expect": row["value"]}
         derived.append(_guard(check, row))
@@ -130,37 +131,40 @@ def verify_owner_edit(harness, args, _timeout):
         ok, output = harness.observe(spec, trial_workspace=project)
         if not ok:
             raise ValueError(output)
-        return samples(spec["args"], output)
+        return output
 
     with TemporaryDirectory(dir=harness.run, prefix="owner-trial-") as temp:
         root = Path(temp) / "candidate"
         copy_tree(workspace.root, root, omit_names=IGNORED)
         branch = Workspace(root, can_write=harness.task.writable)
-        before = replay(branch)
+        before_output = replay(branch)
+        before = samples(spec["args"], before_output)
         if target_index >= len(before):
             raise ValueError("The selected target index is outside the replay result")
         target = before[target_index]
-        if target["physics_tick"] is None or _equal(target["value"], spec["expect"]):
+        if target["physics_tick"] is None or "value" not in target or _equal(target["value"], spec["expect"]):
             return json.dumps({**receipt, "status": "inconclusive", "reason": "Target was not measured failing at a known tick"})
         guard_specs, derived = _protect(harness, spec, before, target)
         if any(_guard_result(guard, before)["matched"] is not True for guard in guard_specs):
             return json.dumps({**receipt, "status": "inconclusive", "reason": "A previously protected reading was not reproduced"})
-        folder = spec["args"].get("project", ".").replace("\\", "/")
-        scene = (PurePosixPath(folder) / spec["args"]["scene"].removeprefix("res://")).as_posix()
+        scene = scene_path(spec["args"], before_output)
         peers = sorted({row["node"] for row in before if row["property"] == target["property"]
                         and coordinate(row) == coordinate(target)})
         impact = harness.modules.trial_editors[tool](workspace, scene, change["args"], peers)
         ok, output = harness.observe(change, writable=True, trial_workspace=branch)
         if not ok:
             raise ValueError(output)
-        after = replay(branch)
+        after_output = replay(branch)
+        if scene_path(spec["args"], after_output) != scene:
+            return json.dumps({**receipt, "status": "inconclusive", "reason": "The replay resolved a different scene"})
+        after = samples(spec["args"], after_output)
         observed = after[target_index] if target_index < len(after) else None
         guard_results = [_guard_result(guard, after) for guard in [*guard_specs, *derived]]
         receipt.update(impact=impact, before=target, after=observed, regression_checks=[
             {"select": row["check"]["select"], "expect": row["check"]["expect"],
              "matched": row["matched"], "observation": row["observation"]} for row in guard_results
         ])
-        if (observed is None or coordinate(target) != coordinate(observed)
+        if (observed is None or "value" not in observed or coordinate(target) != coordinate(observed)
                 or any(row["matched"] is None for row in guard_results)):
             return json.dumps({**receipt, "status": "inconclusive"})
         if not _equal(observed["value"], spec["expect"]) or any(row["matched"] is False for row in guard_results):

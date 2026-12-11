@@ -8,11 +8,15 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from gameplay_agent import evidence
+from gameplay_agent.harness import Harness, Limits, Modules, Tool
 from gameplay_agent.providers import Reply
+from gameplay_agent.replay import observed_after_step
+from gameplay_agent.workspace import Workspace
 from run_gameplay_agent import main
 
 
@@ -293,6 +297,47 @@ class ProtocolTest(unittest.TestCase):
             attempt = audit["reflection"]["attempts"][0]
             self.assertEqual(attempt["write_paths"], ["game/doors.txt"])
             self.assertEqual(attempt["persisted_write_paths"], [])
+
+    def test_reproduction_retries_when_all_observations_precede_a_wait(self):
+        initial = {"steps": [{"observe": "world_time"}, {"wait": 4}]}
+        corrected = {"steps": [{"observe": "world_time"}, {"wait": 4}, {"observe": "world_time"}]}
+        turns = iter([action("godot_replay", **initial), action("godot_replay", **corrected),
+                      report(summary="Measured world time after a wait", hypotheses=["clock"], probes=[], checks=[])])
+        requests = []
+
+        def complete(messages, **_):
+            requests.append(messages)
+            return Reply(json.dumps(next(turns)), "fixture", {})
+
+        def replay(_workspace, args, _seconds):
+            rows = [{"step": index, "node": ".", "property": "world_time", "physics_tick": index * 2,
+                     "value": index / 30} for index, step in enumerate(args["steps"]) if "observe" in step]
+            return json.dumps({"observations": rows})
+
+        modules = Modules()
+        modules.tools["godot_replay"] = Tool("Replay a fixed number of physics frames", False, replay,
+                                            native=True, replay_observed=observed_after_step)
+        with TemporaryDirectory() as folder:
+            workspace = Workspace(Path(folder))
+            harness = Harness(SimpleNamespace(engine="godot", prompt="Measure the game clock"), workspace,
+                              SimpleNamespace(complete=complete), modules, Limits(), Path(folder))
+            harness.stage("diagnose", {}, 3, start_with_replay=["godot_replay"])
+        self.assertIn("replay_guidance", requests[1][-1]["content"])
+        self.assertNotIn("replay_guidance", requests[2][-1]["content"])
+        self.assertEqual(harness.native_calls, 2)
+
+    def test_last_diagnosis_turn_preserves_valid_observations(self):
+        untyped = {**action("read", path="scene.tscn"), "purpose": "target", "expect": "is_open = true"}
+        invalid = {**untyped, "select": "$.observations[0].value"}
+        valid = {**untyped, "purpose": "regression"}
+        report_with_bad_check = {"hypotheses": ["scene override"], "probes": [], "checks": [invalid, valid]}
+        with self.assertRaisesRegex(ValueError, "JSON pointer"):
+            evidence.prepare_diagnosis(report_with_bad_check)
+        cleaned, rejected = evidence.prepare_diagnosis(report_with_bad_check, last_report_turn=True)
+        self.assertEqual(cleaned["checks"], [valid])
+        self.assertEqual([item["index"] for item in rejected["checks"]], [0])
+        with self.assertRaisesRegex(ValueError, "JSON pointer"):
+            evidence.validate_checks([invalid])
 
     def test_probe_selection_and_inconclusive_results(self):
         h = ["a", "b", "c", "d"]

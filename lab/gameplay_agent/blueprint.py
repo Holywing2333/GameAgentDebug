@@ -16,6 +16,11 @@ from .harness import Tool
 
 
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts/ue"
+PATCH_FIELDS = {
+    "add_nodes": {"id", "function"},
+    "remove_links": {"from_node", "from_pin", "to_node", "to_pin"},
+    "add_links": {"from_node", "from_pin", "to_node", "to_pin"},
+}
 
 
 class Blueprint:
@@ -25,6 +30,34 @@ class Blueprint:
             raise ValueError("UE command-line editor missing under --ue-root")
         self.run = run
         self.graphs = {}
+
+    @staticmethod
+    def _signature(asset):
+        with asset.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").digest()
+
+    def _graph_requires_engine(self, workspace, args):
+        asset = workspace.path(args["path"])
+        cached = self.graphs.get(asset)
+        return cached is None or cached[0] != self._signature(asset)
+
+    @staticmethod
+    def _patch(value):
+        if not isinstance(value, dict) or value.keys() - {"graph", *PATCH_FIELDS}:
+            raise ValueError("Blueprint patch accepts graph, add_nodes, remove_links and add_links.")
+        if not isinstance(value.get("graph"), str) or not value["graph"].strip():
+            raise ValueError("Blueprint patch requires a graph name.")
+        normalized = {"graph": value["graph"]}
+        for operation, fields in PATCH_FIELDS.items():
+            rows = value.get(operation, [])
+            if not isinstance(rows, list) or any(
+                not isinstance(row, dict) or not fields <= row.keys()
+                or any(not isinstance(row[field], str) or not row[field].strip() for field in fields)
+                for row in rows
+            ):
+                raise ValueError(f"Blueprint patch {operation} requires a list with {', '.join(sorted(fields))}.")
+            normalized[operation] = rows
+        return normalized
 
     @staticmethod
     def page(graph, args):
@@ -51,8 +84,10 @@ class Blueprint:
         relative = Path(*relative.parts[relative.parts.index("Content"):])
         if not all(re.fullmatch(r"[\w-]+", part) for part in relative.with_suffix("").parts):
             raise ValueError("Invalid Unreal package name")
-        with asset.open("rb") as stream:
-            signature = hashlib.file_digest(stream, "sha256").digest()
+        normalized = self._patch(args.get("patch")) if edit else None
+        if normalized is not None and not any(normalized[key] for key in PATCH_FIELDS):
+            return json.dumps({"graph": normalized["graph"], "added": [], "removed": []})
+        signature = self._signature(asset)
         cached = self.graphs.get(asset)
         if not edit and cached and cached[0] == signature:
             return self.page(cached[1], args)
@@ -90,19 +125,20 @@ class Blueprint:
                 return json.loads(expected.read_text(encoding="utf-8"))
 
             if edit:
-                patch.write_text(json.dumps(args["patch"]), encoding="utf-8")
+                patch.write_text(json.dumps(normalized), encoding="utf-8")
                 receipt = execute("bp_apply_agent_patch.py", edges)
             # Reopen the saved asset in a fresh editor process to verify persistent links.
             graph = execute("bp_ir_dump.py", ir)
             if edit:
                 if not check_readback(graph, receipt):
                     raise ValueError("Reopened Blueprint graph differs from requested links")
+                if signature != self._signature(asset):
+                    raise ValueError("Blueprint changed during the edit. Read the current graph and retry.")
                 with tempfile.NamedTemporaryFile(dir=asset.parent, delete=False) as handle:
                     pending = Path(handle.name)
                 try:
                     shutil.copyfile(copied, pending)
-                    with pending.open("rb") as stream:
-                        saved_signature = hashlib.file_digest(stream, "sha256").digest()
+                    saved_signature = self._signature(pending)
                     pending.replace(asset)
                 finally:
                     pending.unlink(missing_ok=True)
@@ -112,10 +148,13 @@ class Blueprint:
             return self.page(graph, args)
 
     def register(self, modules):
-        modules.tools["bp_graph"] = Tool("args {path, graph?, node?, offset?}. List graphs or six nodes with pins and links.",
-                                         False, self.invoke, native=True)
+        modules.tools["bp_graph"] = Tool(
+            "args {path, graph?, node?, offset?}. List graphs or six nodes with pins and links. "
+            "Use a graph and exact node ID for a stable check on one node.", False, self.invoke, native=True,
+            requires_engine=self._graph_requires_engine)
         modules.tools["bp_edit"] = Tool(
-            "args {path, patch:{graph,add_nodes:[{id,function}],remove_links:[...],add_links:[...]}}. "
+            "args {path, patch:{graph,add_nodes?,remove_links?,add_links?}}. Omitted operation lists are empty. "
+            "Optional add_nodes uses [{id,function}]. Only add nodes that the actual gameplay fix needs. "
             "Links use from_node/from_pin/to_node/to_pin. Engine function example /Script/Engine.Class:Function. "
             "Reopens the saved asset to verify edges.", True,
             lambda workspace, args, timeout: self.invoke(workspace, args, timeout, edit=True),

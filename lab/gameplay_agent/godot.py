@@ -13,15 +13,30 @@ import threading
 import uuid
 from pathlib import Path, PurePosixPath
 
+from .replay import normalize_observe
+
 
 DESCRIPTION = (
-    'godot_replay {project:".",scene:"res://world.tscn",steps:[{call:"take_key",node:".",'
-    'args:["player"]},{action:"interact",pressed:true},{wait:2},{observe:"is_open",node:"door_c"}]}. '
-    'Replay in a fresh Godot 4 instance. Nodes are relative to the scene root. Call script methods '
-    'with JSON scalar arguments, send InputMap events, wait physics frames, observe named properties.'
+    'Args {project,scene,steps}. Replay in a fresh Godot 4 instance. Use a res:// scene path and '
+    'set project to the workspace-relative Godot folder when needed. Use exact scene-relative node '
+    'paths, with . for the scene root. Each step has one of call, action, wait, or observe. Call existing script methods '
+    'with JSON scalar arguments or vectors such as {"vector3":[1,2,3]}, send InputMap events, '
+    'wait 1-240 physics frames per step, and observe named '
+    'properties or numeric components such as global_position.x. For several properties on a node, '
+    'use an array such as observe:["position.x","position.y"]. Put wait in a separate step. '
+    'Put the actor path in node, method arguments in args, and a boolean pressed value on action steps. '
+    'To sample a verified script getter, attach capture with JSON pointers into its actual return value. '
+    'Use capture:[""] for a scalar return or a scene-relative path returned by a Node getter. '
+    'Each selected value becomes one observation. Use JSON Pointer to select it for a check. '
+    'For collision and motion, send the actual input and wait for physics. A reading immediately '
+    'after a script call can precede engine synchronization. If a setup call abbreviates the scenario, '
+    'identify the starting condition of that replay and keep cold-start evidence separate. In exploratory '
+    'replays, allow_partial:true retains available property observations and records each failed read.'
 )
 MARKER = b"GAMEPLAY_REPLAY_RESULT="
 PROBE = Path(__file__).with_name("godot_probe.gd")
+# Keep literals representable in Godot builds with single-precision vectors.
+MAX_VECTOR_COMPONENT = 3.4028234663852886e38
 COMMAND = """
 set -eu
 mkdir -p /tmp/project
@@ -42,6 +57,18 @@ def _node(value):
     return value
 
 
+def _method_arg(value):
+    if not isinstance(value, dict):
+        return value is None or type(value) in (bool, int, float, str)
+    for field, size in (("vector2", 2), ("vector3", 3)):
+        if value.keys() == {field}:
+            components = value[field]
+            return (isinstance(components, list) and len(components) == size
+                    and all(type(component) in (int, float) and abs(component) <= MAX_VECTOR_COMPONENT
+                            for component in components))
+    return False
+
+
 def _spec(args):
     scene = args.get("scene")
     if not isinstance(scene, str) or not scene.startswith("res://") or not scene.endswith((".tscn", ".scn")):
@@ -52,10 +79,16 @@ def _spec(args):
     steps = args.get("steps")
     if not isinstance(steps, list) or not 1 <= len(steps) <= 64:
         raise ValueError("Supply 1-64 replay steps.")
-    frames = 0
-    for step in steps:
-        if not isinstance(step, dict):
+    allow_partial = args.get("allow_partial", False)
+    if type(allow_partial) is not bool:
+        raise ValueError("allow_partial must be a boolean.")
+    frames = observations = 0
+    normalized = []
+    for raw_step in steps:
+        if not isinstance(raw_step, dict):
             raise ValueError("Each step is an object.")
+        step = normalize_observe(raw_step)
+        normalized.append(step)
         if set(step) == {"wait"}:
             if type(step["wait"]) is not int or not 1 <= step["wait"] <= 240:
                 raise ValueError("Wait 1-240 physics frames per step.")
@@ -65,18 +98,33 @@ def _spec(args):
                 raise ValueError("InputMap step requires an action name and a pressed boolean.")
         elif "call" in step or "observe" in step:
             field = "call" if "call" in step else "observe"
-            allowed = {field, "node", "args"} if field == "call" else {field, "node"}
-            if set(step) - allowed or not isinstance(step[field], str) or not re.fullmatch(r"[A-Za-z_]\w*", step[field]):
-                raise ValueError("Supply a gameplay method or property name.")
+            allowed = {field, "node", "args", "capture"} if field == "call" else {field, "node"}
+            name = r"[A-Za-z_]\w*" + (r"(?:\.[xyzwrgba])?" if field == "observe" else "")
+            if "wait" in step:
+                raise ValueError('Put {"wait": N} in its own step before the call or observation.')
+            members = step[field] if field == "observe" and isinstance(step[field], list) else [step[field]]
+            if (set(step) - allowed or not 1 <= len(members) <= 8 or any(
+                    not isinstance(member, str) or not re.fullmatch(name, member) for member in members)):
+                raise ValueError("Supply a gameplay method or property name and put the object path in node.")
             _node(step.get("node", "."))
             values = step.get("args", [])
-            if not isinstance(values, list) or len(values) > 12 or any(isinstance(v, (dict, list)) for v in values):
-                raise ValueError("Use up to 12 scalar method arguments.")
+            if not isinstance(values, list) or len(values) > 12 or not all(_method_arg(v) for v in values):
+                raise ValueError("Use up to 12 scalar or finite vector2/vector3 method arguments.")
+            if "capture" in step:
+                pointers = step["capture"]
+                if (not isinstance(pointers, list) or not 1 <= len(pointers) <= 8 or any(
+                        not isinstance(pointer, str) or len(pointer) > 128
+                        or not re.fullmatch(r"(?:/(?:[^/~\x00-\x1f]|~[01])*)*", pointer) for pointer in pointers
+                ) or len(set(pointers)) != len(pointers)):
+                    raise ValueError("capture needs 1-8 distinct JSON pointers into the method result.")
+                observations += len(pointers)
+            elif field == "observe":
+                observations += len(members)
         else:
             raise ValueError("Each step must specify call, action, wait or observe.")
-    if frames > 1200 or not any("observe" in step for step in steps):
-        raise ValueError("A replay needs an observation and may wait up to 1200 frames.")
-    wire = json.dumps({"scene": scene, "steps": steps}, allow_nan=False)
+    if frames > 1200 or not 1 <= observations <= 64:
+        raise ValueError("A replay needs 1-64 observations and may wait up to 1200 frames.")
+    wire = json.dumps({"scene": scene, "steps": normalized, "allow_partial": allow_partial}, allow_nan=False)
     if len(wire) > 16384:
         raise ValueError("Replay specification exceeds 16 KiB.")
     return relative, wire
@@ -129,26 +177,59 @@ class GodotReplay:
         self.image = image
         self.binary = binary
 
+    @staticmethod
+    def requires_engine(_workspace, args):
+        _spec(args)
+        return True
+
+    @staticmethod
+    def _project(workspace, folder):
+        if folder != ".":
+            return workspace.path(folder)
+        if (workspace.root / "project.godot").is_file():
+            return workspace.root
+        projects = []
+        for child in workspace.root.iterdir():
+            try:
+                project = workspace.path(child.name)
+            except ValueError:
+                continue
+            if (project / "project.godot").is_file():
+                projects.append(project)
+        if len(projects) != 1:
+            raise ValueError("Select a workspace-relative folder containing project.godot.")
+        return projects[0]
+
     def run(self, workspace, args: dict, timeout: float) -> str:
         relative, wire = _spec(args)
         folder = args.get("project", ".")
-        project = workspace.root if folder == "." else workspace.path(folder)
-        project = Path(project).resolve(strict=True)
-        marker = (project / "project.godot").resolve(strict=True)
-        scene = project.joinpath(*PurePosixPath(relative).parts).resolve(strict=True)
-        if not (marker.is_file() and marker.is_relative_to(project) and scene.is_file() and scene.is_relative_to(project)):
+        project = self._project(workspace, folder)
+        marker = (project / "project.godot").resolve()
+        scene = project.joinpath(*PurePosixPath(relative).parts).resolve()
+        if not (marker.is_file() and marker.is_relative_to(project) and scene.is_relative_to(project)):
             raise ValueError("Select a visible Godot project containing the requested scene.")
+        resolved_scene = None
+        if not scene.is_file():
+            matches = [candidate for candidate in workspace._files(project) if candidate.name == scene.name]
+            if len(matches) != 1:
+                hints = ", ".join(f"res://{path.relative_to(project).as_posix()}" for path in matches[:4])
+                raise ValueError("Select an exact res:// scene." + (f" Matching names: {hints}" if hints else ""))
+            # Repair a mistaken directory only when visible project files identify one scene.
+            resolved_scene = "res://" + matches[0].relative_to(project).as_posix()
+            spec = json.loads(wire)
+            spec["scene"] = resolved_scene
+            wire = json.dumps(spec, allow_nan=False)
         if not timeout > 0:
             raise TimeoutError("Godot replay budget expired.")
         name = "gameplay-probe-" + uuid.uuid4().hex
-        with tempfile.TemporaryDirectory(prefix="gameplay-replay-") as folder:
-            spec = Path(folder) / "spec.json"
+        with tempfile.TemporaryDirectory(prefix="gameplay-replay-") as temp:
+            spec = Path(temp) / "spec.json"
             spec.write_text(wire, encoding="utf-8")
             # Readable by the unprivileged user in the Linux container.
             if os.name != "nt":
                 spec.chmod(0o644)
             if self.binary:
-                root = Path(folder) / "root"
+                root = Path(temp) / "root"
                 root.mkdir()
                 command = ["unshare", "--user", "--map-root-user", "--mount", "--net", "--pid", "--fork",
                            "--kill-child", "--propagation", "private", "sh", str(PROBE.with_name("godot_namespace.sh")),
@@ -170,11 +251,23 @@ class GodotReplay:
             except subprocess.TimeoutExpired:
                 raise TimeoutError("Godot replay timed out.") from None
         if code or script_error:
-            raise ValueError("Godot replay failed: " + log[-2400:].decode("utf-8", "replace").strip())
+            # Import progress can bury the concise error that the next tool call needs.
+            error = next((line.removeprefix(b"REPLAY ERROR: ") for line in reversed(log.splitlines())
+                          if line.startswith(b"REPLAY ERROR: ")), log[-2400:])
+            raise ValueError("Godot replay failed: " + error.decode("utf-8", "replace").strip())
         for line in reversed(log.splitlines()):
             if line.startswith(MARKER):
                 result = json.loads(line[len(MARKER):])
                 if not isinstance(result, dict) or not isinstance(result.get("observations"), list):
                     break
+                result.pop("resolved_project", None)
+                result.pop("resolved_scene", None)
+                if folder == "." and project != workspace.root:
+                    result["resolved_project"] = project.relative_to(workspace.root).as_posix()
+                if resolved_scene is not None:
+                    result["resolved_scene"] = resolved_scene
+                if args.get("allow_partial") and not any("value" in row for row in result["observations"]):
+                    first = next((row.get("error") for row in result["observations"] if row.get("error")), None)
+                    raise ValueError("Godot replay produced no observations." + (f" {first}" if first else ""))
                 return json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         raise ValueError("Godot exited without a replay result.")

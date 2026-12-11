@@ -8,7 +8,7 @@ import json
 import time
 from typing import Callable
 
-from . import evidence, reflection
+from . import evidence, reflection, replay_review
 from .evidence_graph import compact_arguments, request_key
 from .graph_sources import EXTRACTORS, relative
 from .owner_trial import measure_guards
@@ -51,6 +51,10 @@ class Tool:
     single_destination: bool = False
     # A contextual tool uses the harness ledger and records its write at promotion.
     contextual: bool = False
+    # A read adapter may serve a version-checked local cache without starting its engine.
+    requires_engine: Callable | None = None
+    # A replay adapter may validate that execution reached the intended observation phase.
+    replay_observed: Callable | None = None
 
 
 class Modules:
@@ -99,6 +103,7 @@ class Harness:
         self.native_calls = 0
         self.turns = []
         self.diagnostic_observations = deque(maxlen=8)
+        self.baseline_readbacks = {}
         self.stage_error = None
         self.shared = []
         self.started = time.monotonic()
@@ -126,6 +131,7 @@ class Harness:
         # Model-selected writes additionally pass through the task's file policy.
         name, args = spec["tool"], spec["args"]
         started = time.monotonic()
+        engine_call = False
         self.remaining()
         try:
             if name in self.modules.disabled:
@@ -137,14 +143,18 @@ class Harness:
                 raise ValueError("An isolated trial requires a replay or a single-destination editor")
             if writing and (not writable or not self.task.writable(args.get("path", ""))):
                 raise ValueError("Write outside role or task permission")
-            if extra and extra.native and self.limits.native_calls is not None:
+            native = bool(extra and extra.native and (
+                extra.requires_engine is None
+                or extra.requires_engine(trial_workspace or self.workspace, args)))
+            if native and self.limits.native_calls is not None:
                 if self.native_calls >= self.limits.native_calls:
                     raise ValueError("Native tool-call budget exhausted")
             if writing and trial_workspace is None and not (extra and extra.contextual):
                 self.record_write(args["path"], single_destination=extra is None or extra.single_destination)
             if extra:
-                if extra.native:
+                if native:
                     self.native_calls += 1
+                    engine_call = True
                 # Tool plugins must not mutate the replay specification that
                 # will be reused on later candidates.
                 context = self if extra.contextual else (trial_workspace or self.workspace)
@@ -161,7 +171,8 @@ class Harness:
         provenance = {"scope": "owner_trial"} if trial_workspace is not None else {}
         if self.graph is not None and trial_workspace is None:
             provenance = {"observation_id": self.observation_id, "evidence_revision": self.graph.revision}
-        self.log("tool_call", tool=name, args=args, ok=ok, output=output, seconds=round(time.monotonic()-started, 3),
+        self.log("tool_call", tool=name, args=args, ok=ok, output=output, native_call=engine_call,
+                 seconds=round(time.monotonic()-started, 3),
                  **provenance)
         if self.graph is not None and ok and not writing and trial_workspace is None:
             self.graph.capture(self.workspace, spec, output, self.observation_id)
@@ -195,7 +206,8 @@ class Harness:
                 instruction += " In diagnosis, args_ref indexes tool_requests, which holds the frozen arguments."
             if graph_queries:
                 instruction += (" Use query_evidence after collecting related observations to follow concise "
-                                "paths to possible edit locations. A paired differing property with an untraced "
+                                "paths to possible edit locations. Supply exactly one of check_index, "
+                                "observation_id or path when selecting a specific query root. A paired differing property with an untraced "
                                 "owner is a useful next read through trace_property when available. An unobserved "
                                 "relation is unknown. Older indexed tool replies may carry a short excerpt and "
                                 "evidence_event, which you can look up by observation_id while active.")
@@ -208,6 +220,14 @@ class Harness:
             context = self.graph.focus(indices)
             if context["checks"]:
                 handoff = {**handoff, "current_evidence": context}
+            if graph_queries and not self.single:
+                # Each multi-agent stage and repeat starts with a new history.
+                # Use active observations from previous stages for the handoff.
+                recent = self.graph.recent_reads(encode(handoff))
+                if recent:
+                    handoff = {**handoff, "recent_candidate_reads": recent}
+                    instruction += (" Recent candidate reads are measured facts from the live workspace. "
+                                    "Use their observation IDs to inspect provenance before repeating native reads.")
         system = (f"{identity} {instruction}\nReturn exactly one bare JSON object per turn. "
                   'Use {"tool":"name","args":{}} or {"report":{}}. '
                   f"Batch up to {MAX_READ_BATCH} independent built-in static reads "
@@ -217,6 +237,10 @@ class Harness:
         report_system = (f"{identity} {role.instruction}\nThis turn is reserved for the final report. "
                          'Return a single JSON object with a "report" field. Use observations already gathered. '
                          "Keep the report short, explicitly state uncertainty, and omit tool actions.")
+        if name == "diagnose":
+            report_system += (' Include summary, hypotheses, probes, and checks inside report. '
+                              'Use [] for probes or checks without a grounded observation. '
+                              'Use a select pointer only on JSON output, with syntax /observations/0/value.')
         replay_system = (f"{identity} Reproduce the symptom on the original candidate with a small native replay. "
                          'Return one JSON action as {"tool":"name","args":{}}. Use one of these replay tools.\n'
                          + "\n".join(f"{key}: {self.modules.tools[key].description}" for key in sorted(pending_replay)))
@@ -225,12 +249,18 @@ class Harness:
 
         def result(spec, permitted_write):
             ok, output = self.observe(spec, writable=permitted_write)
-            if name == "diagnose" and ok:
+            if name in ("diagnose", "reproduce") and ok:
                 location = {field: value for field, value in spec["args"].items()
-                            if field in ("path", "start", "query", "scene", "object", "property")}
+                            if field in ("path", "start", "query", "scene", "object", "property", "graph", "node")}
                 self.diagnostic_observations.append({"observation_id": self.observation_id, "tool": spec["tool"],
                                                      "location": location, "excerpt": output[:700]})
             feedback = {"ok": ok, "output": output}
+            if (name in ("diagnose", "reproduce") and ok and self.reflection_policy.independent_reproduction
+                    and spec["tool"] in self.modules.replay_tools):
+                readback = replay_review.Readback.from_result(self.observation_id, spec, output)
+                if readback is not None:
+                    self.baseline_readbacks[readback.event] = readback
+                    feedback["replay_readback"] = readback.summary()
             if graph_queries and self.observation_id in self.graph.batches:
                 feedback.update(evidence_event=self.observation_id, observed_revision=self.graph.revision)
             return feedback
@@ -299,10 +329,19 @@ class Harness:
                 report = report_body(action, name)
                 if isinstance(report, dict):
                     if name == "diagnose":
-                        report, rejected = evidence.prepare_diagnosis(report)
+                        report, rejected = evidence.prepare_diagnosis(report, last_report_turn=turns_left == 1)
+                        for category, skipped in rejected.items():
+                            if skipped:
+                                counter = f"discarded_{category}"
+                                self.protocol_usage[counter] = self.protocol_usage.get(counter, 0) + len(skipped)
+                                self.log(f"diagnostic_{category}_skipped", stage=name, call=self.calls,
+                                         **{category: skipped})
+                    if name == "reproduce":
+                        checks, reused, rejected = replay_review.bind_report(
+                            report.get("checks"), self.baseline_readbacks, allow_partial=turns_left == 1)
+                        report = {**report, "checks": checks, "replay_events": [row.event for row in reused.values()]}
                         if rejected:
-                            self.protocol_usage["discarded_probes"] += len(rejected)
-                            self.log("diagnostic_probes_skipped", stage=name, call=self.calls, probes=rejected)
+                            self.log("replay_checks_skipped", call=self.calls, checks=rejected)
                     if pending_replay and not report_only and not any(
                             spec["purpose"] == "target" and spec["tool"] in pending_replay for spec in report["checks"]):
                         raise ValueError("Use a native replay action or propose a native target check.")
@@ -342,7 +381,12 @@ class Harness:
                 else:
                     feedback = result(action, writable)
                     if pending_replay and feedback["ok"]:
-                        pending_replay.clear()
+                        measured = self.modules.tools[action_tool].replay_observed
+                        if measured is None or measured(action["args"], feedback["output"]):
+                            pending_replay.clear()
+                        else:
+                            feedback["replay_guidance"] = ("This replay did not measure a value after an action or wait. "
+                                                           "Observe the affected state after the relevant step.")
                 last_error = None
             except (ValueError, KeyError) as exc:
                 last_error = str(exc)
@@ -364,19 +408,26 @@ class Harness:
             return None
         raise BudgetExceeded(error)
 
-    def check(self, specs):
+    def check(self, specs, *, baseline_readbacks=None):
         reads = 0
         event_ids = {}
         outputs = {}
 
         def observe(spec):
             nonlocal reads
-            reads += 1
-            result = self.observe(spec)
             key = request_key(spec)
+            saved = baseline_readbacks.get(key) if baseline_readbacks else None
+            if saved is None:
+                reads += 1
+                result = self.observe(spec)
+                event = self.observation_id
+            else:
+                result = True, saved.output
+                event = saved.event
+                self.log("baseline_replay_reused", observation_id=event)
             outputs[key] = result
             if self.graph is not None:
-                event_ids[key] = self.observation_id
+                event_ids[key] = event
             return result
 
         rows = evidence.check(specs, observe, share_observations=self.reflection_policy.share_observations)
@@ -391,7 +442,9 @@ class Harness:
         replay = (self.modules.replay_tools & self.modules.tools.keys()) - self.modules.disabled
         if self.limits.native_calls is not None and self.native_calls >= self.limits.native_calls:
             replay = {name for name in replay if not self.modules.tools[name].native}
-        allowance = min(3, (self.limits.calls - self.calls) // 4)
+        independent = self.reflection_policy.independent_reproduction
+        remaining = self.limits.calls - self.calls
+        allowance = min(6, remaining // 3) if independent else min(4, remaining // 4)
         if (not replay or not allowance or self.developer_checks
                 or any(row["matched"] is False and row["check"]["purpose"] == "target"
                        and row["check"]["tool"] in replay for row in before)):
@@ -399,25 +452,36 @@ class Harness:
         baseline = [{"check": row["check"], "matched": row["matched"],
                      "excerpt": row["observation"][:300]} for row in before]
         previous_observation = self.observation_id
-        retry = self.stage("diagnose", {
+        context = {
             "diagnosis": plan, "baseline_checks": baseline, "replay_tools": sorted(replay),
             "instruction": "The target failure is still unmeasured in gameplay. Work on the untouched input. "
                            "Use a small replay of the failing mechanic and a nearby control. Return checks "
                            "whose target expectation fails now and would pass if behavior were repaired. "
                            "Keep stable regressions. Use actual scalar readings and exact scene paths.",
-        }, allowance, allow_incomplete=True, start_with_replay=replay)
+        }
+        reused = None
+        if independent:
+            context["recorded_replays"] = [row.summary() for row in list(self.baseline_readbacks.values())[-2:]]
+            retry = self.stage("reproduce", context, allowance, allow_incomplete=True)
+            if retry:
+                reused = {request_key(self.baseline_readbacks[event].spec): self.baseline_readbacks[event]
+                          for event in retry["replay_events"]}
+                plan = {**plan, "reproduction": {"summary": retry.get("summary", ""), "events": retry["replay_events"]}}
+        else:
+            retry = self.stage("diagnose", context, allowance, allow_incomplete=True, start_with_replay=replay)
         observations = [row for row in self.diagnostic_observations
                         if row["observation_id"] > previous_observation and row["tool"] in replay]
         if retry and any(spec["purpose"] == "target" and spec["tool"] in replay for spec in retry["checks"]):
             regressions = [row["check"] for row in before
                            if row["check"]["purpose"] == "regression" and row["matched"] is True]
-            retry["checks"] = evidence.freeze_checks(retry["checks"], regressions)
+            checks = evidence.freeze_checks(retry["checks"], regressions)
             existing_checks = self.graph.checks.copy() if self.graph is not None else None
-            reproduced = self.check(retry["checks"])
+            reproduced = self.check(checks, baseline_readbacks=reused)
             if any(row["matched"] is False and row["check"]["purpose"] == "target"
                    and row["check"]["tool"] in replay for row in reproduced):
                 self.log("baseline_replan", adopted=True, reason="measured failing replay target")
-                return {**retry, "runtime_observations": observations}, reproduced
+                return {**(plan if independent else retry), "checks": checks,
+                        "runtime_observations": observations}, reproduced
             if existing_checks is not None:
                 # Other observations remain valid on the same unedited workspace.
                 self.graph.checks = existing_checks

@@ -89,7 +89,9 @@ def _swe(source, run):
         "brief": "Build the Godot project under game/. Write GDD.md and contractual tapes at workspace root.",
         "gdd": "Build the Godot project under game/. Write contractual tapes at workspace root.",
         "skeleton": "Complete the supplied skeleton/ project in place. Write contractual tapes at workspace root.",
-        "bugfix": "Repair the supplied game/ project in place.",
+        "bugfix": ('Repair the supplied game/ project in place. BUG_REPORT.md and GAMEPLAY_REQUIREMENTS.md '
+                   'are at workspace root, alongside game/. For Godot native replay, use "project": "game" '
+                   'and the res:// scene path relative to game/.'),
         "port": "Edit the supplied target_unity/ project in place. Write ops.json and BUILD.md at workspace root.",
     }
     prompt += "\n\nHarness collection: " + layout[mode] + " The harness archives the resulting submission.\n"

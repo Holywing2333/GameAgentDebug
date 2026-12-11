@@ -288,7 +288,10 @@ class GodotTests(unittest.TestCase):
                 scene.write('\n[node name="Walker2D" type="CharacterBody2D" parent="."]\n'
                             '\n[node name="Walker3D" type="CharacterBody3D" parent="."]\n'
                             '\n[node name="Landmark" type="Node3D" parent="."]\n'
-                            'transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 1.5, 0, 0)\n')
+                            'transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 1.5, 0, 0)\n'
+                            '\n[node name="Mechanisms" type="Node3D" parent="."]\n'
+                            '\n[node name="hinged_panel_3" type="Node3D" parent="Mechanisms"]\n'
+                            '\n[node name="HingedPanel7" type="Node3D" parent="Mechanisms"]\n')
             trace = {**TRACE, "steps": [*TRACE["steps"][:3],
                      {"observe": ["./door_c:is_open", "./door_c:opens_on_use", ".:player_has_key"]},
                      {"call": "snapshot", "args": [{"position_of": "Landmark", "offset": [1, 0, 0]}],
@@ -318,6 +321,21 @@ class GodotTests(unittest.TestCase):
             result = subprocess.run(cmd, capture_output=True, env=env, timeout=20)
             self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
             self.assertIn(b"Missing node: DOOR_C. Matching scene paths: door_c", result.stderr)
+            missing = {**TRACE, "steps": [
+                {"wait": 3, "until": {"node": "HingedPanel", "observe": "global_position.x", "expect": 2}},
+            ]}
+            spec.write_text(_spec(missing)[1], encoding="utf-8")
+            result = subprocess.run(cmd, capture_output=True, env=env, timeout=20)
+            self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
+            self.assertIn(b"Missing condition node: HingedPanel. Matching scene paths:", result.stderr)
+            self.assertIn(b"Mechanisms/hinged_panel_3 | Mechanisms/HingedPanel7", result.stderr)
+            anchor = {**TRACE, "steps": [
+                {"call": "snapshot", "args": [{"position_of": "Mechanisms/Missing"}], "capture": ["/position/x"]},
+            ]}
+            spec.write_text(_spec(anchor)[1], encoding="utf-8")
+            result = subprocess.run(cmd, capture_output=True, env=env, timeout=20)
+            self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
+            self.assertIn(b"Children of Mechanisms: Mechanisms/hinged_panel_3", result.stderr)
             partial = {**TRACE, "allow_partial": True, "steps": [
                 {"observe": {"node": ".", "props": ["unknown", "player_has_key"]}},
                 {"observe": "is_open", "node": "absent"},

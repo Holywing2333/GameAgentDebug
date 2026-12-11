@@ -21,6 +21,34 @@ GUID = re.compile(r'\bguid:\s*([0-9a-fA-F]{32})\b')
 FILE_ID = re.compile(r'\bfileID:\s*(-?\d+)\b')
 
 
+def _godot_name_key(name):
+    return name.casefold().replace("_", "").replace("-", "").replace(" ", "")
+
+
+def _godot_object_hints(node, sections, resources):
+    """Rank serialized instance paths without selecting an owner for a write."""
+    leaf = node.rsplit("/", 1)[-1]
+    key = _godot_name_key(leaf)
+    if not key:
+        return []
+    tiers = [[], [], [], []]
+    for name, (instance, _) in sections.items():
+        candidate = name.rsplit("/", 1)[-1]
+        candidate_key = _godot_name_key(candidate)
+        if candidate.casefold() == leaf.casefold():
+            tier = 0
+        elif candidate_key == key:
+            tier = 1
+        elif candidate_key.startswith(key) and candidate_key[len(key):].isdecimal():
+            tier = 2
+        elif _godot_name_key(PurePosixPath(resources.get(instance) or "").stem) == key:
+            tier = 3
+        else:
+            continue
+        tiers[tier].append(name)
+    return next((sorted(tier)[:4] for tier in tiers if tier), [])
+
+
 def editable_type(path, value):
     if SCALAR.fullmatch(value):
         return "scalar"
@@ -135,10 +163,10 @@ class Ownership:
             else:
                 notes.append("Instanced scene is not an external text scene")
             break
-        if entry is None and not rows and "/" not in node:
-            paths = sorted(name for name in sections if name.rpartition("/")[2] == node)
+        if entry is None and not rows:
+            paths = _godot_object_hints(node, sections, resources)
             if paths:
-                notes.append("Use a full node path from the scene root. Matches include " + ", ".join(paths[:4]))
+                notes.append("Use a full node path from the scene root. Matches include " + ", ".join(paths))
 
     def unity(self, ws, path, object_id, prop, target, rows, notes, seen, load):
         if (path, object_id) in seen or len(seen) >= 12:

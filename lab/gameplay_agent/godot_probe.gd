@@ -52,13 +52,13 @@ func _input_actions() -> PackedStringArray:
 	return actions.slice(0, 32) if not actions.is_empty() else defaults.slice(0, 12)
 
 
-func _scene_nodes() -> Array[Node]:
+func _scene_nodes(limit: int = 64) -> Array[Node]:
 	var pending: Array[Node] = [current_scene]
 	var cursor := 0
-	while cursor < pending.size() and pending.size() < 64:
+	while cursor < pending.size() and pending.size() < limit:
 		var node := pending[cursor]
 		cursor += 1
-		pending.append_array(node.get_children().slice(0, 64 - pending.size()))
+		pending.append_array(node.get_children().slice(0, limit - pending.size()))
 	return pending
 
 
@@ -87,22 +87,50 @@ func _body_positions() -> Dictionary:
 	return result
 
 
+func _name_key(value: String) -> String:
+	return value.to_lower().replace("_", "").replace("-", "").replace(" ", "")
+
+
 func _node_hint(requested: String) -> String:
-	# Serialized or generated nodes can differ in case or sit beneath an ancestor.
+	if current_scene == null:
+		return ""
+	# A resource family can have multiple instances. Return paths for the agent to
+	# disambiguate and require an exact path for every measured observation.
 	var leaf := requested.get_file()
-	var matches := PackedStringArray()
-	var pending: Array[Node] = [current_scene]
-	var visited := 0
-	while not pending.is_empty() and visited < 4096 and matches.size() < 4:
-		var candidate: Node = pending.pop_back()
-		visited += 1
-		if str(candidate.name).nocasecmp_to(leaf) == 0:
-			var script: Script = candidate.get_script()
+	var key := _name_key(leaf)
+	var tiers: Array[Array] = [[], [], [], []]
+	for candidate in _scene_nodes(4096):
+		var name := str(candidate.name)
+		var candidate_key := _name_key(name)
+		var script: Script = candidate.get_script()
+		var script_key := _name_key(script.resource_path.get_file().get_basename()) if script != null else ""
+		var scene_key := _name_key(candidate.scene_file_path.get_file().get_basename())
+		var tier := -1
+		if name.nocasecmp_to(leaf) == 0:
+			tier = 0
+		elif not key.is_empty() and candidate_key == key:
+			tier = 1
+		elif not key.is_empty() and candidate_key.begins_with(key) and candidate_key.substr(key.length()).is_valid_int():
+			tier = 2
+		elif not key.is_empty() and (script_key == key or scene_key == key):
+			tier = 3
+		if tier >= 0 and tiers[tier].size() < 4:
 			var methods: Array = script.get_script_method_list() if script != null else []
-			matches.append(str(current_scene.get_path_to(candidate)) + _method_hint(methods))
-		pending.append_array(candidate.get_children())
-	if not matches.is_empty():
-		return ". Matching scene paths: " + " | ".join(matches)
+			tiers[tier].append(str(current_scene.get_path_to(candidate)) + _method_hint(methods))
+	for matches in tiers:
+		if not matches.is_empty():
+			return ". Matching scene paths: " + " | ".join(PackedStringArray(matches))
+	var parent_path := requested.get_base_dir()
+	while not parent_path.is_empty():
+		var parent := current_scene.get_node_or_null(NodePath(parent_path))
+		if parent != null:
+			var children := PackedStringArray()
+			for child in parent.get_children().slice(0, 8):
+				children.append(str(current_scene.get_path_to(child)))
+			if not children.is_empty():
+				return ". Children of " + parent_path + ": " + ", ".join(children)
+			break
+		parent_path = parent_path.get_base_dir()
 	var roots := PackedStringArray()
 	for child in current_scene.get_children().slice(0, 16):
 		roots.append(str(child.name))
@@ -135,7 +163,9 @@ func _method_args(values: Array) -> Dictionary:
 		elif value.has("position_of"):
 			var landmark := current_scene.get_node_or_null(NodePath(value.position_of))
 			if not (landmark is Node2D or landmark is Node3D):
-				return {"error": "Expected a 2D or 3D position node: " + str(value.position_of)}
+				var address := str(value.position_of)
+				return {"error": "Expected a 2D or 3D position node: " + address + (
+					_node_hint(address) if landmark == null else "")}
 			var position: Variant = landmark.get("global_position")
 			if value.has("offset"):
 				var offset: Variant = _vector(value.offset)
@@ -227,7 +257,7 @@ func _wait_until(step: Dictionary, count: int, index: int, start_tick: int) -> D
 		await process_frame
 		var node := current_scene.get_node_or_null(NodePath(node_path)) if current_scene != null else null
 		if node == null:
-			unavailable = "Missing condition node: " + node_path
+			unavailable = "Missing condition node: " + node_path + _node_hint(node_path)
 			break
 		var reading := _read_property(node, property_name)
 		if reading.has("error"):

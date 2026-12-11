@@ -178,11 +178,12 @@ class Harness:
             self.graph.capture(self.workspace, spec, output, self.observation_id)
         return ok, output
 
-    def stage(self, name, handoff, allowance, *, allow_incomplete=False, start_with_replay=()):
+    def stage(self, name, handoff, allowance, *, allow_incomplete=False, start_with_replay=(), reserve_replay=()):
         """Exchange one action or a final report per model turn until the stage ends."""
         role = self.modules.roles[name]
         writable = name == "repair" and role.writable
         pending_replay = set(start_with_replay)
+        reserved_replay = set(reserve_replay)
         tools = self.workspace.describe(writable=writable, disabled=self.modules.disabled | self.modules.tools.keys())
         for key, tool in self.modules.tools.items():
             if key not in self.modules.disabled and (writable or not tool.writable):
@@ -243,7 +244,8 @@ class Harness:
                               'Use a select pointer only on JSON output, with syntax /observations/0/value.')
         replay_system = (f"{identity} Reproduce the symptom on the original candidate with a small native replay. "
                          'Return one JSON action as {"tool":"name","args":{}}. Use one of these replay tools.\n'
-                         + "\n".join(f"{key}: {self.modules.tools[key].description}" for key in sorted(pending_replay)))
+                         + "\n".join(f"{key}: {self.modules.tools[key].description}"
+                                     for key in sorted(pending_replay | reserved_replay)))
         context = {"engine": self.task.engine, "task_prompt": self.task.prompt, "handoff": handoff}
         prefix = [{"role": "system", "content": system}, {"role": "user", "content": encode(context)}]
 
@@ -286,9 +288,10 @@ class Harness:
             messages = prefix + history
             turns_left = allowance - i
             report_only = turns_left <= report_turns
+            replay_gate = pending_replay or (reserved_replay if turns_left <= report_turns + 2 else ())
             if report_only:
                 messages[0] = {"role": "system", "content": report_system}
-            elif pending_replay:
+            elif replay_gate:
                 messages[0] = {"role": "system", "content": replay_system}
             next_action = "Choose your next action."
             if report_only:
@@ -308,7 +311,7 @@ class Harness:
             concise = self.concise_provider is not None and (report_only or recover_output)
             provider = self.concise_provider if concise else self.provider
             self.log("model_request", stage=name, call=self.calls, max_tokens=max_tokens,
-                     report_only=report_only, concise=concise)
+                     report_only=report_only, concise=concise, replay_required=bool(replay_gate and not report_only))
             reply = provider.complete(messages, timeout=seconds, max_tokens=max_tokens)
             recover_output = not reply.text.strip() or reply.finish_reason in ("length", "max_output_tokens")
             reported = reply.usage.get("completion_tokens")
@@ -342,8 +345,9 @@ class Harness:
                         report = {**report, "checks": checks, "replay_events": [row.event for row in reused.values()]}
                         if rejected:
                             self.log("replay_checks_skipped", call=self.calls, checks=rejected)
-                    if pending_replay and not report_only and not any(
-                            spec["purpose"] == "target" and spec["tool"] in pending_replay for spec in report["checks"]):
+                    awaiting_replay = pending_replay | reserved_replay
+                    if awaiting_replay and not report_only and not any(
+                            spec["purpose"] == "target" and spec["tool"] in awaiting_replay for spec in report["checks"]):
                         raise ValueError("Use a native replay action or propose a native target check.")
                     if name == "review" and not isinstance(report.get("revise"), bool):
                         raise ValueError("review requires boolean revise")
@@ -357,7 +361,7 @@ class Harness:
                 if report_only:
                     raise ValueError('This turn requires a JSON object with a "report" field.')
                 action_tool = action.get("tool")
-                if pending_replay and (not isinstance(action_tool, str) or action_tool not in pending_replay):
+                if replay_gate and (not isinstance(action_tool, str) or action_tool not in replay_gate):
                     raise ValueError("This baseline turn requires a native replay action.")
                 if "reads" in action:
                     batch = action["reads"]
@@ -380,10 +384,11 @@ class Harness:
                     raise ValueError("Expected tool and args, or report")
                 else:
                     feedback = result(action, writable)
-                    if pending_replay and feedback["ok"]:
+                    if action_tool in pending_replay | reserved_replay and feedback["ok"]:
                         measured = self.modules.tools[action_tool].replay_observed
                         if measured is None or measured(action["args"], feedback["output"]):
                             pending_replay.clear()
+                            reserved_replay.clear()
                         else:
                             feedback["replay_guidance"] = ("This replay did not measure a value after an action or wait. "
                                                            "Observe the affected state after the relevant step.")
@@ -462,7 +467,7 @@ class Harness:
         reused = None
         if independent:
             context["recorded_replays"] = [row.summary() for row in list(self.baseline_readbacks.values())[-2:]]
-            retry = self.stage("reproduce", context, allowance, allow_incomplete=True)
+            retry = self.stage("reproduce", context, allowance, allow_incomplete=True, reserve_replay=replay)
             if retry:
                 reused = {request_key(self.baseline_readbacks[event].spec): self.baseline_readbacks[event]
                           for event in retry["replay_events"]}

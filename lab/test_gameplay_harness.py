@@ -326,6 +326,39 @@ class ProtocolTest(unittest.TestCase):
         self.assertNotIn("replay_guidance", requests[2][-1]["content"])
         self.assertEqual(harness.native_calls, 2)
 
+    def test_independent_reproduction_reserves_a_native_call_before_the_report(self):
+        read = action("read", path="contract.txt")
+        trace = action("godot_replay", steps=[{"wait": 1}, {"observe": "is_open"}])
+        turns = iter([read, read, read, trace, report(summary="Measured the open state", checks=[
+            {"observation_id": 3, "sample": 0, "purpose": "target", "expect": True},
+        ])])
+        requests = []
+
+        def complete(messages, **_):
+            requests.append(messages)
+            return Reply(json.dumps(next(turns)), "fixture", {})
+
+        def replay(_workspace, _args, _seconds):
+            return json.dumps({"observations": [{"step": 1, "node": ".", "property": "is_open",
+                                                 "physics_tick": 1, "value": False}]})
+
+        modules = Modules()
+        modules.tools["godot_replay"] = Tool("Replay the interaction", False, replay, native=True,
+                                            replay_observed=observed_after_step)
+        modules.replay_tools.add("godot_replay")
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "contract.txt").write_text("The door should open", encoding="utf-8")
+            task = SimpleNamespace(engine="godot", prompt="Open the door")
+            harness = Harness(task, Workspace(root), SimpleNamespace(complete=complete), modules, Limits(), root,
+                              reflection_policy="replay-review")
+            result = harness.stage("reproduce", {}, 5, reserve_replay=["godot_replay"])
+        self.assertNotIn("Use one of these replay tools", requests[1][0]["content"])
+        self.assertIn("Use one of these replay tools", requests[2][0]["content"])
+        self.assertIn("requires a native replay action", requests[3][-1]["content"])
+        self.assertEqual(result["replay_events"], [3])
+        self.assertEqual(harness.native_calls, 1)
+
     def test_last_diagnosis_turn_preserves_valid_observations(self):
         untyped = {**action("read", path="scene.tscn"), "purpose": "target", "expect": "is_open = true"}
         invalid = {**untyped, "select": "$.observations[0].value"}

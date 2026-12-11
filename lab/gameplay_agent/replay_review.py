@@ -1,5 +1,6 @@
 """Pre-write QA contracts bound to native replays of the original project."""
 
+import json
 from dataclasses import dataclass
 
 from . import evidence
@@ -31,7 +32,9 @@ class Readback:
         if len(indices) > 8:
             indices = indices[:4] + indices[-4:]
         fields = ("step", "physics_tick", "node", "property", "value")
-        return {"observation_id": self.event, "tool": self.spec["tool"], "samples": [
+        output = json.loads(self.output)
+        context = {key: output[key] for key in ("input_actions", "scene_methods") if key in output}
+        return {"observation_id": self.event, "tool": self.spec["tool"], **context, "samples": [
             {"sample": i, **{field: self.samples[i][field] for field in fields}} for i in indices
         ]}
 

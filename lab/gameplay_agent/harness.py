@@ -104,6 +104,7 @@ class Harness:
         self.turns = []
         self.diagnostic_observations = deque(maxlen=8)
         self.baseline_readbacks = {}
+        self.baseline_replay_failure = None
         self.stage_error = None
         self.shared = []
         self.started = time.monotonic()
@@ -190,6 +191,10 @@ class Harness:
                 tools += f"\n{key}: {tool.description}"
         identity = "Continue as the same gameplay engineer." if self.single else f"You are the {name} agent."
         instruction = role.instruction
+        if writable and "baseline_replay_failure" in handoff.get("diagnosis", {}):
+            instruction += (" The baseline replay failure records an unexecuted or incomplete attempt, not a measured "
+                            "gameplay result. Use its concrete error and the actor and action names from the measured "
+                            "replay to correct or shorten the interaction trace.")
         if writable and "verify_owner_edit" in self.modules.tools and "verify_owner_edit" not in self.modules.disabled:
             instruction += (" For an uncertain asset owner, use verify_owner_edit with a failed frozen gameplay "
                             "check and one scoped edit. Promote only by that tool when possible. Inconclusive "
@@ -257,12 +262,16 @@ class Harness:
                 self.diagnostic_observations.append({"observation_id": self.observation_id, "tool": spec["tool"],
                                                      "location": location, "excerpt": output[:700]})
             feedback = {"ok": ok, "output": output}
-            if (name in ("diagnose", "reproduce") and ok and self.reflection_policy.independent_reproduction
+            if (name in ("diagnose", "reproduce") and self.reflection_policy.independent_reproduction
                     and spec["tool"] in self.modules.replay_tools):
-                readback = replay_review.Readback.from_result(self.observation_id, spec, output)
-                if readback is not None:
-                    self.baseline_readbacks[readback.event] = readback
-                    feedback["replay_readback"] = readback.summary()
+                if ok:
+                    readback = replay_review.Readback.from_result(self.observation_id, spec, output)
+                    if readback is not None:
+                        self.baseline_readbacks[readback.event] = readback
+                        feedback["replay_readback"] = readback.summary()
+                elif len(encode(spec)) <= 2500:
+                    self.baseline_replay_failure = {"observation_id": self.observation_id, **spec,
+                                                    "error": output[:700]}
             if graph_queries and self.observation_id in self.graph.batches:
                 feedback.update(evidence_event=self.observation_id, observed_revision=self.graph.revision)
             return feedback
@@ -467,6 +476,8 @@ class Harness:
         reused = None
         if independent:
             context["recorded_replays"] = [row.summary() for row in list(self.baseline_readbacks.values())[-2:]]
+            if self.baseline_replay_failure is not None:
+                context["baseline_replay_failure"] = self.baseline_replay_failure
             retry = self.stage("reproduce", context, allowance, allow_incomplete=True, reserve_replay=replay)
             if retry:
                 reused = {request_key(self.baseline_readbacks[event].spec): self.baseline_readbacks[event]
@@ -491,6 +502,10 @@ class Harness:
                 # Other observations remain valid on the same unedited workspace.
                 self.graph.checks = existing_checks
         self.log("baseline_replan", adopted=False, reason="no failing replay target measured")
+        if independent and self.baseline_replay_failure is not None:
+            plan = {**plan, "baseline_replay_failure": self.baseline_replay_failure}
+            if self.baseline_readbacks:
+                plan["recorded_replays"] = [next(reversed(self.baseline_readbacks.values())).summary()]
         return ({**plan, "runtime_observations": observations} if observations else plan), before
 
     def execute(self):

@@ -45,6 +45,43 @@ class ReflectionTests(unittest.TestCase):
         self.assertEqual([row.event for row in reused.values()], [4])
         self.assertEqual([row["index"] for row in rejected], [0])
 
+    def test_replay_review_hands_failed_action_and_measured_controls_to_repair(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            project.mkdir()
+            (project / "rules.txt").write_text("closed", encoding="utf-8")
+            prompt = root / "task.txt"
+            prompt.write_text("Open the door.", encoding="utf-8")
+            plugin = root / "replay_plugin.py"
+            plugin.write_text(
+                "import json\n"
+                "from gameplay_agent.harness import Tool\n"
+                "def observe(workspace, args, timeout):\n"
+                "    if 'call' in args['steps'][0]:\n"
+                "        raise ValueError('Unknown actor method')\n"
+                "    return json.dumps({'observations': [{'step': 0, 'node': '.', 'property': 'open', "
+                "'physics_tick': 0, 'value': False}], 'input_actions': ['use'], 'scene_methods': {'.': ['use']}})\n"
+                "def register(modules):\n"
+                "    modules.tools['arena_replay'] = Tool('Replay', False, observe)\n"
+                "    modules.replay_tools.add('arena_replay')\n", encoding="utf-8")
+            measured = action("arena_replay", steps=[{"observe": "open"}])
+            broken = action("arena_replay", steps=[{"call": "push"}, {"observe": "open"}])
+            turns = [report(hypotheses=["rule"], probes=[], checks=[]),
+                     measured, action("read", path="rules.txt"), measured, broken,
+                     report(summary="The interaction was not measured", checks=[]),
+                     action("edit", path="rules.txt", old="closed", new="open"), report(summary="Edit saved"),
+                     report(revise=False)]
+            audit, _, requests = run_case(project, prompt, root / "run", "replay-review", turns,
+                                         "--plugin", str(plugin), "--max-revisions", "0")
+            diagnosis = audit["diagnosis"]
+            self.assertEqual(diagnosis["baseline_replay_failure"]["args"], broken["args"])
+            self.assertEqual(diagnosis["baseline_replay_failure"]["error"], "Unknown actor method")
+            self.assertEqual(diagnosis["recorded_replays"][0]["input_actions"], ["use"])
+            context, _ = json.JSONDecoder().raw_decode(requests[6]["messages"][1]["content"])
+            self.assertEqual(context["handoff"]["diagnosis"]["recorded_replays"][0]["scene_methods"], {".": ["use"]})
+            self.assertEqual(audit["before"], [])
+
     def test_replay_review_retains_the_candidate_with_measured_support(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -192,7 +229,7 @@ class ReflectionTests(unittest.TestCase):
             replay = action("godot_replay", scene="res://world.tscn", steps=[
                 {"call": "take_key", "args": ["player"]},
                 *({"call": "use_door", "args": ["player", d]} for d in ("door_a", "door_b")),
-                {"wait": 1}, *({"observe": "is_open", "node": d} for d in ("door_a", "door_b")),
+                {"wait": 1}, {"observe": ["door_a:is_open", "door_b:is_open"]},
             ])
             turns = [report(summary="Door A has a local override", hypotheses=["override"], probes=[], checks=[]),
                      replay, report(summary="Reproduced A after interact and checked B", checks=[

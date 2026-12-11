@@ -80,11 +80,29 @@ class GodotTests(unittest.TestCase):
         rows = [{"step": 1, "node": "door_c", "property": name, "physics_tick": 5, "value": False}
                 for name in expected["observe"]]
         self.assertEqual([coordinate(row) for row in samples(trace, json.dumps({"observations": rows}))], [(0, 5)] * 2)
-        for step in ({"observe": ["door_a:is_open", "door_b:is_open"]},
+        multiple = {"observe": ["./door_a:is_open", "./door_b:is_open"]}
+        self.assertEqual(json.loads(_spec({**trace, "steps": [multiple]})[1])["steps"],
+                         [{"observe": ["door_a:is_open", "door_b:is_open"]}])
+        for step in ({"node": "door_a", **multiple},
                      {"observe": "/root/door_c:is_open"}, {"observe": "../door_c:is_open"},
                      {"node": "door_a", "observe": "door_c:is_open"}, {"node": [], "observe": "door_c:is_open"}):
             with self.subTest(step=step), self.assertRaises(ValueError):
                 _spec({**trace, "steps": [step]})
+
+    def test_nested_replay_actions_compile_to_the_same_coordinates(self):
+        steps = [{"action": {"node": ".", "action": "jump", "pressed": True}}, {"wait": 1},
+                 {"call": {"node": "Player", "method": "snapshot", "capture": [""]}},
+                 {"node": "Player", "method": "snapshot", "capture": [""]}]
+        trace = {"scene": TRACE["scene"], "steps": steps}
+        wire_steps = json.loads(_spec(trace)[1])["steps"]
+        self.assertEqual(wire_steps[0], {"action": "jump", "pressed": True})
+        self.assertEqual(wire_steps[2:], [{"node": "Player", "call": "snapshot", "capture": [""]}] * 2)
+        output = {"observations": [{"step": i, "node": "Player", "property": "snapshot()",
+                                   "physics_tick": 1, "value": True} for i in (2, 3)]}
+        self.assertEqual([coordinate(r) for r in samples(trace, json.dumps(output))], [(2, 1), (3, 1)])
+        with self.assertRaisesRegex(ValueError, "global"):
+            bad = {**steps[0]["action"], "node": "Player"}
+            _spec({**trace, "steps": [{"action": bad}, *steps[1:]]})
 
     def test_grouped_partial_read_does_not_turn_a_missing_value_into_null(self):
         trace = {"scene": TRACE["scene"], "allow_partial": True, "steps": [
@@ -203,7 +221,7 @@ class GodotTests(unittest.TestCase):
                 script.write('\n\nfunc snapshot(position: Vector3) -> Dictionary:\n\treturn {"position": position, '
                              '"nodes": [get_node("door_c")], "on_floor": true}\n')
             trace = {**TRACE, "steps": [*TRACE["steps"][:3],
-                     {"observe": ["./door_c:is_open", "./door_c:opens_on_use"]}, TRACE["steps"][4],
+                     {"observe": ["./door_c:is_open", "./door_c:opens_on_use", ".:player_has_key"]},
                      {"call": "snapshot", "args": [{"vector3": [2.5, 0, 0]}],
                       "capture": ["/position/x", "/nodes/0", "/on_floor"]}]}
             spec = root / "spec.json"
@@ -217,7 +235,12 @@ class GodotTests(unittest.TestCase):
             report = next(line for line in result.stdout.splitlines() if line.startswith(MARKER))
             observations = samples(trace, report[len(MARKER):])
             self.assertEqual([o["value"] for o in observations], [False, False, True, 2.5, "door_c", True])
+            self.assertEqual([o["node"] for o in observations[:3]], ["door_c", "door_c", "."])
+            self.assertEqual(len({coordinate(o) for o in observations[:3]}), 1)
             self.assertEqual(observations[-2]["node_reference"], "door_c")
+            runtime = json.loads(report[len(MARKER):])
+            self.assertIn("ui_accept", runtime["input_actions"])
+            self.assertIn("snapshot", runtime["scene_methods"]["."])
             bad = {**TRACE, "steps": [{"call": "unknown", "node": "DOOR_C", "capture": [""]}]}
             spec.write_text(_spec(bad)[1], encoding="utf-8")
             result = subprocess.run(cmd, capture_output=True, env=env, timeout=20)

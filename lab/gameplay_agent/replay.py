@@ -4,7 +4,20 @@ import json
 from pathlib import PurePosixPath
 
 
-def normalize_observe(step):
+def observation_members(step):
+    """Resolve each ordered property read to a scene-relative node path."""
+    values = step["observe"]
+    members = values if isinstance(values, list) else [values]
+    result = []
+    for member in members:
+        if not isinstance(member, str):
+            raise ValueError("Supply a gameplay property name.")
+        node, separator, prop = member.partition(":")
+        result.append((node, prop) if separator else (step.get("node", "."), member))
+    return result
+
+
+def _normalize_observe(step):
     """Keep a group of property reads within its original input step."""
     if step.get("action") == "observe" and "observe" in step and "pressed" not in step:
         # A redundant operation tag is distinct from an InputMap action with a pressed state.
@@ -23,14 +36,38 @@ def normalize_observe(step):
             raise ValueError("Use a separate observation step for each node path.")
         addresses = [field.split(":", 1) for field in fields]
         nodes = {node.removeprefix("./") for node, _ in addresses}
-        if len(nodes) != 1:
-            raise ValueError("A grouped observation must name one scene-relative node.")
+        if len(nodes) > 1:
+            if "node" in step:
+                raise ValueError("Omit node when a grouped observation addresses several scene nodes.")
+            return {**step, "observe": [f"{node.removeprefix('./')}:{prop}" for node, prop in addresses]}
         node = nodes.pop()
         declared = step.get("node", node)
         if not isinstance(declared, str) or declared.removeprefix("./") != node:
             raise ValueError("The observation path must agree with its node field.")
         props = [prop for _, prop in addresses]
         step = {**step, "node": node, "observe": props if isinstance(observe, list) else props[0]}
+    return step
+
+
+def normalize_step(step):
+    """Normalize equivalent replay inputs before execution and evidence alignment."""
+    if "observe" in step:
+        return _normalize_observe(step)
+    call = step.get("call")
+    if isinstance(call, dict):
+        if step.keys() != {"call"} or call.keys() - {"node", "method", "args", "capture"} or "method" not in call:
+            raise ValueError("A nested call requires method and accepts node, args and capture.")
+        return {**{field: value for field, value in call.items() if field != "method"}, "call": call["method"]}
+    if "method" in step:
+        if "call" in step:
+            raise ValueError("Choose a single method for the replay call.")
+        return {**{field: value for field, value in step.items() if field != "method"}, "call": step["method"]}
+    action = step.get("action")
+    if isinstance(action, dict):
+        if (step.keys() != {"action"} or action.keys() - {"action", "pressed", "node"}
+                or action.get("node", ".") != "."):
+            raise ValueError("InputMap actions are global. Supply action and pressed.")
+        return {field: value for field, value in action.items() if field != "node"}
     return step
 
 
@@ -50,11 +87,10 @@ def samples(args, output):
     expected = []
     phase = -1
     for index, raw_step in enumerate(args["steps"]):
-        step = normalize_observe(raw_step)
+        step = normalize_step(raw_step)
         node = step.get("node", ".")
         if "observe" in step:
-            members = step["observe"] if isinstance(step["observe"], list) else [step["observe"]]
-            expected.extend((index, phase, node, member) for member in members)
+            expected.extend((index, phase, owner, prop) for owner, prop in observation_members(step))
         else:
             # A sampled script method still executes a call. Its return has the
             # coordinate of that action, including any other fields it returns.

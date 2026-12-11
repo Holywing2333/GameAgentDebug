@@ -13,7 +13,7 @@ import threading
 import uuid
 from pathlib import Path, PurePosixPath
 
-from .replay import normalize_observe
+from .replay import normalize_step, observation_members
 
 
 DESCRIPTION = (
@@ -23,8 +23,9 @@ DESCRIPTION = (
     'with JSON scalar arguments or vectors such as {"vector3":[1,2,3]}, send InputMap events, '
     'wait 1-240 physics frames per step, and observe named '
     'properties or numeric components such as global_position.x. For several properties on a node, '
-    'use an array such as observe:["position.x","position.y"]. A scene-relative Godot NodePath such as '
-    '"Child/Actor:position.x" can also identify a property. Put wait in a separate step. '
+    'use an array such as {"node":"Actor","observe":["position.x","position.y"]}. To read '
+    'different actors in the same physics frame, use {"observe":["Player:position.x","Deck:position.x"]}. '
+    'Put wait in a separate step. '
     'Put the actor path in node, method arguments in args, and a boolean pressed value on action steps. '
     'To sample a verified script getter, attach capture with JSON pointers into its actual return value. '
     'Use capture:[""] for a scalar return or a scene-relative path returned by a Node getter. '
@@ -32,7 +33,8 @@ DESCRIPTION = (
     'For collision and motion, send the actual input and wait for physics. A reading immediately '
     'after a script call can precede engine synchronization. If a setup call abbreviates the scenario, '
     'identify the starting condition of that replay and keep cold-start evidence separate. In exploratory '
-    'replays, allow_partial:true retains available property observations and records each failed read.'
+    'replays, allow_partial:true retains available property observations and records each failed read. '
+    'The replay returns declared input_actions and public methods on the scene root and its actors.'
 )
 MARKER = b"GAMEPLAY_REPLAY_RESULT="
 PROBE = Path(__file__).with_name("godot_probe.gd")
@@ -88,7 +90,7 @@ def _spec(args):
     for raw_step in steps:
         if not isinstance(raw_step, dict):
             raise ValueError("Each step is an object.")
-        step = normalize_observe(raw_step)
+        step = normalize_step(raw_step)
         normalized.append(step)
         if set(step) == {"wait"}:
             if type(step["wait"]) is not int or not 1 <= step["wait"] <= 240:
@@ -103,11 +105,12 @@ def _spec(args):
             name = r"[A-Za-z_]\w*" + (r"(?:\.[xyzwrgba])?" if field == "observe" else "")
             if "wait" in step:
                 raise ValueError('Put {"wait": N} in its own step before the call or observation.')
-            members = step[field] if field == "observe" and isinstance(step[field], list) else [step[field]]
+            members = observation_members(step) if field == "observe" else [(step.get("node", "."), step[field])]
             if (set(step) - allowed or not 1 <= len(members) <= 8 or any(
-                    not isinstance(member, str) or not re.fullmatch(name, member) for member in members)):
+                    not isinstance(member, str) or not re.fullmatch(name, member) for _, member in members)):
                 raise ValueError("Supply a gameplay method or property name and put the object path in node.")
-            _node(step.get("node", "."))
+            for owner, _ in members:
+                _node(owner)
             values = step.get("args", [])
             if not isinstance(values, list) or len(values) > 12 or not all(_method_arg(v) for v in values):
                 raise ValueError("Use up to 12 scalar or finite vector2/vector3 method arguments.")

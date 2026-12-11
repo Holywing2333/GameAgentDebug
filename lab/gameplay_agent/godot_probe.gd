@@ -24,7 +24,7 @@ func _has_name(properties: Array, wanted: String) -> bool:
 	return false
 
 
-func _method_hint(methods: Array) -> String:
+func _public_methods(methods: Array) -> PackedStringArray:
 	var names := PackedStringArray()
 	for entry in methods:
 		var method := str(entry.name)
@@ -32,7 +32,40 @@ func _method_hint(methods: Array) -> String:
 			names.append(method)
 		if names.size() >= 16:
 			break
+	return names
+
+
+func _method_hint(methods: Array) -> String:
+	var names := _public_methods(methods)
 	return "" if names.is_empty() else " (public script methods: " + ", ".join(names) + ")"
+
+
+func _input_actions() -> PackedStringArray:
+	var actions := PackedStringArray()
+	var defaults := PackedStringArray()
+	for action in InputMap.get_actions():
+		if str(action).begins_with("ui_"):
+			defaults.append(str(action))
+		else:
+			actions.append(str(action))
+	actions.sort()
+	return actions.slice(0, 32) if not actions.is_empty() else defaults.slice(0, 12)
+
+
+func _scene_methods() -> Dictionary:
+	# Publish bounded runtime addresses from the loaded scene, including instantiated scenes.
+	var result := {}
+	var pending: Array[Node] = [current_scene]
+	var cursor := 0
+	while cursor < pending.size() and cursor < 64 and result.size() < 8:
+		var actor := pending[cursor]
+		cursor += 1
+		var script: Script = actor.get_script()
+		var methods := _public_methods(script.get_script_method_list()) if script != null else PackedStringArray()
+		if not methods.is_empty():
+			result[str(current_scene.get_path_to(actor))] = methods
+		pending.append_array(actor.get_children().slice(0, maxi(0, 64 - pending.size())))
+	return result
 
 
 func _node_hint(requested: String) -> String:
@@ -139,6 +172,8 @@ func _replay() -> void:
 		return
 	await scene_changed
 	var start_tick := Engine.get_physics_frames()
+	var input_actions := _input_actions()
+	var scene_methods := _scene_methods()
 	var observations := []
 	for index in range(spec.steps.size()):
 		var step: Dictionary = spec.steps[index]
@@ -148,7 +183,7 @@ func _replay() -> void:
 			await process_frame
 		elif step.has("action"):
 			if not InputMap.has_action(step.action):
-				_fail("Unknown InputMap action: " + str(step.action))
+				_fail("Unknown InputMap action: " + str(step.action) + ". Available: " + ", ".join(input_actions))
 				return
 			var event := InputEventAction.new()
 			event.action = step.action
@@ -160,12 +195,11 @@ func _replay() -> void:
 			if current_scene == null:
 				_fail("Scene has exited")
 				return
-			var node_path := str(step.get("node", "."))
-			var node := current_scene.get_node_or_null(NodePath(node_path))
-			var unavailable := "Missing node: " + node_path + _node_hint(node_path) if node == null else ""
 			if step.has("call"):
+				var node_path := str(step.get("node", "."))
+				var node := current_scene.get_node_or_null(NodePath(node_path))
 				if node == null:
-					_fail(unavailable)
+					_fail("Missing node: " + node_path + _node_hint(node_path))
 					return
 				var script: Script = node.get_script()
 				var methods: Array = script.get_script_method_list() if script != null else []
@@ -184,13 +218,21 @@ func _replay() -> void:
 					observations.append(reading)
 			else:
 				var properties: Array = step.observe if step.observe is Array else [step.observe]
-				for property_name in properties:
-					var reading := _read_property(node, property_name) if node != null else {"error": unavailable}
+				for member in properties:
+					var address := str(member).split(":", true, 1)
+					var node_path := address[0] if address.size() == 2 else str(step.get("node", "."))
+					var property_name := address[-1]
+					var node := current_scene.get_node_or_null(NodePath(node_path))
+					var reading := _read_property(node, property_name) if node != null else {
+						"error": "Missing node: " + node_path + _node_hint(node_path)
+					}
 					if reading.has("error") and not spec.get("allow_partial", false):
 						_fail(reading.error)
 						return
 					reading.merge({"step": index, "node": node_path, "property": property_name,
 						"physics_tick": Engine.get_physics_frames() - start_tick})
 					observations.append(reading)
-	print("GAMEPLAY_REPLAY_RESULT=", JSON.stringify({"observations": observations}))
+	print("GAMEPLAY_REPLAY_RESULT=", JSON.stringify({
+		"observations": observations, "input_actions": input_actions, "scene_methods": scene_methods,
+	}))
 	quit(0)

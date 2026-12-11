@@ -282,12 +282,12 @@ class ReflectionTests(unittest.TestCase):
             static_target = {**action("read", path="world.tscn"), "purpose": "target", "expect": "opens_on_use = true"}
             turns = [
                 report(hypotheses=["instance"], probes=[], checks=[static_target]),
-                action("read", path="world.gd"), action("read", path="world.tscn"),
-                passive, active,
-                # The captured input is event 3. The read before it cannot establish a target.
+                action("read", path="world.gd"), passive, active, action("read", path="world.tscn"),
+                # Event 2 is the calibration. Event 3 contains the independent trace.
                 report(summary="A fails after Interact while B opens", checks=[
-                    {"observation_id": 3, "sample": i, "purpose": purpose, "expect": True}
-                    for i, purpose in enumerate(("target", "target", "regression"))
+                    {"observation_id": 2, "sample": 2, "purpose": "target", "expect": True},
+                    *({"observation_id": 3, "sample": i, "purpose": purpose, "expect": True}
+                      for i, purpose in enumerate(("target", "target", "regression"))),
                 ]),
                 action("edit", path="world.tscn", old=faulty, new=anchor + "\nopens_on_use = true"),
                 report(summary="Instance repaired"), report(summary="Both opened", revise=False),
@@ -295,17 +295,23 @@ class ReflectionTests(unittest.TestCase):
             run = root / "run"
             audit, usage, requests = run_case(project, prompt, run, "interaction-review", turns,
                                               "--godot-bin", os.environ["GAMEPLAY_TEST_LINUX_GODOT"],
-                                              "--max-native-calls", "2", "--max-revisions", "0")
+                                              "--max-native-calls", "3", "--max-revisions", "0")
             self.assertEqual(audit["diagnosis"]["reproduction"]["status"], "failing_target_measured")
             self.assertEqual(audit["diagnosis"]["reproduction"]["events"], [3])
             self.assertEqual([row["matched"] for row in audit["before"]], [False, True])
             self.assertEqual([row["matched"] for row in audit["after"]], [True, True])
-            self.assertEqual(usage["native_calls"], 2)
+            self.assertEqual(usage["native_calls"], 3)
             self.assertEqual(usage["reflection"]["input_evidence"], "native")
             events = [json.loads(line) for line in (run/"events.jsonl").read_text(encoding="utf-8").splitlines()]
-            self.assertEqual([event["args"] for event in events if event.get("tool") == "godot_replay"],
-                             [active["args"], active["args"]])
-            self.assertTrue(any(event["kind"] == "replay_checks_skipped" for event in events))
+            args = [event["args"] for event in events
+                    if event["kind"] == "tool_call" and event.get("tool") == "godot_replay"]
+            self.assertEqual(args[1:], [active["args"], active["args"]])
+            self.assertEqual(args[0]["steps"][2]["input"], ["interact"])
+            self.assertTrue(args[0]["sample_bodies"])
+            self.assertTrue(any(event["kind"] == "interaction_calibration" for event in events))
+            skipped = [row["reason"] for event in events if event["kind"] == "replay_checks_skipped"
+                       for row in event["checks"]]
+            self.assertTrue(any(reason.startswith("Calibration provides") for reason in skipped))
             self.assertTrue(any(event["kind"] == "baseline_replay_reused" for event in events))
             self.assertIn("You are the reproduce agent", requests[1]["messages"][0]["content"])
             context, _ = json.JSONDecoder().raw_decode(requests[1]["messages"][1]["content"])

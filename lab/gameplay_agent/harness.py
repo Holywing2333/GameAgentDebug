@@ -274,11 +274,12 @@ class Harness:
                                      for key in sorted(pending_replay | reserved_replay)))
         if self.interactions.keys() & (pending_replay | reserved_replay):
             replay_system += ("\nDispatch an actual gameplay input, advance physics, and sample the result. "
-                              "Choose a configured action from input_context. Put setup calls before the input.")
+                              "Choose a configured action from input_context. Put setup calls before the input. "
+                              "If a calibration was returned, use its live actor addresses to probe the reported interaction.")
         context = {"engine": self.task.engine, "task_prompt": self.task.prompt, "handoff": handoff}
         prefix = [{"role": "system", "content": system}, {"role": "user", "content": encode(context)}]
 
-        def result(spec, permitted_write):
+        def result(spec, permitted_write, *, calibration=False):
             ok, output = self.observe(spec, writable=permitted_write)
             if name in ("diagnose", "reproduce") and ok:
                 location = {field: value for field, value in spec["args"].items()
@@ -290,7 +291,8 @@ class Harness:
                     and spec["tool"] in self.modules.replay_tools):
                 if ok:
                     readback = replay_review.Readback.from_result(
-                        self.observation_id, spec, output, interaction=self.interactions.get(spec["tool"]))
+                        self.observation_id, spec, output, interaction=self.interactions.get(spec["tool"]),
+                        calibration=calibration)
                     if readback is not None:
                         self.baseline_readbacks[readback.event] = readback
                         feedback["replay_readback"] = readback.summary()
@@ -305,7 +307,9 @@ class Harness:
         history = self.shared if self.single else []
         last_error = None
         recover_output = False
+        calibration_used = False
         report_turns = 1
+        replay_turns = 3 if self.interactions.keys() & reserved_replay else 2
         if name == "diagnose" and allowance >= 5:
             report_turns = 2
         elif writable and allowance < 2:
@@ -322,7 +326,7 @@ class Harness:
             messages = prefix + history
             turns_left = allowance - i
             report_only = turns_left <= report_turns
-            replay_gate = pending_replay or (reserved_replay if turns_left <= report_turns + 2 else ())
+            replay_gate = pending_replay or (reserved_replay if turns_left <= report_turns + replay_turns else ())
             if report_only:
                 messages[0] = {"role": "system", "content": report_system}
             elif replay_gate:
@@ -419,10 +423,30 @@ class Harness:
                     raise ValueError("Expected tool and args, or report")
                 else:
                     interaction = self.interactions.get(action_tool)
+                    calibrated = None
                     if replay_gate and interaction is not None and not interaction.planned(action["args"]):
-                        raise ValueError("This turn needs gameplay input, a physics wait and an outcome observation.")
-                    feedback = result(action, writable)
-                    if action_tool in pending_replay | reserved_replay and feedback["ok"]:
+                        native_limit = self.limits.native_calls
+                        # Leave one native run for the actual baseline and one for the saved candidate.
+                        can_calibrate = (turns_left > report_turns + 1 and not calibration_used
+                                         and interaction.calibrate is not None
+                                         and (native_limit is None or native_limit - self.native_calls >= 3))
+                        if can_calibrate:
+                            symptom = getattr(self.task, "reported_symptom", None) or self.task.prompt
+                            input_context = handoff.get("input_context", {}).get(action_tool, {})
+                            calibrated = interaction.calibrate(action["args"], input_context, symptom)
+                        if calibrated is None:
+                            raise ValueError("This turn needs gameplay input, a physics wait and an outcome observation.")
+                    if calibrated is not None:
+                        calibration_used = True
+                        feedback = result({"tool": action_tool, "args": calibrated}, False, calibration=True)
+                        feedback["calibration_request"] = calibrated
+                        feedback["replay_guidance"] = ("This short calibration measured scene controls and actors. "
+                                                       "Use a fresh replay of the reported interaction for a target check.")
+                        self.log("interaction_calibration", call=self.calls, tool=action_tool,
+                                 observation_id=self.observation_id, proposed_args=action["args"])
+                    else:
+                        feedback = result(action, writable)
+                    if (calibrated is None and action_tool in pending_replay | reserved_replay and feedback["ok"]):
                         measured = self.modules.tools[action_tool].replay_observed
                         if interaction is not None:
                             ready = bool(feedback.get("replay_readback", {}).get("input_sample_count"))
@@ -584,7 +608,7 @@ class Harness:
                 plan["recorded_replays"] = [next(reversed(self.baseline_readbacks.values())).summary()]
         if self.interactions:
             for readback in reversed(self.baseline_readbacks.values()):
-                if readback.input_samples:
+                if readback.input_samples and not readback.calibration:
                     plan["reproduction"]["observed_interaction"] = {"replay": readback.spec, "readback": readback.summary()}
                     break
         return ({**plan, "runtime_observations": observations} if observations else plan), before

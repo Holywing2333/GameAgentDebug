@@ -40,6 +40,7 @@ class Task:
     new_roots: tuple = ()
     asset_roots: tuple = ()
     hashes: dict = field(default_factory=dict, repr=False)
+    reported_symptom: str | None = field(default=None, repr=False)
 
     def writable(self, path):
         if not isinstance(path, (str, Path)):
@@ -73,6 +74,7 @@ def _swe(source, run):
     workspace = run / "workspace"
     _copy_tree(package / "visible", workspace)
     prompt = (workspace / "PROMPT.md").read_text(encoding="utf-8-sig")
+    reported_symptom = None
     if mode == "bugfix":
         # Give each role the public objective and step-by-step symptom at the outset.
         material = []
@@ -81,6 +83,8 @@ def _swe(source, run):
             if path.is_file():
                 with path.open(encoding="utf-8-sig") as stream:
                     text = stream.read(4097)
+                if name == "BUG_REPORT.md":
+                    reported_symptom = text[:4096]
                 suffix = "\n[Excerpt. Read the full file if needed.]" if len(text) > 4096 else ""
                 material.append(f"Public task material, {name}\n{text[:4096]}{suffix}")
         if material:
@@ -104,7 +108,8 @@ def _swe(source, run):
                 "task_data_revision": receipt.get("task_data_revision"),
                 "visual_judge": matrix.get("visual_judge"), "release": receipt.get("release"),
                 "agent_budget_seconds": (matrix.get("agent") or {}).get("timeout_s")}
-    return Task("swe-game", workspace, prompt, manifest["target_engine"], case or game, metadata)
+    return Task("swe-game", workspace, prompt, manifest["target_engine"], case or game, metadata,
+                reported_symptom=reported_symptom)
 
 
 def _ce(source, run, sample):

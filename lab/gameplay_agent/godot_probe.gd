@@ -52,19 +52,38 @@ func _input_actions() -> PackedStringArray:
 	return actions.slice(0, 32) if not actions.is_empty() else defaults.slice(0, 12)
 
 
+func _scene_nodes() -> Array[Node]:
+	var pending: Array[Node] = [current_scene]
+	var cursor := 0
+	while cursor < pending.size() and pending.size() < 64:
+		var node := pending[cursor]
+		cursor += 1
+		pending.append_array(node.get_children().slice(0, 64 - pending.size()))
+	return pending
+
+
 func _scene_methods() -> Dictionary:
 	# Publish bounded runtime addresses from the loaded scene, including instantiated scenes.
 	var result := {}
-	var pending: Array[Node] = [current_scene]
-	var cursor := 0
-	while cursor < pending.size() and cursor < 64 and result.size() < 8:
-		var actor := pending[cursor]
-		cursor += 1
+	for actor in _scene_nodes():
 		var script: Script = actor.get_script()
 		var methods := _public_methods(script.get_script_method_list()) if script != null else PackedStringArray()
 		if not methods.is_empty():
 			result[str(current_scene.get_path_to(actor))] = methods
-		pending.append_array(actor.get_children().slice(0, maxi(0, 64 - pending.size())))
+		if result.size() >= 8:
+			break
+	return result
+
+
+func _body_positions() -> Dictionary:
+	var result := {}
+	for actor in _scene_nodes():
+		if actor is CharacterBody2D or actor is CharacterBody3D:
+			var position: Variant = actor.get("global_position")
+			result[str(current_scene.get_path_to(actor))] = {"position": _value(position),
+				"on_floor": actor.call("is_on_floor")}
+		if result.size() >= 6:
+			break
 	return result
 
 
@@ -199,6 +218,8 @@ func _replay() -> void:
 	var scene_methods := _scene_methods()
 	var observations := []
 	var input_events := []
+	var sample_bodies: bool = spec.get("sample_bodies", false)
+	var start_bodies := _body_positions() if sample_bodies else {}
 	for index in range(spec.steps.size()):
 		var step: Dictionary = spec.steps[index]
 		if step.has("wait"):
@@ -258,8 +279,11 @@ func _replay() -> void:
 					reading.merge({"step": index, "node": node_path, "property": property_name,
 						"physics_tick": Engine.get_physics_frames() - start_tick})
 					observations.append(reading)
-	print("GAMEPLAY_REPLAY_RESULT=", JSON.stringify({
+	var result := {
 		"observations": observations, "input_actions": input_actions, "input_events": input_events,
 		"scene_methods": scene_methods,
-	}))
+	}
+	if sample_bodies:
+		result["body_motion"] = {"before": start_bodies, "after": _body_positions()}
+	print("GAMEPLAY_REPLAY_RESULT=", JSON.stringify(result))
 	quit(0)

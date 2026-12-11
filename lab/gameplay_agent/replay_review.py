@@ -17,6 +17,7 @@ class InteractionReplay:
     sample_indices: Callable
     context: Callable | None = None
     engine: str | None = None
+    calibrate: Callable | None = None
 
 
 @dataclass(frozen=True)
@@ -27,9 +28,10 @@ class Readback:
     samples: dict
     has_trigger: bool
     input_samples: frozenset[int] | None = None
+    calibration: bool = False
 
     @classmethod
-    def from_result(cls, event, spec, output, *, interaction=None):
+    def from_result(cls, event, spec, output, *, interaction=None, calibration=False):
         try:
             steps = spec["args"]["steps"]
             measured = {i: row for i, row in enumerate(samples(spec["args"], output))
@@ -39,7 +41,8 @@ class Readback:
         if measured:
             confirmed = None if interaction is None else frozenset(
                 interaction.sample_indices(spec["args"], output)).intersection(measured)
-            return cls(event, spec, output, measured, any("observe" not in step for step in steps), confirmed)
+            return cls(event, spec, output, measured, any("observe" not in step for step in steps),
+                       confirmed, calibration)
 
     def summary(self):
         indices = list(self.samples)
@@ -50,7 +53,7 @@ class Readback:
                 indices = sorted(set(indices[:2] + fired[:3] + fired[-3:]))
         fields = ("step", "physics_tick", "node", "property", "value")
         output = json.loads(self.output)
-        context = {key: output[key] for key in ("input_actions", "scene_methods") if key in output}
+        context = {key: output[key] for key in ("input_actions", "scene_methods", "body_motion") if key in output}
         summary = {"observation_id": self.event, "tool": self.spec["tool"], **context, "samples": [
             {"sample": i, **{field: self.samples[i][field] for field in fields}} for i in indices
         ]}
@@ -58,6 +61,8 @@ class Readback:
             summary["input_sample_count"] = len(self.input_samples)
             for row in summary["samples"]:
                 row["after_input"] = row["sample"] in self.input_samples
+        if self.calibration:
+            summary["calibration"] = True
         return summary
 
 
@@ -69,6 +74,8 @@ def _bound_check(row, readbacks, *, require_input):
     readback = readbacks.get(row["observation_id"])
     if readback is None or row["sample"] not in readback.samples:
         raise ValueError("Choose a measured sample from a replay of the untouched project.")
+    if readback.calibration:
+        raise ValueError("Calibration provides control and actor discovery. Run the reported interaction for a check.")
     if row["purpose"] == "target":
         if require_input and row["sample"] not in (readback.input_samples or ()):
             raise ValueError("Choose a target sample taken after recorded gameplay input and a physics step.")

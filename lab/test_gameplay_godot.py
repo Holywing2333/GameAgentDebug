@@ -9,7 +9,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from gameplay_agent import evidence
-from gameplay_agent.godot import GodotReplay, MARKER, PROBE, _spec, interaction_samples, planned_interaction
+from gameplay_agent.godot import (GodotReplay, MARKER, PROBE, _spec, calibrate_interaction,
+                                  interaction_samples, planned_interaction)
 from gameplay_agent.harness import Harness, Limits, Modules, Tool
 from gameplay_agent.replay import coordinate, observed_after_step, samples, scene_path
 from gameplay_agent.workspace import Workspace
@@ -124,6 +125,18 @@ class GodotTests(unittest.TestCase):
         for events in ([], [{**event, "step": 0}], [{**event, "actions": ["jump"]}],
                        [{**event, "physics_tick": 4}]):
             self.assertFalse(interaction_samples(trace, json.dumps({**payload, "input_events": events})))
+
+    def test_calibration_uses_an_unambiguous_declared_action(self):
+        trace = {"project": "arena", "scene": TRACE["scene"], "steps": [{"wait": 30}, {"observe": "ready"}]}
+        context = {"project": "arena", "declared_input_actions": ["jump", "gb_jump", "interact"]}
+        result = calibrate_interaction(trace, context, "The player cannot jump after leaving the gate.")
+        self.assertEqual(result["steps"][2]["input"], ["jump"])
+        self.assertEqual(trace["steps"], [{"wait": 30}, {"observe": "ready"}])
+        self.assertIsNone(calibrate_interaction(trace, context, "Jump and interact."))
+        self.assertIsNone(calibrate_interaction(trace, context, "The approach fails."))
+        self.assertIsNone(calibrate_interaction({**trace, "project": "other"}, context, "Jump."))
+        setup = {**trace, "steps": [{"call": "reset"}, *trace["steps"]]}
+        self.assertIsNone(calibrate_interaction(setup, context, "Jump."))
 
     def test_grouped_partial_read_does_not_turn_a_missing_value_into_null(self):
         trace = {"scene": TRACE["scene"], "allow_partial": True, "steps": [

@@ -89,6 +89,9 @@ def _spec(args):
     allow_partial = args.get("allow_partial", False)
     if type(allow_partial) is not bool:
         raise ValueError("allow_partial must be a boolean.")
+    sample_bodies = args.get("sample_bodies", False)
+    if type(sample_bodies) is not bool:
+        raise ValueError("sample_bodies must be a boolean.")
     frames = observations = 0
     normalized = []
     for raw_step in steps:
@@ -139,7 +142,8 @@ def _spec(args):
             raise ValueError("Each step must specify call, action, input, wait or observe.")
     if frames > 1200 or not 1 <= observations <= 64:
         raise ValueError("A replay needs 1-64 observations and may wait up to 1200 frames.")
-    wire = json.dumps({"scene": scene, "steps": normalized, "allow_partial": allow_partial}, allow_nan=False)
+    wire = json.dumps({"scene": scene, "steps": normalized, "allow_partial": allow_partial,
+                       "sample_bodies": sample_bodies}, allow_nan=False)
     if len(wire) > 16384:
         raise ValueError("Replay specification exceeds 16 KiB.")
     return relative, wire
@@ -201,6 +205,23 @@ def interaction_samples(args, output):
         if last_input >= 0 and ticks[last_input] < row["physics_tick"]:
             measured.append(index)
     return frozenset(measured)
+
+
+def calibrate_interaction(args, context, symptom):
+    """Exercise one input explicitly named in the public report, near the scene start."""
+    _, wire = _spec(args)
+    steps = json.loads(wire)["steps"]
+    if any("wait" not in step and "observe" not in step for step in steps):
+        return None
+    if args.get("project", ".") not in (".", context.get("project")):
+        return None
+    named_actions = [action for action in dict.fromkeys(context.get("declared_input_actions", ()))
+                     if re.search(rf"(?<!\w){re.escape(action)}(?!\w)", symptom, re.IGNORECASE)]
+    if len(named_actions) != 1:
+        return None
+    read = next(step for step in steps if "observe" in step)
+    return {**args, "steps": [{"wait": 2}, read, {"input": named_actions, "frames": 12}, read],
+            "allow_partial": True, "sample_bodies": True}
 
 
 def _run_bounded(command, timeout, *, container=None, env=None):

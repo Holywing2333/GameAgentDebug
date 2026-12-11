@@ -129,12 +129,14 @@ def assemble(args, run):
         from gameplay_agent.unreal import UnrealReplay
         UnrealReplay(args.ue_root.resolve(), run).register(modules)
     if args.godot_image or args.godot_bin:
-        from gameplay_agent.godot import DESCRIPTION, GodotReplay, interaction_samples, planned_interaction
+        from gameplay_agent.godot import (DESCRIPTION, GodotReplay, calibrate_interaction,
+                                        interaction_samples, planned_interaction)
         replay = GodotReplay(args.godot_image, binary=args.godot_bin)
         modules.tools["godot_replay"] = Tool(
             DESCRIPTION, False, replay.run, native=True, requires_engine=replay.requires_engine,
             replay_observed=observed_after_step,
-            interaction=InteractionReplay(planned_interaction, interaction_samples, replay.input_context, engine="godot"))
+            interaction=InteractionReplay(planned_interaction, interaction_samples, replay.input_context,
+                                          engine="godot", calibrate=calibrate_interaction))
         modules.replay_tools.add("godot_replay")
     for path in args.plugin:
         spec = importlib.util.spec_from_file_location("gameplay_ext_" + digest(path)[:16], path)

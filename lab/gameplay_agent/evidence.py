@@ -7,8 +7,30 @@ import math
 MAX_CHECKS = 6
 
 
+def _number(value):
+    return type(value) is int or (type(value) is float and math.isfinite(value))
+
+
 def _scalar(value):
-    return value is None or type(value) in (bool, str, int) or (type(value) is float and math.isfinite(value))
+    return value is None or type(value) in (bool, str) or _number(value)
+
+
+def _interval(value):
+    return (isinstance(value, dict) and bool(value) and value.keys() <= {"min", "max"}
+            and all(_number(bound) for bound in value.values())
+            and value.get("min", -math.inf) <= value.get("max", math.inf))
+
+
+def replay_match(observed, expectation):
+    """Match comparable gameplay readings, with optional inclusive numeric bounds."""
+    if _number(observed):
+        if _interval(expectation):
+            return expectation.get("min", -math.inf) <= observed <= expectation.get("max", math.inf)
+        if _number(expectation):
+            return observed == expectation
+    elif _scalar(observed) and type(observed) is type(expectation):
+        return observed == expectation
+    return None
 
 
 def _signature(value):
@@ -28,7 +50,7 @@ def _read_pointer(text, pointer):
     return value
 
 
-def _matches(spec, values, ok, output):
+def _matches(spec, values, ok, output, *, replay=False):
     if not ok:
         return None
     if "select" in spec:
@@ -36,6 +58,11 @@ def _matches(spec, values, ok, output):
             value = _read_pointer(output, spec["select"])
             if not _scalar(value):
                 return None
+            if replay or any(isinstance(expectation, dict) for expectation in values):
+                matches = [(expected, replay_match(value, expected)) for expected in values]
+                if all(matched is None for _, matched in matches):
+                    return None
+                return {_signature(expected) for expected, matched in matches if matched is True}
             selected = _signature(value)
         except (ValueError, KeyError, IndexError, TypeError):
             return None
@@ -80,8 +107,8 @@ def _validate_observations(items, group, hypotheses=None):
             if not isinstance(predictions, dict) or set(predictions) != set(hypotheses):
                 raise ValueError("Predict one literal for each named hypothesis")
             values = predictions.values()
-        if typed and not all(_scalar(v) for v in values):
-            raise ValueError("Typed predictions and expectations must be JSON scalars")
+        if typed and not all(_scalar(v) or (group == "checks" and _interval(v)) for v in values):
+            raise ValueError("Typed reads need JSON scalar predictions or expectations, or ordered numeric check bounds")
         if not typed and not all(isinstance(v, str) and v.strip() for v in values):
             raise ValueError("Literal observations require nonempty strings")
 
@@ -200,7 +227,7 @@ def probe(plan, policy, limit, observe):
     return {"remaining": remaining, "trace": trace}
 
 
-def check(specs, observe, *, share_observations=False):
+def check(specs, observe, *, share_observations=False, typed_replays=()):
     """Evaluate frozen assertions against one candidate checkpoint."""
     results = []
     observations = {}
@@ -214,7 +241,7 @@ def check(specs, observe, *, share_observations=False):
             ok, output = observations[key]
         else:
             ok, output = observe(spec)
-        hits = _matches(spec, [spec["expect"]], ok, output)
+        hits = _matches(spec, [spec["expect"]], ok, output, replay=spec["tool"] in typed_replays)
         results.append({"check": spec, "matched": bool(hits) if hits is not None else None,
                         "observation": _excerpt(output, [spec["expect"]])})
     return results

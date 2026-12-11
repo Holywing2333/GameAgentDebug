@@ -205,6 +205,9 @@ class Harness:
             instruction += (" When multiple checks can observe the same input sequence, use identical tool "
                             "arguments and a distinct select pointer for each observation. Keep independent "
                             "replays separate when sharing the sequence would change gameplay state.")
+        if name in ("diagnose", "reproduce") and self.reflection_policy.independent_reproduction:
+            instruction += (" Use expectations compatible with the measured native value. For a numeric state, "
+                            'an inclusive bound can use expect:{"min":1.5,"max":2.0} with either limit optional.')
         if self.graph is not None:
             handoff, saved = compact_arguments(handoff)
             self.graph.counts["shared_argument_chars"] += saved
@@ -444,7 +447,9 @@ class Harness:
                 event_ids[key] = event
             return result
 
-        rows = evidence.check(specs, observe, share_observations=self.reflection_policy.share_observations)
+        replay_tools = self.modules.replay_tools if self.reflection_policy.independent_reproduction else ()
+        rows = evidence.check(specs, observe, share_observations=self.reflection_policy.share_observations,
+                              typed_replays=replay_tools)
         if self.graph is not None:
             self.graph.bind_checks(rows, event_ids)
         self.reflection_usage["shared_check_reads"] += len(specs) - reads

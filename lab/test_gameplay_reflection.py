@@ -9,7 +9,7 @@ import shutil
 from tempfile import TemporaryDirectory
 import unittest
 
-from gameplay_agent import replay_review
+from gameplay_agent import evidence, replay_review
 from gameplay_agent.reflection import route_by_evidence
 from gameplay_agent.workspace import Workspace, WorkspaceError, WriteJournal
 from run_gameplay_agent import main
@@ -44,6 +44,29 @@ class ReflectionTests(unittest.TestCase):
         self.assertEqual(checks, [{**spec, "purpose": "target", "expect": True, "select": "/observations/1/value"}])
         self.assertEqual([row.event for row in reused.values()], [4])
         self.assertEqual([row["index"] for row in rejected], [0])
+
+    def test_native_coordinate_keeps_incompatible_expectations_unmeasured(self):
+        spec = action("godot_replay", scene="res://arena.tscn",
+                      steps=[{"wait": 4}, {"observe": "position.x"}])
+
+        def emitted(value):
+            return json.dumps({"observations": [{"step": 1, "physics_tick": 4, "node": ".",
+                                                "property": "position.x", "value": value}]})
+
+        measured = replay_review.Readback.from_result(3, spec, emitted(0.75))
+        proposed = {"observation_id": 3, "sample": 0, "purpose": "target", "expect": False}
+        with self.assertRaisesRegex(ValueError, "compatible scalar"):
+            replay_review.bind_report([proposed], {3: measured})
+        bounded = {**proposed, "expect": {"min": 1, "max": 2}}
+        checks, _, _ = replay_review.bind_report([bounded], {3: measured})
+        conflicting = {**checks[0], "expect": False}
+        rows = evidence.check([conflicting, *checks], lambda _: (True, emitted(0.75)), typed_replays=(spec["tool"],))
+        self.assertEqual([row["matched"] for row in rows], [None, False])
+        final = evidence.check(checks, lambda _: (True, emitted(1.25)))
+        self.assertEqual(evidence.restored_targets(rows[1:], final), [0])
+        for limits in ({}, {"min": False}, {"min": 3, "max": 2}):
+            with self.subTest(limits=limits), self.assertRaises(ValueError):
+                evidence.validate_checks([{**checks[0], "expect": limits}])
 
     def test_replay_review_hands_failed_action_and_measured_controls_to_repair(self):
         with TemporaryDirectory() as tmp:

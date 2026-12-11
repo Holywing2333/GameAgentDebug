@@ -49,7 +49,8 @@ ROLES = {
         "configuration. A check uses the observation_id and zero-based sample from a returned runtime replay. "
         'Return {"report":{"summary":"measured behavior and remaining uncertainty","checks":['
         '{"observation_id":17,"sample":2,"purpose":"target","expect":true}]}}. '
-        "Set expect to the public desired value. Use purpose regression for a neighboring passing behavior. "
+        "Set expect to the public desired value or inclusive numeric bounds. "
+        "Use purpose regression for a neighboring passing behavior. "
         "Use an empty checks list when the attempt did not measure a relevant outcome."
     ),
     "repair": Role(

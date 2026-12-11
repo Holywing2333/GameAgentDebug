@@ -8,6 +8,7 @@ import re
 import shutil
 from tempfile import TemporaryDirectory
 
+from .evidence import replay_match
 from .evidence_graph import request_key
 from .replay import coordinate, samples, scene_path
 from .staging import copy_tree, tree
@@ -28,10 +29,6 @@ def _index(spec):
     return int(match[1]) if match else None
 
 
-def _equal(a, b):
-    return type(a) is type(b) and a == b
-
-
 def _digest(file):
     with file.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -48,7 +45,7 @@ def _guard_result(guard, rows):
             or "value" not in rows[index] or coordinate(rows[index]) != guard["coordinate"]):
         return {"check": spec, "matched": None, "observation": "No aligned sample"}
     value = rows[index]["value"]
-    return {"check": spec, "matched": _equal(value, spec["expect"]), "observation": value}
+    return {"check": spec, "matched": replay_match(value, spec["expect"]), "observation": value}
 
 
 def measure_guards(guards, outputs, observe):
@@ -75,7 +72,7 @@ def _protect(harness, spec, before, target):
     for row in related:
         index = _index(row)
         if (index is not None and index < len(before) and "value" in before[index]
-                and _equal(before[index]["value"], row["expect"])):
+                and replay_match(before[index]["value"], row["expect"]) is True):
             guards.append(_guard(row, before[index]))
     derived = []
     for index, row in enumerate(before):
@@ -142,7 +139,8 @@ def verify_owner_edit(harness, args, _timeout):
         if target_index >= len(before):
             raise ValueError("The selected target index is outside the replay result")
         target = before[target_index]
-        if target["physics_tick"] is None or "value" not in target or _equal(target["value"], spec["expect"]):
+        if (target["physics_tick"] is None or "value" not in target
+                or replay_match(target["value"], spec["expect"]) is not False):
             return json.dumps({**receipt, "status": "inconclusive", "reason": "Target was not measured failing at a known tick"})
         guard_specs, derived = _protect(harness, spec, before, target)
         if any(_guard_result(guard, before)["matched"] is not True for guard in guard_specs):
@@ -164,10 +162,11 @@ def verify_owner_edit(harness, args, _timeout):
             {"select": row["check"]["select"], "expect": row["check"]["expect"],
              "matched": row["matched"], "observation": row["observation"]} for row in guard_results
         ])
-        if (observed is None or "value" not in observed or coordinate(target) != coordinate(observed)
+        target_match = replay_match(observed["value"], spec["expect"]) if observed and "value" in observed else None
+        if (target_match is None or coordinate(target) != coordinate(observed)
                 or any(row["matched"] is None for row in guard_results)):
             return json.dumps({**receipt, "status": "inconclusive"})
-        if not _equal(observed["value"], spec["expect"]) or any(row["matched"] is False for row in guard_results):
+        if not target_match or any(row["matched"] is False for row in guard_results):
             return json.dumps({**receipt, "status": "rejected"})
 
         _assert_footprint(workspace, branch, path)

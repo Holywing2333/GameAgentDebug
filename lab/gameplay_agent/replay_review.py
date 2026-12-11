@@ -52,6 +52,8 @@ def _bound_check(row, readbacks):
     spec = {**readback.spec, "purpose": row["purpose"], "expect": row["expect"],
             "select": f"/observations/{row['sample']}/value"}
     evidence.validate_checks([spec])
+    if evidence.replay_match(readback.samples[row["sample"]]["value"], row["expect"]) is None:
+        raise ValueError("Use a compatible scalar or numeric interval for the measured replay value.")
     return spec, readback
 
 

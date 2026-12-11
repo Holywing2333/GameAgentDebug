@@ -2,10 +2,21 @@
 
 import json
 from dataclasses import dataclass
+from typing import Callable
 
 from . import evidence
 from .evidence_graph import request_key
 from .replay import samples
+
+
+@dataclass(frozen=True)
+class InteractionReplay:
+    """Adapter hooks for planning and proving a native gameplay input."""
+
+    planned: Callable
+    sample_indices: Callable
+    context: Callable | None = None
+    engine: str | None = None
 
 
 @dataclass(frozen=True)
@@ -15,9 +26,10 @@ class Readback:
     output: str
     samples: dict
     has_trigger: bool
+    input_samples: frozenset[int] | None = None
 
     @classmethod
-    def from_result(cls, event, spec, output):
+    def from_result(cls, event, spec, output, *, interaction=None):
         try:
             steps = spec["args"]["steps"]
             measured = {i: row for i, row in enumerate(samples(spec["args"], output))
@@ -25,21 +37,31 @@ class Readback:
         except (TypeError, ValueError, KeyError):
             return None
         if measured:
-            return cls(event, spec, output, measured, any("observe" not in step for step in steps))
+            confirmed = None if interaction is None else frozenset(
+                interaction.sample_indices(spec["args"], output)).intersection(measured)
+            return cls(event, spec, output, measured, any("observe" not in step for step in steps), confirmed)
 
     def summary(self):
         indices = list(self.samples)
         if len(indices) > 8:
             indices = indices[:4] + indices[-4:]
+            if self.input_samples:
+                fired = sorted(self.input_samples)
+                indices = sorted(set(indices[:2] + fired[:3] + fired[-3:]))
         fields = ("step", "physics_tick", "node", "property", "value")
         output = json.loads(self.output)
         context = {key: output[key] for key in ("input_actions", "scene_methods") if key in output}
-        return {"observation_id": self.event, "tool": self.spec["tool"], **context, "samples": [
+        summary = {"observation_id": self.event, "tool": self.spec["tool"], **context, "samples": [
             {"sample": i, **{field: self.samples[i][field] for field in fields}} for i in indices
         ]}
+        if self.input_samples is not None:
+            summary["input_sample_count"] = len(self.input_samples)
+            for row in summary["samples"]:
+                row["after_input"] = row["sample"] in self.input_samples
+        return summary
 
 
-def _bound_check(row, readbacks):
+def _bound_check(row, readbacks, *, require_input):
     fields = {"observation_id", "sample", "purpose", "expect"}
     if (not isinstance(row, dict) or row.keys() != fields or type(row["observation_id"]) is not int
             or type(row["sample"]) is not int):
@@ -47,8 +69,11 @@ def _bound_check(row, readbacks):
     readback = readbacks.get(row["observation_id"])
     if readback is None or row["sample"] not in readback.samples:
         raise ValueError("Choose a measured sample from a replay of the untouched project.")
-    if row["purpose"] == "target" and readback.has_trigger and readback.samples[row["sample"]]["phase"] < 0:
-        raise ValueError("Choose a target sample taken after a step that can produce the reported outcome.")
+    if row["purpose"] == "target":
+        if require_input and row["sample"] not in (readback.input_samples or ()):
+            raise ValueError("Choose a target sample taken after recorded gameplay input and a physics step.")
+        if readback.has_trigger and readback.samples[row["sample"]]["phase"] < 0:
+            raise ValueError("Choose a target sample taken after a step that can produce the reported outcome.")
     spec = {**readback.spec, "purpose": row["purpose"], "expect": row["expect"],
             "select": f"/observations/{row['sample']}/value"}
     evidence.validate_checks([spec])
@@ -57,13 +82,13 @@ def _bound_check(row, readbacks):
     return spec, readback
 
 
-def bind_report(rows, readbacks, *, allow_partial=False):
+def bind_report(rows, readbacks, *, allow_partial=False, require_input=False):
     if not isinstance(rows, list) or len(rows) > evidence.MAX_CHECKS:
         raise ValueError(f"Provide up to {evidence.MAX_CHECKS} replay checks.")
     checks, reused, discarded = [], {}, []
     for index, row in enumerate(rows):
         try:
-            check, readback = _bound_check(row, readbacks)
+            check, readback = _bound_check(row, readbacks, require_input=require_input)
         except ValueError as error:
             if not allow_partial:
                 raise

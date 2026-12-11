@@ -1,7 +1,7 @@
 """Route repair subgoals using observations on saved candidates."""
 
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Callable
@@ -43,6 +43,7 @@ class ReflectionPolicy:
     restore_passing: bool = False
     independent_reproduction: bool = False
     retain_measured_candidate: bool = False
+    input_reproduction: bool = False
 
 
 POLICIES = {
@@ -51,6 +52,7 @@ POLICIES = {
     "replay-review": ReflectionPolicy(route_by_evidence, share_observations=True, restore_passing=True,
                                      independent_reproduction=True, retain_measured_candidate=True),
 }
+POLICIES["interaction-review"] = replace(POLICIES["replay-review"], input_reproduction=True)
 
 
 def _attempt_budget(harness, revision):
@@ -73,7 +75,9 @@ def _can_revise(harness, revision):
 
 def _check_summary(rows, indices):
     return [{"check_index": i, "purpose": rows[i]["check"]["purpose"],
-             "matched": rows[i]["matched"], "observation": rows[i]["observation"]} for i in indices]
+             "matched": rows[i]["matched"], "observation": rows[i]["observation"],
+             **({"unmeasured_reason": rows[i]["unmeasured_reason"]} if "unmeasured_reason" in rows[i] else {})}
+            for i in indices]
 
 
 def _role_context(state, focus):
@@ -216,6 +220,8 @@ def repair(harness, state):
         harness.log("reflection_decision", **attempt)
         issues = (restored or selected is None or patch is None or bool(guard_failures)
                   or any(row["matched"] is False for row in after))
+        if harness.interactions:
+            issues |= any(row["matched"] is None and row["check"]["purpose"] == "target" for row in after)
         if deferred:
             harness.reflection_usage["deferred_reviews"] += 1
         elif reserve:

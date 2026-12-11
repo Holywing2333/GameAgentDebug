@@ -108,6 +108,10 @@ UE 回放使用 `ue_replay`，`scene` 指向工程内的关卡文件，例如 `C
 
 带选择器的数值检查可用 `"expect":{"min":1.5,"max":2.0}`。两端均包含，也可以只填写一个边界。以布尔值比对坐标等类型不匹配的原生检查会记为未测。
 
+对需要按键、跳跃、拾取或操作机关的缺陷，可用 `--reflection-policy interaction-review`。Godot 需要配置原生重放适配器。用 `{"input":["jump","move_right"],"frames":16}` 可同时按住工程声明的动作，推进物理帧并释放。角色可以用 `Player:is_on_floor()` 和 `Player:get_platform_velocity().x` 获取 CharacterBody2D 或 CharacterBody3D 的只读状态，再用工程提供的携带、交付或开关值验证结果。自动运行的设备和待机行为可用 `replay-review`。 [Godot 输入](https://docs.godotengine.org/en/stable/classes/class_input.html#class-input-method-parse-input-event) · [CharacterBody2D](https://docs.godotengine.org/en/stable/classes/class_characterbody2d.html) · [CharacterBody3D](https://docs.godotengine.org/en/stable/classes/class_characterbody3d.html)
+
+`events.jsonl` 保存原生输入步骤和物理帧。复现报告按样本索引绑定检查，Harness 在修复后复用同一输入序列。其他引擎可通过注册 `Tool.interaction` 接入同样的流程。适配器未提供输入证据时，`usage.json` 记录 `input_evidence: unavailable`，通用重放复核继续运行。
+
 追加诊断优先调用已启用的引擎重放。实际读数随诊断交接，即使这次重放未能形成冻结检查。复核可以提交结构化报告，也可以提交文字报告与明确的布尔型 `revise`。两种形式都保留复核意见供复修使用。
 
 - `experiment.json` 的 `candidate` 指向候选工程。`checks_passed` 要求至少一条冻结目标检查在修复前失败、在保存后的候选上通过，并且目标和回归检查全部通过。`checks_failed` 表示实测有失败，`inconclusive` 表示证据不足，`no_changes` 表示游戏文件与初始输入一致。评测入口仍能为无改动候选记录官方成绩。

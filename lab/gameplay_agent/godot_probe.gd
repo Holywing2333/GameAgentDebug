@@ -145,9 +145,16 @@ func _capture(value: Variant, pointer: String) -> Dictionary:
 
 func _read_property(node: Node, property_name: String) -> Dictionary:
 	var parts := property_name.split(".", false, 1)
-	if not _has_name(node.get_property_list(), parts[0]):
-		return {"error": "Missing property: " + property_name}
-	var value: Variant = node.get(StringName(parts[0]))
+	var member := parts[0]
+	var value: Variant
+	if member == "is_on_floor()" or member == "get_platform_velocity()":
+		if not (node is CharacterBody2D or node is CharacterBody3D):
+			return {"error": "CharacterBody2D or CharacterBody3D required for " + property_name}
+		value = node.call(StringName(member.trim_suffix("()")))
+	else:
+		if not _has_name(node.get_property_list(), member):
+			return {"error": "Missing property: " + property_name}
+		value = node.get(StringName(member))
 	if parts.size() == 2:
 		var axes: String = COMPONENTS.get(typeof(value), "")
 		var component := axes.find(parts[1])
@@ -155,6 +162,22 @@ func _read_property(node: Node, property_name: String) -> Dictionary:
 			return {"error": "Unsupported component: " + property_name}
 		value = value[component]
 	return {"value": _value(value)}
+
+
+func _wait_frames(count: int) -> void:
+	for tick in range(count):
+		await physics_frame
+	await process_frame
+
+
+func _send_inputs(actions: Array, pressed: bool) -> void:
+	for action in actions:
+		var event := InputEventAction.new()
+		event.action = action
+		event.pressed = pressed
+		event.strength = 1.0 if pressed else 0.0
+		Input.parse_input_event(event)
+	Input.flush_buffered_events()
 
 
 func _replay() -> void:
@@ -175,22 +198,25 @@ func _replay() -> void:
 	var input_actions := _input_actions()
 	var scene_methods := _scene_methods()
 	var observations := []
+	var input_events := []
 	for index in range(spec.steps.size()):
 		var step: Dictionary = spec.steps[index]
 		if step.has("wait"):
-			for tick in range(int(step.wait)):
-				await physics_frame
-			await process_frame
-		elif step.has("action"):
-			if not InputMap.has_action(step.action):
-				_fail("Unknown InputMap action: " + str(step.action) + ". Available: " + ", ".join(input_actions))
-				return
-			var event := InputEventAction.new()
-			event.action = step.action
-			event.pressed = step.pressed
-			event.strength = 1.0 if step.pressed else 0.0
-			Input.parse_input_event(event)
-			Input.flush_buffered_events()
+			await _wait_frames(int(step.wait))
+		elif step.has("action") or step.has("input"):
+			var actions: Array = step.input if step.has("input") else [step.action]
+			for action in actions:
+				if not InputMap.has_action(action):
+					_fail("Unknown InputMap action: " + str(action) + ". Available: " + ", ".join(input_actions))
+					return
+			var press: bool = step.get("pressed", true)
+			var tick := Engine.get_physics_frames() - start_tick
+			_send_inputs(actions, press)
+			if press:
+				input_events.append({"step": index, "actions": actions, "physics_tick": tick})
+			if step.has("input"):
+				await _wait_frames(int(step.frames))
+				_send_inputs(actions, false)
 		else:
 			if current_scene == null:
 				_fail("Scene has exited")
@@ -233,6 +259,7 @@ func _replay() -> void:
 						"physics_tick": Engine.get_physics_frames() - start_tick})
 					observations.append(reading)
 	print("GAMEPLAY_REPLAY_RESULT=", JSON.stringify({
-		"observations": observations, "input_actions": input_actions, "scene_methods": scene_methods,
+		"observations": observations, "input_actions": input_actions, "input_events": input_events,
+		"scene_methods": scene_methods,
 	}))
 	quit(0)

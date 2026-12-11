@@ -11,21 +11,24 @@ import sys
 import tempfile
 import threading
 import uuid
+from itertools import islice
 from pathlib import Path, PurePosixPath
 
-from .replay import normalize_step, observation_members
+from .replay import normalize_step, observation_members, samples
 
 
 DESCRIPTION = (
     'Args {project,scene,steps}. Replay in a fresh Godot 4 instance. Use a res:// scene path and '
     'set project to the workspace-relative Godot folder when needed. Use exact scene-relative node '
-    'paths, with . for the scene root. Each step has one of call, action, wait, or observe. Call existing script methods '
+    'paths, with . for the scene root. Each step has one of call, action, input, wait, or observe. Call existing script methods '
     'with JSON scalar arguments or vectors such as {"vector3":[1,2,3]}, send InputMap events, '
     'wait 1-240 physics frames per step, and observe named '
     'properties or numeric components such as global_position.x. For several properties on a node, '
     'use an array such as {"node":"Actor","observe":["position.x","position.y"]}. To read '
     'different actors in the same physics frame, use {"observe":["Player:position.x","Deck:position.x"]}. '
-    'Put wait in a separate step. '
+    'Put wait in a separate step. Use {"input":["move_right","jump"],"frames":16} to press '
+    'listed InputMap actions together, advance physics, and release them. On CharacterBody2D or '
+    'CharacterBody3D, read is_on_floor() and get_platform_velocity().x through observe. '
     'Put the actor path in node, method arguments in args, and a boolean pressed value on action steps. '
     'To sample a verified script getter, attach capture with JSON pointers into its actual return value. '
     'Use capture:[""] for a scalar return or a scene-relative path returned by a Node getter. '
@@ -34,12 +37,13 @@ DESCRIPTION = (
     'after a script call can precede engine synchronization. If a setup call abbreviates the scenario, '
     'identify the starting condition of that replay and keep cold-start evidence separate. In exploratory '
     'replays, allow_partial:true retains available property observations and records each failed read. '
-    'The replay returns declared input_actions and public methods on the scene root and its actors.'
+    'The replay returns declared input_actions, dispatched input_events, and public methods on the scene root and its actors.'
 )
 MARKER = b"GAMEPLAY_REPLAY_RESULT="
 PROBE = Path(__file__).with_name("godot_probe.gd")
 # Keep literals representable in Godot builds with single-precision vectors.
 MAX_VECTOR_COMPONENT = 3.4028234663852886e38
+PROPERTY = r"[A-Za-z_]\w*(?:\.[xyzwrgba])?|is_on_floor\(\)|get_platform_velocity\(\)(?:\.[xyz])?"
 COMMAND = """
 set -eu
 mkdir -p /tmp/project
@@ -99,10 +103,17 @@ def _spec(args):
         elif set(step) == {"action", "pressed"}:
             if type(step["pressed"]) is not bool or not isinstance(step["action"], str) or not step["action"]:
                 raise ValueError("InputMap step requires an action name and a pressed boolean.")
+        elif set(step) == {"input", "frames"}:
+            actions, count = step["input"], step["frames"]
+            if (not isinstance(actions, list) or not 1 <= len(actions) <= 4
+                    or any(not isinstance(action, str) or not action.strip() for action in actions)
+                    or len(set(actions)) != len(actions) or type(count) is not int or not 1 <= count <= 240):
+                raise ValueError("An input step requires 1-4 distinct action names and 1-240 frames.")
+            frames += count
         elif "call" in step or "observe" in step:
             field = "call" if "call" in step else "observe"
             allowed = {field, "node", "args", "capture"} if field == "call" else {field, "node"}
-            name = r"[A-Za-z_]\w*" + (r"(?:\.[xyzwrgba])?" if field == "observe" else "")
+            name = PROPERTY if field == "observe" else r"[A-Za-z_]\w*"
             if "wait" in step:
                 raise ValueError('Put {"wait": N} in its own step before the call or observation.')
             members = observation_members(step) if field == "observe" else [(step.get("node", "."), step[field])]
@@ -125,13 +136,71 @@ def _spec(args):
             elif field == "observe":
                 observations += len(members)
         else:
-            raise ValueError("Each step must specify call, action, wait or observe.")
+            raise ValueError("Each step must specify call, action, input, wait or observe.")
     if frames > 1200 or not 1 <= observations <= 64:
         raise ValueError("A replay needs 1-64 observations and may wait up to 1200 frames.")
     wire = json.dumps({"scene": scene, "steps": normalized, "allow_partial": allow_partial}, allow_nan=False)
     if len(wire) > 16384:
         raise ValueError("Replay specification exceeds 16 KiB.")
     return relative, wire
+
+
+def _presses(step):
+    if "input" in step:
+        return step["input"]
+    return [step["action"]] if step.get("pressed") is True else []
+
+
+def _sets_up_scene(step):
+    return "call" in step and "capture" not in step
+
+
+def planned_interaction(args):
+    """Validate the request before running a turn reserved for gameplay input."""
+    _, wire = _spec(args)
+    pressed = advanced = False
+    for step in json.loads(wire)["steps"]:
+        if _sets_up_scene(step):
+            pressed = advanced = False
+        elif "input" in step:
+            pressed = advanced = True
+        elif _presses(step):
+            pressed = True
+            advanced = False
+        elif pressed and "wait" in step:
+            advanced = True
+        elif advanced and ("observe" in step or "capture" in step):
+            return True
+    return False
+
+
+def interaction_samples(args, output):
+    """Identify measured rows after a validated InputMap press and a physics step."""
+    try:
+        steps = [normalize_step(step) for step in args["steps"]]
+        readings = samples(args, output)
+        expected = [(index, _presses(step)) for index, step in enumerate(steps) if _presses(step)]
+        events = json.loads(output)["input_events"]
+        ticks = {}
+        previous_tick = -1
+        for (index, actions), event in zip(expected, events, strict=True):
+            tick = event["physics_tick"]
+            if (type(event["step"]) is not int or event["step"] != index or event["actions"] != actions
+                    or type(tick) is not int or tick < 0 or tick < previous_tick):
+                return frozenset()
+            ticks[index] = previous_tick = tick
+    except (KeyError, TypeError, ValueError):
+        return frozenset()
+    setup_steps = [index for index, step in enumerate(steps) if _sets_up_scene(step)]
+    measured = []
+    for index, row in enumerate(readings):
+        if "value" not in row or row["physics_tick"] is None:
+            continue
+        last_setup = max((i for i in setup_steps if i < row["step"]), default=-1)
+        last_input = max((step for step in ticks if last_setup < step < row["step"]), default=-1)
+        if last_input >= 0 and ticks[last_input] < row["physics_tick"]:
+            measured.append(index)
+    return frozenset(measured)
 
 
 def _run_bounded(command, timeout, *, container=None, env=None):
@@ -203,6 +272,31 @@ class GodotReplay:
         if len(projects) != 1:
             raise ValueError("Select a workspace-relative folder containing project.godot.")
         return projects[0]
+
+    @classmethod
+    def input_context(cls, workspace):
+        """Read visible project settings to ground the next replay request."""
+        project = cls._project(workspace, ".")
+        relative = project.relative_to(workspace.root).as_posix()
+        settings = workspace.path((project / "project.godot").relative_to(workspace.root).as_posix())
+        with settings.open(encoding="utf-8-sig") as stream:
+            lines = stream.read(128_000).splitlines()
+        section = main_scene = ""
+        actions = []
+        for line in lines:
+            line = line.strip()
+            if line.startswith("[") and line.endswith("]"):
+                section = line[1:-1]
+            elif section == "application" and line.startswith("run/main_scene="):
+                main_scene = line.partition("=")[2].strip('"')
+            elif section == "input":
+                match = re.fullmatch(r'("[^"]+"|[^=\s]+)\s*=\s*\{', line)
+                if match:
+                    actions.append(match[1].strip('"'))
+        scenes = ("res://" + path.relative_to(project).as_posix() for path in workspace._files(project)
+                  if path.suffix in {".tscn", ".scn"})
+        return {"project": relative, "main_scene": main_scene, "scenes": list(islice(scenes, 32)),
+                "declared_input_actions": actions[:32]}
 
     def run(self, workspace, args: dict, timeout: float) -> str:
         relative, wire = _spec(args)

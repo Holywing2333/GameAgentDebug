@@ -138,6 +138,24 @@ class ReflectionTests(unittest.TestCase):
             self.assertEqual(usage["reflection"]["rollbacks"], 1)
             self.assertEqual((root / "run/workspace/rules.json").read_text(encoding="utf-8"), '{"open":true}')
 
+    def test_interaction_review_uses_existing_checks_without_an_input_adapter(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            project.mkdir()
+            (project / "rules.txt").write_text("door=closed\n", encoding="utf-8")
+            prompt = root / "task.txt"
+            prompt.write_text("Restore the intended rule for the door.", encoding="utf-8")
+            check = {**action("read", path="rules.txt"), "purpose": "target", "expect": "door=open"}
+            turns = [report(hypotheses=["rule"], probes=[], checks=[check]),
+                     action("edit", path="rules.txt", old="door=closed", new="door=open"),
+                     report(summary="Edit saved"), report(revise=False)]
+            audit, usage, _ = run_case(project, prompt, root / "run", "interaction-review", turns,
+                                       "--engine", "unreal", "--max-revisions", "0")
+            self.assertEqual(audit["before"][0]["matched"], False)
+            self.assertEqual(audit["after"][0]["matched"], True)
+            self.assertEqual(usage["reflection"]["input_evidence"], "unavailable")
+
     def test_unknown_measurement_is_not_a_regression_or_a_pass(self):
         previous = [{"matched": True, "check": {"purpose": "regression"}}]
         current = [{**previous[0], "matched": None}]
@@ -236,6 +254,62 @@ class ReflectionTests(unittest.TestCase):
             self.assertEqual((root / "evidence/workspace/rules.txt").read_bytes(),
                              (root / "linear/workspace/rules.txt").read_bytes())
             self.assertEqual((project / "rules.txt").read_text(encoding="utf-8"), "A=closed\nB=open\n")
+
+    @unittest.skipUnless(os.getenv("GAMEPLAY_TEST_LINUX_GODOT"), "set GAMEPLAY_TEST_LINUX_GODOT in Linux or WSL")
+    def test_godot_interaction_policy_replays_input_across_role_handoffs(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "door"
+            shutil.copytree(FIXTURE, project)
+            scene = project / "world.tscn"
+            anchor = '[node name="door_a" parent="." instance=ExtResource("2_gate")]'
+            faulty = anchor + "\nopens_on_use = false"
+            scene.write_text(scene.read_text(encoding="utf-8").replace(anchor, faulty), encoding="utf-8")
+            with (project / "project.godot").open("a", encoding="utf-8") as settings:
+                settings.write('\n[input]\n\ninteract={\n"deadzone":0.5,\n"events":[]\n}\n')
+            with (project / "world.gd").open("a", encoding="utf-8") as script:
+                script.write('\n\nfunc _physics_process(_delta: float) -> void:\n'
+                             '\tif Input.is_action_just_pressed("interact"):\n'
+                             '\t\ttake_key("player")\n\t\tuse_door("player", "door_a")\n'
+                             '\t\tuse_door("player", "door_b")\n')
+            prompt = root / "task.txt"
+            prompt.write_text("Press Interact to open A. Preserve the same interaction with B.", encoding="utf-8")
+            read = {"observe": ["door_a:is_open", "door_b:is_open"]}
+            passive = action("godot_replay", scene="res://world.tscn", steps=[{"wait": 2}, read])
+            active = action("godot_replay", scene="res://world.tscn", steps=[
+                {"observe": "door_a:is_open"}, {"input": ["interact"], "frames": 2}, read,
+            ])
+            static_target = {**action("read", path="world.tscn"), "purpose": "target", "expect": "opens_on_use = true"}
+            turns = [
+                report(hypotheses=["instance"], probes=[], checks=[static_target]),
+                action("read", path="world.gd"), action("read", path="world.tscn"),
+                passive, active,
+                # The captured input is event 3. The read before it cannot establish a target.
+                report(summary="A fails after Interact while B opens", checks=[
+                    {"observation_id": 3, "sample": i, "purpose": purpose, "expect": True}
+                    for i, purpose in enumerate(("target", "target", "regression"))
+                ]),
+                action("edit", path="world.tscn", old=faulty, new=anchor + "\nopens_on_use = true"),
+                report(summary="Instance repaired"), report(summary="Both opened", revise=False),
+            ]
+            run = root / "run"
+            audit, usage, requests = run_case(project, prompt, run, "interaction-review", turns,
+                                              "--godot-bin", os.environ["GAMEPLAY_TEST_LINUX_GODOT"],
+                                              "--max-native-calls", "2", "--max-revisions", "0")
+            self.assertEqual(audit["diagnosis"]["reproduction"]["status"], "failing_target_measured")
+            self.assertEqual(audit["diagnosis"]["reproduction"]["events"], [3])
+            self.assertEqual([row["matched"] for row in audit["before"]], [False, True])
+            self.assertEqual([row["matched"] for row in audit["after"]], [True, True])
+            self.assertEqual(usage["native_calls"], 2)
+            self.assertEqual(usage["reflection"]["input_evidence"], "native")
+            events = [json.loads(line) for line in (run/"events.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([event["args"] for event in events if event.get("tool") == "godot_replay"],
+                             [active["args"], active["args"]])
+            self.assertTrue(any(event["kind"] == "replay_checks_skipped" for event in events))
+            self.assertTrue(any(event["kind"] == "baseline_replay_reused" for event in events))
+            self.assertIn("You are the reproduce agent", requests[1]["messages"][0]["content"])
+            context, _ = json.JSONDecoder().raw_decode(requests[1]["messages"][1]["content"])
+            self.assertEqual(context["handoff"]["input_context"]["godot_replay"]["declared_input_actions"], ["interact"])
 
     @unittest.skipUnless(os.getenv("GAMEPLAY_TEST_LINUX_GODOT"), "set GAMEPLAY_TEST_LINUX_GODOT in Linux or WSL")
     def test_native_replay_review_freezes_and_reuses_baseline_evidence(self):

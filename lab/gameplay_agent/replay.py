@@ -2,6 +2,14 @@
 
 import json
 from pathlib import PurePosixPath
+import re
+
+
+def observation_index(spec):
+    """Return the slot selected by a native scalar check."""
+    selector = spec.get("select")
+    match = re.fullmatch(r"/observations/(0|[1-9]\d*)/value", selector) if isinstance(selector, str) else None
+    return int(match[1]) if match else None
 
 
 def observation_members(step):

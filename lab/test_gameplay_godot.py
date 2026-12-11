@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from gameplay_agent import evidence
-from gameplay_agent.godot import GodotReplay, MARKER, PROBE, _spec
+from gameplay_agent.godot import GodotReplay, MARKER, PROBE, _spec, interaction_samples, planned_interaction
 from gameplay_agent.harness import Harness, Limits, Modules, Tool
 from gameplay_agent.replay import coordinate, observed_after_step, samples, scene_path
 from gameplay_agent.workspace import Workspace
@@ -103,6 +103,27 @@ class GodotTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "global"):
             bad = {**steps[0]["action"], "node": "Player"}
             _spec({**trace, "steps": [{"action": bad}, *steps[1:]]})
+
+    def test_interaction_samples_require_dispatch_physics_and_no_later_setup(self):
+        read = {"node": "Player", "observe": "is_on_floor()"}
+        turn = {"input": ["jump", "move_right"], "frames": 4}
+        trace = {"scene": TRACE["scene"], "steps": [read, turn, read, {"call": "reset"}, read]}
+        self.assertTrue(planned_interaction(trace))
+        for miss in ([{"wait": 4}, read], [{"action": "jump", "pressed": True}, read],
+                     [{"action": "jump", "pressed": False}, {"wait": 4}, read],
+                     [turn, {"call": "reset"}, read]):
+            self.assertFalse(planned_interaction({**trace, "steps": miss}))
+        for invalid in ({**turn, "frames": True}, {**turn, "frames": 241}, {**turn, "input": ["jump", "jump"]}):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "input step"):
+                _spec({**trace, "steps": [invalid, read]})
+        rows = [{"step": step, "node": "Player", "property": "is_on_floor()", "physics_tick": tick, "value": False}
+                for step, tick in ((0, 0), (2, 4), (4, 4))]
+        event = {"step": 1, "actions": turn["input"], "physics_tick": 0}
+        payload = {"observations": rows, "input_events": [event]}
+        self.assertEqual(interaction_samples(trace, json.dumps(payload)), {1})
+        for events in ([], [{**event, "step": 0}], [{**event, "actions": ["jump"]}],
+                       [{**event, "physics_tick": 4}]):
+            self.assertFalse(interaction_samples(trace, json.dumps({**payload, "input_events": events})))
 
     def test_grouped_partial_read_does_not_turn_a_missing_value_into_null(self):
         trace = {"scene": TRACE["scene"], "allow_partial": True, "steps": [
@@ -220,10 +241,17 @@ class GodotTests(unittest.TestCase):
             with (project / "world.gd").open("a", encoding="utf-8") as script:
                 script.write('\n\nfunc snapshot(position: Vector3) -> Dictionary:\n\treturn {"position": position, '
                              '"nodes": [get_node("door_c")], "on_floor": true}\n')
+                script.write('\n\nfunc _physics_process(_delta: float) -> void:\n'
+                             '\t$Walker2D.move_and_slide()\n\t$Walker3D.move_and_slide()\n')
+            with (project / "world.tscn").open("a", encoding="utf-8") as scene:
+                scene.write('\n[node name="Walker2D" type="CharacterBody2D" parent="."]\n'
+                            '\n[node name="Walker3D" type="CharacterBody3D" parent="."]\n')
             trace = {**TRACE, "steps": [*TRACE["steps"][:3],
                      {"observe": ["./door_c:is_open", "./door_c:opens_on_use", ".:player_has_key"]},
                      {"call": "snapshot", "args": [{"vector3": [2.5, 0, 0]}],
-                      "capture": ["/position/x", "/nodes/0", "/on_floor"]}]}
+                      "capture": ["/position/x", "/nodes/0", "/on_floor"]},
+                     {"observe": ["Walker2D:is_on_floor()", "Walker2D:get_platform_velocity().x",
+                                  "Walker3D:is_on_floor()", "Walker3D:get_platform_velocity().z"]}]}
             spec = root / "spec.json"
             spec.write_text(_spec(trace)[1], encoding="utf-8")
             cmd = [os.environ["GAMEPLAY_TEST_GODOT"], "--headless", "--fixed-fps", "60", "--path", str(project),
@@ -234,10 +262,11 @@ class GodotTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
             report = next(line for line in result.stdout.splitlines() if line.startswith(MARKER))
             observations = samples(trace, report[len(MARKER):])
-            self.assertEqual([o["value"] for o in observations], [False, False, True, 2.5, "door_c", True])
+            self.assertEqual([o["value"] for o in observations], [False, False, True, 2.5, "door_c", True,
+                                                                 False, 0.0, False, 0.0])
             self.assertEqual([o["node"] for o in observations[:3]], ["door_c", "door_c", "."])
             self.assertEqual(len({coordinate(o) for o in observations[:3]}), 1)
-            self.assertEqual(observations[-2]["node_reference"], "door_c")
+            self.assertEqual(observations[4]["node_reference"], "door_c")
             runtime = json.loads(report[len(MARKER):])
             self.assertIn("ui_accept", runtime["input_actions"])
             self.assertIn("snapshot", runtime["scene_methods"]["."])

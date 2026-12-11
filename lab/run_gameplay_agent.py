@@ -24,6 +24,7 @@ from gameplay_agent.ownership import Ownership
 from gameplay_agent.project import describe_changes, prepare_project
 from gameplay_agent.providers import concise_provider, create_provider, ProviderError
 from gameplay_agent.replay import observed_after_step
+from gameplay_agent.replay_review import InteractionReplay
 from gameplay_agent.workspace import Workspace
 from calibrate import digest, save_json
 
@@ -91,7 +92,7 @@ def parser(*, project_only=False):
     p.add_argument("--no-review", action="store_true")
     p.add_argument("--probe-policy", default="adaptive", help="adaptive, fixed, off or a registered plugin policy")
     p.add_argument("--reflection-policy", default="evidence",
-                   help="evidence, replay-review, linear (v0.1 repair loop) or a registered reflection policy")
+                   help="evidence, replay-review, interaction-review, linear or a registered reflection policy")
     p.add_argument("--no-evidence-graph", action="store_true", help="Disable evidence indexing and retrieval")
     p.add_argument("--graph-exclude-source", action="append", default=[],
                    help="Leave one evidence source out of the graph while keeping its tool enabled")
@@ -128,11 +129,12 @@ def assemble(args, run):
         from gameplay_agent.unreal import UnrealReplay
         UnrealReplay(args.ue_root.resolve(), run).register(modules)
     if args.godot_image or args.godot_bin:
-        from gameplay_agent.godot import DESCRIPTION, GodotReplay
+        from gameplay_agent.godot import DESCRIPTION, GodotReplay, interaction_samples, planned_interaction
         replay = GodotReplay(args.godot_image, binary=args.godot_bin)
         modules.tools["godot_replay"] = Tool(
             DESCRIPTION, False, replay.run, native=True, requires_engine=replay.requires_engine,
-            replay_observed=observed_after_step)
+            replay_observed=observed_after_step,
+            interaction=InteractionReplay(planned_interaction, interaction_samples, replay.input_context, engine="godot"))
         modules.replay_tools.add("godot_replay")
     for path in args.plugin:
         spec = importlib.util.spec_from_file_location("gameplay_ext_" + digest(path)[:16], path)

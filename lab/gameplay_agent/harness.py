@@ -310,6 +310,14 @@ class Harness:
                     if readback is not None:
                         self.baseline_readbacks[readback.event] = readback
                         feedback["replay_readback"] = readback.summary()
+                    elif self.interactions.get(spec["tool"]) is not None:
+                        try:
+                            decoded = json.loads(output)
+                        except ValueError:
+                            decoded = None
+                        if isinstance(decoded, dict) and decoded.get("discovery_only") is True:
+                            feedback["replay_guidance"] = ("The engine returned scene discovery with unavailable readings. "
+                                                           "Use its exact node paths and setup signatures for the next replay.")
                 elif len(encode(spec)) <= 2500:
                     self.baseline_replay_failure = {"observation_id": self.observation_id, **spec,
                                                     "error": output[:700]}
@@ -381,6 +389,11 @@ class Harness:
                     counts = f" ({reasoned} reasoning tokens)" if type(reasoned) is int else ""
                     raise ValueError(f"Model reached its response limit before emitting JSON{counts}.")
                 action, recovered = decode_action(reply.text)
+                if (not report_only and len(replay_gate) == 1
+                        and action.keys() == {"replay"} and isinstance(action["replay"], dict)):
+                    action = {"tool": next(iter(replay_gate)), "args": action["replay"]}
+                    assistant_text = encode(action)
+                    self.log("replay_action_recovered", stage=name, call=self.calls, tool=action["tool"])
                 report = report_body(action, name)
                 if isinstance(report, dict):
                     if name == "diagnose":
@@ -450,8 +463,8 @@ class Harness:
                         if calibrated is None:
                             raise ValueError("This turn needs gameplay input, a physics wait and an outcome observation.")
                     if calibrated is not None:
-                        calibration_used = True
                         feedback = result({"tool": action_tool, "args": calibrated}, False, calibration=True)
+                        calibration_used = feedback["ok"]
                         feedback["calibration_request"] = calibrated
                         feedback["replay_guidance"] = ("This short calibration measured scene controls and actors. "
                                                        "Use a fresh replay of the reported interaction for a target check.")
@@ -657,11 +670,27 @@ class Harness:
         if (not self.reflection_policy.audit_progression or "progression" not in self.modules.roles
                 or not references or allowance < 2):
             return None
+        input_context = plan.get("reproduction", {}).get("input_context", {})
+        scene_candidates = {}
+        for tool, adapter in self.interactions.items():
+            if adapter.related_scenes is None or tool not in input_context:
+                continue
+            scoped = {row["location"]["scene"] for row in self.diagnostic_observations if row["tool"] == tool
+                      and isinstance(row["location"].get("scene"), str)}
+            failure = self.baseline_replay_failure
+            if failure and failure["tool"] == tool:
+                failed_scene = failure["args"].get("scene")
+                if isinstance(failed_scene, str):
+                    scoped.add(failed_scene)
+            if scoped:
+                scene_candidates[tool] = {"observed_scope": sorted(scoped),
+                                          "related_unmeasured": adapter.related_scenes(input_context[tool], scoped)}
         start = self.observation_id
         report = self.stage("progression", {
             "public_progression": references,
             "initial_diagnosis": plan.get("summary"),
             "local_reproduction": plan.get("reproduction", {}),
+            "scene_candidates": scene_candidates,
         }, allowance, allow_incomplete=True)
         observations = [row for row in self.diagnostic_observations if row["observation_id"] > start]
         measured = {row["observation_id"] for row in observations}
@@ -672,7 +701,8 @@ class Harness:
                     for row in findings[:8] if isinstance(row, dict)
                     and type(row.get("observation_id")) is int and row["observation_id"] in measured
                     and isinstance(row.get("summary"), str)]
-        audit = {"public_progression": references, "observations": observations, "findings": accepted}
+        audit = {"public_progression": references, "scene_candidates": scene_candidates,
+                 "observations": observations, "findings": accepted}
         if report and isinstance(report.get("summary"), str):
             audit["summary"] = report["summary"][:1600]
         self.log("progression_audit", **audit)

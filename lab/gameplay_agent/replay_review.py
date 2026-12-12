@@ -18,6 +18,7 @@ class InteractionReplay:
     context: Callable | None = None
     engine: str | None = None
     calibrate: Callable | None = None
+    related_scenes: Callable | None = None
 
 
 @dataclass(frozen=True)

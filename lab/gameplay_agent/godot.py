@@ -368,6 +368,18 @@ class GodotReplay:
         return {"project": relative, "main_scene": main_scene, "scenes": list(islice(scenes, 32)),
                 "declared_input_actions": actions[:32]}
 
+    @staticmethod
+    def related_scenes(context, observed):
+        """Find authored siblings of a named, numbered scene using visible paths."""
+        def family(uri):
+            path = PurePosixPath(uri.removeprefix("res://"))
+            match = re.fullmatch(r"(.*[^0-9])[0-9]+", path.stem)
+            return (path.parent, match[1]) if match else None
+
+        families = {key for uri in observed if (key := family(uri)) is not None}
+        names = context.get("scenes", ())
+        return [uri for uri in names if uri not in observed and family(uri) in families][:6]
+
     def run(self, workspace, args: dict, timeout: float) -> str:
         relative, wire = _spec(args)
         folder = args.get("project", ".")
@@ -436,6 +448,10 @@ class GodotReplay:
                     result["resolved_scene"] = resolved_scene
                 if args.get("allow_partial") and not any("value" in row for row in result["observations"]):
                     first = next((row.get("error") for row in result["observations"] if row.get("error")), None)
-                    raise ValueError("Godot replay produced no observations." + (f" {first}" if first else ""))
+                    # An unavailable property or node must not erase the live scene
+                    # context that can ground the next action.
+                    if not args.get("sample_bodies") or not result.get("scene_landmarks"):
+                        raise ValueError("Godot replay produced no observations." + (f" {first}" if first else ""))
+                    result["discovery_only"] = True
                 return json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         raise ValueError("Godot exited without a replay result.")

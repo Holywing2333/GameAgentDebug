@@ -60,6 +60,8 @@ ROLES = {
     "progression": Role(
         "Audit the later transitions required by the public gameplay contract on the untouched project. "
         "Use the local diagnosis as context, then inspect a later required interaction or ending independently. "
+        "When scene_candidates lists related_unmeasured scenes, start with the scene matching the next "
+        "authored transition. "
         "Prefer a small engine observation at its exact scene and actor. If the relevant input is unavailable, "
         "trace the authored prerequisite and explain the missing measurement. Identify the earliest break in the "
         "remaining progression and distinguish measured evidence from suspicions. "

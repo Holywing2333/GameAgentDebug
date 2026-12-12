@@ -181,7 +181,8 @@ class ReflectionTests(unittest.TestCase):
             )
             step = action("play_scene", scene="res://room.tscn",
                           steps=[{"input": ["use"], "frames": 2}, {"observe": "opened"}])
-            turns = [report(hypotheses=["rule"], probes=[], checks=[]), step,
+            read = action("read", path="rules.txt")
+            turns = [report(hypotheses=["rule"], probes=[], checks=[]), read, {"replay": step["args"]},
                      report(summary="Observed one interaction", checks=[]),
                      action("edit", path="rules.txt", old="closed", new="open"), report(summary="Edit saved"),
                      report(summary="Reviewed", revise=False)]
@@ -199,6 +200,8 @@ class ReflectionTests(unittest.TestCase):
                              ("opened", False, True, True))
             review, _ = json.JSONDecoder().raw_decode(requests[-1]["messages"][1]["content"])
             self.assertEqual(review["handoff"]["exploratory_comparison"], pair)
+            log = (root / "run/events.jsonl").read_text(encoding="utf-8")
+            self.assertIn("replay_action_recovered", log)
 
     def test_progression_role_hands_off_only_its_read_observations(self):
         with TemporaryDirectory() as tmp:

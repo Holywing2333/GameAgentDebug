@@ -263,6 +263,30 @@ class GodotTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r"^Godot replay failed: Missing node: x\. Matching scene paths: Devices/X$"):
                 GodotReplay("godot:local").run(SimpleNamespace(root=FIXTURE), TRACE, 3)
 
+    def test_failed_property_discovery_preserves_native_landmarks(self):
+        origin = {"node": "Actor/Missing", "observe": "position.x"}
+        trace = {**TRACE, "steps": [{"observe": {"node": origin["node"], "observe": ["position.x"]}}],
+                 "allow_partial": True, "sample_bodies": True}
+        self.assertEqual(json.loads(_spec(trace)[1])["steps"], [{"node": origin["node"], "observe": ["position.x"]}])
+        returned = {"observations": [{"step": 0, "node": origin["node"], "property": "position.x",
+                                     "physics_tick": 0, "error": "Missing node"}],
+                    "scene_landmarks": [{"node": "Actor", "class": "CharacterBody3D", "world_position": [0, 0, 0]}]}
+        log = MARKER + json.dumps(returned).encode()
+        with patch("gameplay_agent.godot._run_bounded", return_value=(0, log, False)):
+            replay = GodotReplay("godot:local")
+            output = json.loads(replay.run(Workspace(FIXTURE), trace, 3))
+            self.assertTrue(output["discovery_only"])
+            self.assertEqual(output["scene_landmarks"], returned["scene_landmarks"])
+            with self.assertRaisesRegex(ValueError, "produced no observations"):
+                replay.run(Workspace(FIXTURE), {**trace, "sample_bodies": False}, 3)
+
+    def test_related_unmeasured_scenes_use_actual_asset_family(self):
+        prior = "res://levels/tower_08.tscn"
+        siblings = ["res://levels/tower_09.tscn", "res://levels/tower_11.tscn"]
+        available = [prior, *siblings, "res://levels/tutorial_09.tscn", "res://extras/tower_12.tscn"]
+        self.assertEqual(GodotReplay.related_scenes({"scenes": available}, {prior}), siblings)
+        self.assertEqual(GodotReplay.related_scenes({"scenes": available}, {"res://unrelated.tscn"}), [])
+
     def test_replay_resolves_single_nested_project_for_asset_evidence(self):
         output = MARKER + b'{"observations":[]}\n'
         with tempfile.TemporaryDirectory() as temp:

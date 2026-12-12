@@ -32,9 +32,10 @@ def _normalize_observe(step):
         step = {field: value for field, value in step.items() if field != "action"}
     observe = step.get("observe")
     if isinstance(observe, dict):
-        if step.keys() != {"observe"} or observe.keys() - {"node", "props"}:
+        names = observe.keys() & {"observe", "props"}
+        if step.keys() != {"observe"} or len(names) != 1 or observe.keys() - {"node", *names}:
             raise ValueError("Grouped observation objects accept props and an optional node.")
-        step = {"observe": observe.get("props")}
+        step = {"observe": observe[next(iter(names))]}
         if "node" in observe:
             step["node"] = observe["node"]
         observe = step["observe"]

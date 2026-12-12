@@ -137,7 +137,7 @@ def assemble(args, run):
             replay_observed=observed_after_step,
             interaction=InteractionReplay(planned_interaction, interaction_samples, replay.input_context,
                                           engine="godot", calibrate=calibrate_interaction,
-                                          related_scenes=replay.related_scenes))
+                                          related_scenes=replay.related_scenes, discover_scene=replay.discover_scene))
         modules.replay_tools.add("godot_replay")
     for path in args.plugin:
         spec = importlib.util.spec_from_file_location("gameplay_ext_" + digest(path)[:16], path)

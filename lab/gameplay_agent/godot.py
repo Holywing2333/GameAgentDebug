@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import json
 import os
 import re
@@ -379,6 +380,22 @@ class GodotReplay:
         families = {key for uri in observed if (key := family(uri)) is not None}
         names = context.get("scenes", ())
         return [uri for uri in names if uri not in observed and family(uri) in families][:6]
+
+    @staticmethod
+    def discover_scene(context, references):
+        """Build a passive native request when public observations identify one scene."""
+        project = context.get("project")
+        if project is None:
+            return None
+        scenes = {str(PurePosixPath(project) / uri.removeprefix("res://")): uri
+                  for uri in context.get("scenes", ())}
+        known = set(scenes.values())
+        paths = [scenes.get(path, path) for path in references]
+        ranking = Counter(path for path in paths if path in known).most_common(2)
+        if not ranking or (len(ranking) == 2 and ranking[0][1] == ranking[1][1]):
+            return None
+        return {"project": project, "scene": ranking[0][0], "sample_bodies": True,
+                "allow_partial": True, "steps": [{"wait": 2}, {"observe": "name"}]}
 
     def run(self, workspace, args: dict, timeout: float) -> str:
         relative, wire = _spec(args)

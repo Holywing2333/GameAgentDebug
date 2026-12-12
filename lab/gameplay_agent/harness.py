@@ -576,6 +576,26 @@ class Harness:
         self.guard_results = measure_guards(self.guards.values(), outputs, observe)
         return rows
 
+    def _discover_scene(self, tool, adapter, context, references):
+        limit = self.limits.native_calls
+        # Reserve calls for a failing interaction, a control, and the saved candidate.
+        if adapter.discover_scene is None or (limit is not None and limit - self.native_calls <= 3):
+            return None
+        args = adapter.discover_scene(context, references)
+        if args is None:
+            return None
+        spec = {"tool": tool, "args": args}
+        ok, output = self.observe(spec, operation_timeout=self.remaining() / 2)
+        if not ok:
+            return None
+        readback = replay_review.Readback.from_result(self.observation_id, spec, output, interaction=adapter,
+                                                     calibration=True)
+        if readback is None:
+            return None
+        self.baseline_readbacks[readback.event] = readback
+        self.log("scene_discovery", observation_id=readback.event, tool=tool, scene=args.get("scene"))
+        return {"request": spec, "discovery": readback.summary()}
+
     def _reproduce(self, plan, before):
         """Offer a bounded pre-write retry when the baseline lacks a failing replay target."""
         replay = (self.modules.replay_tools & self.modules.tools.keys()) - self.modules.disabled
@@ -615,6 +635,16 @@ class Harness:
                         except (ValueError, OSError) as error:
                             context["input_context"][tool] = {"error": str(error)}
                 self.log("input_context", tools=context["input_context"])
+                references = [row["location"][key] for row in self.diagnostic_observations for key in ("path", "scene")
+                              if isinstance(row["location"].get(key), str)]
+                discoveries = []
+                for tool, adapter in self.interactions.items():
+                    if tool in context["input_context"]:
+                        discovery = self._discover_scene(tool, adapter, context["input_context"][tool], references)
+                        if discovery is not None:
+                            discoveries.append(discovery)
+                if discoveries:
+                    context["scene_discovery"] = discoveries
             if self.baseline_replay_failure is not None:
                 context["baseline_replay_failure"] = self.baseline_replay_failure
             retry = self.stage("reproduce", context, allowance, allow_incomplete=True, reserve_replay=replay)
@@ -672,28 +702,38 @@ class Harness:
             return None
         input_context = plan.get("reproduction", {}).get("input_context", {})
         scene_candidates = {}
+        discovered = []
         for tool, adapter in self.interactions.items():
             if adapter.related_scenes is None or tool not in input_context:
                 continue
             scoped = {row["location"]["scene"] for row in self.diagnostic_observations if row["tool"] == tool
                       and isinstance(row["location"].get("scene"), str)}
+            scoped.update(row.spec["args"]["scene"] for row in self.baseline_readbacks.values()
+                          if row.spec["tool"] == tool and isinstance(row.spec["args"].get("scene"), str))
             failure = self.baseline_replay_failure
             if failure and failure["tool"] == tool:
                 failed_scene = failure["args"].get("scene")
                 if isinstance(failed_scene, str):
                     scoped.add(failed_scene)
             if scoped:
-                scene_candidates[tool] = {"observed_scope": sorted(scoped),
-                                          "related_unmeasured": adapter.related_scenes(input_context[tool], scoped)}
+                related = adapter.related_scenes(input_context[tool], scoped)
+                scene_candidates[tool] = {"observed_scope": sorted(scoped), "related_unmeasured": related}
+                for scene in related[:2]:
+                    discovery = self._discover_scene(tool, adapter, input_context[tool], [scene])
+                    if discovery is not None:
+                        discovered.append(discovery)
         start = self.observation_id
         report = self.stage("progression", {
             "public_progression": references,
             "initial_diagnosis": plan.get("summary"),
             "local_reproduction": plan.get("reproduction", {}),
             "scene_candidates": scene_candidates,
+            "scene_discovery": discovered,
         }, allowance, allow_incomplete=True)
         observations = [row for row in self.diagnostic_observations if row["observation_id"] > start]
-        measured = {row["observation_id"] for row in observations}
+        measured = {row["observation_id"] for row in observations} | {
+            scene["discovery"]["observation_id"] for scene in discovered
+        }
         findings = report.get("findings", []) if report else []
         if not isinstance(findings, list):
             findings = []
@@ -702,7 +742,7 @@ class Harness:
                     and type(row.get("observation_id")) is int and row["observation_id"] in measured
                     and isinstance(row.get("summary"), str)]
         audit = {"public_progression": references, "scene_candidates": scene_candidates,
-                 "observations": observations, "findings": accepted}
+                 "scene_discovery": discovered, "observations": observations, "findings": accepted}
         if report and isinstance(report.get("summary"), str):
             audit["summary"] = report["summary"][:1600]
         self.log("progression_audit", **audit)

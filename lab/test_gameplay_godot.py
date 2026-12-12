@@ -287,6 +287,18 @@ class GodotTests(unittest.TestCase):
         self.assertEqual(GodotReplay.related_scenes({"scenes": available}, {prior}), siblings)
         self.assertEqual(GodotReplay.related_scenes({"scenes": available}, {"res://unrelated.tscn"}), [])
 
+    def test_discovery_selects_only_a_scene_supported_by_observed_paths(self):
+        local = "res://maps/courtyard.tscn"
+        other = "res://maps/basement.tscn"
+        context = {"project": "game", "scenes": [local, other]}
+        references = ["game/maps/courtyard.tscn", "game/notes.md"]
+        request = GodotReplay.discover_scene(context, references)
+        self.assertEqual(request["scene"], local)
+        self.assertTrue(request["sample_bodies"])
+        self.assertEqual(_spec(request)[0], "maps/courtyard.tscn")
+        self.assertIsNone(GodotReplay.discover_scene(context, [local, other]))
+        self.assertIsNone(GodotReplay.discover_scene(context, ["game/maps/missing.tscn"]))
+
     def test_replay_resolves_single_nested_project_for_asset_evidence(self):
         output = MARKER + b'{"observations":[]}\n'
         with tempfile.TemporaryDirectory() as temp:

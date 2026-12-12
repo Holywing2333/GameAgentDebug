@@ -33,6 +33,8 @@ ROLES = {
         "expect/predictions. Prefer a failing target and an initially passing neighboring instance or route. "
         "When an engine replay is available, reproduce a small part of the failing input and outcome early. "
         "For timing or movement symptoms sample before the trigger and through the reported transition. "
+        "Sample an authored cycle before classifying a device as stalled. For a spatial trigger, inspect the "
+        "actual collision and support near the approach as well as the trigger coordinates. "
         "Observe the interaction with the affected object, for instance contact, attachment, reversal or delivery. "
         "Use public script getters when they expose the outcome. Treat motion of a device by itself as partial evidence. "
         "Check the affected instance and any relevant override before attributing its behavior to a shared default. "

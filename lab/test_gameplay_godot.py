@@ -24,6 +24,31 @@ TRACE = {"scene": "res://world.tscn", "steps": [
 
 
 class GodotTests(unittest.TestCase):
+    def test_watch_expands_without_losing_the_actual_input_phase(self):
+        trace = {**TRACE, "steps": [
+            {"input": ["walk"], "frames": 2},
+            {"watch": {"node": "Actor", "observe": "position.x", "every": 3, "count": 3}},
+        ]}
+        wire = json.loads(_spec(trace)[1])
+        self.assertEqual([s.get("wait") for s in wire["steps"] if "wait" in s], [3, 3])
+        rows = [{"step": index, "node": "Actor", "property": "position.x", "value": 1.0 + i,
+                 "physics_tick": 2 + 3 * i} for i, index in enumerate((1, 3, 5))]
+        output = json.dumps({"observations": rows, "input_events": [{"step": 0, "actions": ["walk"], "physics_tick": 0}]})
+        self.assertTrue(planned_interaction(trace))
+        self.assertEqual(interaction_samples(trace, output), {0, 1, 2})
+        self.assertEqual([row["phase"] for row in samples(trace, output)], [0, 2, 4])
+        with self.assertRaisesRegex(ValueError, "expanded replay"):
+            _spec({**trace, "steps": [trace["steps"][1]] * 13})
+
+    def test_ray_validates_dimensions_and_collision_mask_before_use(self):
+        ray = {"origin": "Actors/Trigger", "delta": [0, -4, 0], "measure": "hit", "mask": 1}
+        trace = {**TRACE, "steps": [{"ray": ray}]}
+        self.assertEqual(json.loads(_spec(trace)[1])["steps"], trace["steps"])
+        for invalid in ({"origin": "/root/Trigger"}, {"delta": [0, 0, 0]},
+                        {"offset": [0, 1]}, {"mask": True}, {"measure": "raw"}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                _spec({**trace, "steps": [{"ray": {**ray, **invalid}}]})
+
     def test_validate_trace(self):
         for bad in ({"wait": 0}, {"observe": "x", "node": "../owner"}, {"call": "x", "args": [{}]},
                     {"action": "jump", "pressed": "true"}, {"observe": "x", "extra": 1}):
@@ -284,20 +309,38 @@ class GodotTests(unittest.TestCase):
                              '"nodes": [get_node("door_c")], "on_floor": true}\n')
                 script.write('\n\nfunc _physics_process(_delta: float) -> void:\n'
                              '\t$Walker2D.move_and_slide()\n\t$Walker3D.move_and_slide()\n')
-            with (project / "world.tscn").open("a", encoding="utf-8") as scene:
+            scene_path = project / "world.tscn"
+            scene_text = scene_path.read_text(encoding="utf-8").replace("load_steps=3", "load_steps=5")
+            scene_text = scene_text.replace('[node name="World"',
+                                           '[sub_resource type="BoxShape3D" id="RayBox3D"]\nsize = Vector3(4, 1, 4)\n\n'
+                                           '[sub_resource type="RectangleShape2D" id="RayBox2D"]\nsize = Vector2(20, 4)\n\n'
+                                           '[node name="World"')
+            scene_path.write_text(scene_text, encoding="utf-8")
+            with scene_path.open("a", encoding="utf-8") as scene:
                 scene.write('\n[node name="Walker2D" type="CharacterBody2D" parent="."]\n'
                             '\n[node name="Walker3D" type="CharacterBody3D" parent="."]\n'
                             '\n[node name="Landmark" type="Node3D" parent="."]\n'
                             'transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 1.5, 0, 0)\n'
                             '\n[node name="Mechanisms" type="Node3D" parent="."]\n'
                             '\n[node name="hinged_panel_3" type="Node3D" parent="Mechanisms"]\n'
-                            '\n[node name="HingedPanel7" type="Node3D" parent="Mechanisms"]\n')
+                            '\n[node name="HingedPanel7" type="Node3D" parent="Mechanisms"]\n'
+                            '\n[node name="Ground3D" type="StaticBody3D" parent="."]\n'
+                            'position = Vector3(0, -0.5, 0)\n'
+                            '\n[node name="Shape" type="CollisionShape3D" parent="Ground3D"]\n'
+                            'shape = SubResource("RayBox3D")\n'
+                            '\n[node name="Ground2D" type="StaticBody2D" parent="."]\n'
+                            '\n[node name="Shape" type="CollisionShape2D" parent="Ground2D"]\n'
+                            'shape = SubResource("RayBox2D")\n'
+                            '\n[node name="Point2D" type="Node2D" parent="."]\nposition = Vector2(0, -10)\n')
             trace = {**TRACE, "steps": [*TRACE["steps"][:3],
                      {"observe": ["./door_c:is_open", "./door_c:opens_on_use", ".:player_has_key"]},
                      {"call": "snapshot", "args": [{"position_of": "Landmark", "offset": [1, 0, 0]}],
                       "capture": ["/position/x", "/nodes/0", "/on_floor"]},
                      {"observe": ["Walker2D:is_on_floor()", "Walker2D:get_platform_velocity().x",
-                                  "Walker3D:is_on_floor()", "Walker3D:get_platform_velocity().z"]}]}
+                                  "Walker3D:is_on_floor()", "Walker3D:get_platform_velocity().z"]},
+                     {"ray": {"origin": "Landmark", "offset": [0, 2, 0], "delta": [0, -4, 0]}},
+                     {"ray": {"origin": "Point2D", "delta": [0, 20], "measure": "hit"}},
+                     {"ray": {"origin": "Point2D", "delta": [0, 20], "measure": "hit", "mask": 2}}]}
             spec = root / "spec.json"
             spec.write_text(_spec(trace)[1], encoding="utf-8")
             cmd = [os.environ["GAMEPLAY_TEST_GODOT"], "--headless", "--fixed-fps", "60", "--path", str(project),
@@ -309,7 +352,11 @@ class GodotTests(unittest.TestCase):
             report = next(line for line in result.stdout.splitlines() if line.startswith(MARKER))
             observations = samples(trace, report[len(MARKER):])
             self.assertEqual([o["value"] for o in observations], [False, False, True, 2.5, "door_c", True,
-                                                                 False, 0.0, False, 0.0])
+                                                                 False, 0.0, False, 0.0, 2.0, True, False])
+            self.assertEqual(observations[-3]["hit_node"], "Ground3D")
+            self.assertEqual(observations[-2]["hit_node"], "Ground2D")
+            self.assertEqual(observations[-2]["distance"], 8.0)
+            self.assertIsNone(observations[-1]["distance"])
             self.assertEqual([o["node"] for o in observations[:3]], ["door_c", "door_c", "."])
             self.assertEqual(len({coordinate(o) for o in observations[:3]}), 1)
             self.assertEqual(observations[4]["node_reference"], "door_c")

@@ -79,6 +79,29 @@ def normalize_step(step):
     return step
 
 
+def normalize_steps(steps):
+    """Expand bounded periodic reads into the ordinary replay steps."""
+    expanded = []
+    for step in steps:
+        if not isinstance(step, dict):
+            raise ValueError("Each step is an object.")
+        if "watch" not in step:
+            expanded.append(normalize_step(step))
+            continue
+        watch = step["watch"]
+        if (set(step) != {"watch"} or not isinstance(watch, dict)
+                or watch.keys() - {"node", "observe", "every", "count"}
+                or "observe" not in watch or type(watch.get("every")) is not int
+                or not 1 <= watch["every"] <= 240 or type(watch.get("count")) is not int
+                or not 2 <= watch["count"] <= 16):
+            raise ValueError("watch needs observe, every (1-240 frames), count (2-16), and an optional node.")
+        observed = normalize_step({k: v for k, v in watch.items() if k in {"node", "observe"}})
+        expanded.append(observed)
+        for _ in range(watch["count"] - 1):
+            expanded.extend(({"wait": watch["every"]}, observed))
+    return expanded
+
+
 def scene_path(args, output):
     """Resolve the workspace-relative scene used by a native replay."""
     scene = args["scene"]
@@ -95,8 +118,7 @@ def samples(args, output):
     expected = []
     phase = -1
     conditional_phases = set()
-    for index, raw_step in enumerate(args["steps"]):
-        step = normalize_step(raw_step)
+    for index, step in enumerate(normalize_steps(args["steps"])):
         node = step.get("node", ".")
         if "observe" in step:
             expected.extend((index, phase, owner, prop) for owner, prop in observation_members(step))
@@ -106,6 +128,8 @@ def samples(args, output):
             phase = index
             expected.extend((index, phase, node, f"{step['call']}(){pointer}")
                             for pointer in step.get("capture", ()))
+            if "ray" in step:
+                expected.append((index, phase, step["ray"]["origin"], "ray_" + step["ray"].get("measure", "distance")))
             if "until" in step:
                 condition = step["until"]
                 conditional_phases.add(index)
@@ -124,6 +148,10 @@ def samples(args, output):
         if reference is not None and (not isinstance(reference, str) or reference != row.get("value")
                                       or not reference or reference.startswith("/") or ".." in reference.split("/")):
             raise ValueError("Replay references must name a node within the observed scene")
+        hit = row.get("hit_node")
+        if hit is not None and (prop not in ("ray_distance", "ray_hit") or not isinstance(hit, str) or not hit
+                                or hit.startswith("/") or ".." in hit.split("/")):
+            raise ValueError("A ray hit must reference a node within the observed scene")
         reading = {**row, "phase": phase, "physics_tick": tick}
         reading.pop("checkpoint", None)
         if phase in conditional_phases:

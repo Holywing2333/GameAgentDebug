@@ -52,7 +52,7 @@ def decode_action(content):
         elif (suffix != "}" or not isinstance(action, dict) or not isinstance(action.get("report"), dict)
               or {"tool", "args"}.intersection(action)):
             raise ValueError(f"Invalid JSON: {error.msg} at character {error.pos}.") from None
-        # The harness validates the entire recovered batch as built-in read-only actions.
+        # The harness validates the entire recovered batch against its read-only tools.
         recovered = True
     if not isinstance(action, dict):
         raise ValueError("Expected a JSON object")

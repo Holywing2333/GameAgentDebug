@@ -6,7 +6,7 @@ import json
 import re
 from typing import Callable
 
-from .replay import normalize_step, samples, scene_path
+from .replay import normalize_steps, samples, scene_path
 
 
 @dataclass(frozen=True)
@@ -38,8 +38,7 @@ def replay(workspace, args, output, batch):
     batch.depends_on.add(scene)
     actions = {}
     last = None
-    for index, raw_step in enumerate(args["steps"]):
-        step = normalize_step(raw_step)
+    for index, step in enumerate(normalize_steps(args["steps"])):
         if "call" in step or "action" in step or "input" in step:
             label = " + ".join(step["input"]) if "input" in step else step.get("call", step.get("action"))
             current = batch.node("action", [batch.event, index], label, step=index, object=step.get("node", "."),
@@ -64,6 +63,9 @@ def replay(workspace, args, output, batch):
         if reference is not None:
             other = batch.node("instance", [scene, reference], reference, path=scene, object=reference)
             batch.link(reading, "references_instance", other, cost=2)
+        if (hit := row.get("hit_node")) is not None:
+            collider = batch.node("instance", [scene, hit], hit, path=scene, object=hit)
+            batch.link(reading, "collision_hit", collider, cost=2)
         action = actions.get(row["step"])
         if action is not None:
             batch.link(reading, "returned_by", action)

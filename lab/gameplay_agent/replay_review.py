@@ -51,7 +51,7 @@ class Readback:
             if self.input_samples:
                 fired = sorted(self.input_samples)
                 indices = sorted(set(indices[:2] + fired[:3] + fired[-3:]))
-        fields = ("step", "physics_tick", "node", "property", "value")
+        fields = ("step", "physics_tick", "node", "property", "value", "distance", "hit_node")
         output = json.loads(self.output)
         context = {key: output[key] for key in ("input_actions", "scene_methods", "body_motion") if key in output}
         summary = {"observation_id": self.event, "tool": self.spec["tool"], **context, "samples": [
@@ -83,14 +83,19 @@ def compare_inputs(before, after):
         initial, candidate = before.samples[index], after.samples[index]
         position = coordinate(initial)
         match = evidence.replay_match(candidate["value"], initial["value"])
+        is_ray = initial["property"] in ("ray_distance", "ray_hit")
+        if is_ray:
+            match = candidate["value"] == initial["value"] and candidate.get("hit_node") == initial.get("hit_node")
         if position is None or position != coordinate(candidate) or match is None:
             continue
         if ("node_reference" in initial) != ("node_reference" in candidate):
             continue  # Distinguish a node reference from an ordinary string.
-        rows.append({"sample": index, "step": initial["step"], "node": initial["node"],
-                     "property": initial["property"], "before": initial["value"], "after": candidate["value"],
-                     "before_tick": initial["physics_tick"], "after_tick": candidate["physics_tick"],
-                     "changed": not match})
+        pair = {"sample": index, "step": initial["step"], "node": initial["node"],
+                "property": initial["property"], "before": initial["value"], "after": candidate["value"],
+                "before_tick": initial["physics_tick"], "after_tick": candidate["physics_tick"], "changed": not match}
+        if is_ray:
+            pair.update(before_hit=initial.get("hit_node"), after_hit=candidate.get("hit_node"))
+        rows.append(pair)
     # Surface changed rows without dropping their schema or pointer.
     return sorted(rows, key=lambda entry: not entry["changed"])[:8]
 

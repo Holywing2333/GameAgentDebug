@@ -15,7 +15,7 @@ from itertools import islice
 from pathlib import Path, PurePosixPath
 
 from . import evidence
-from .replay import normalize_step, observation_members, samples
+from .replay import normalize_steps, observation_members, samples
 
 
 DESCRIPTION = (
@@ -28,6 +28,10 @@ DESCRIPTION = (
     'properties or numeric components such as global_position.x. For several properties on a node, '
     'use an array such as {"node":"Actor","observe":["position.x","position.y"]}. To read '
     'different actors in the same physics frame, use {"observe":["Player:position.x","Deck:position.x"]}. '
+    'Measure motion over a window with {"watch":{"node":"Deck","observe":"position.x","every":30,"count":6}}. '
+    'Query actual collision bodies during physics with {"ray":{"origin":"Trigger","offset":[0,0.25,0],'
+    '"delta":[0,-3,0],"mask":1}}. The ray reports distance or null for a miss, and the hit node path when available. '
+    'Add "measure":"hit" inside ray for a boolean check. '
     'Put wait in a separate step. Use {"input":["move_right","jump"],"frames":16} to press '
     'listed InputMap actions together, advance physics, and release them. On CharacterBody2D or '
     'CharacterBody3D, read is_on_floor() and get_platform_velocity().x through observe. '
@@ -97,6 +101,20 @@ def _validate_until(condition):
     _node(condition.get("node", "."))
 
 
+def _validate_ray(ray):
+    if (not isinstance(ray, dict) or ray.keys() - {"origin", "delta", "offset", "mask", "measure"}
+            or not any(_vector_components(ray.get("delta"), size) for size in (2, 3))
+            or not any(ray["delta"])):
+        raise ValueError("ray needs origin and a nonzero finite 2D or 3D delta.")
+    _node(ray.get("origin"))
+    if "offset" in ray and not _vector_components(ray["offset"], len(ray["delta"])):
+        raise ValueError("The ray offset and delta must have the same dimension.")
+    if "mask" in ray and (type(ray["mask"]) is not int or not 1 <= ray["mask"] <= 0xFFFFFFFF):
+        raise ValueError("The collision mask must be a nonzero unsigned 32-bit integer.")
+    if ray.get("measure", "distance") not in ("distance", "hit"):
+        raise ValueError("The ray measure must be distance or hit.")
+
+
 def _spec(args):
     scene = args.get("scene")
     if not isinstance(scene, str) or not scene.startswith("res://") or not scene.endswith((".tscn", ".scn")):
@@ -114,12 +132,10 @@ def _spec(args):
     if type(sample_bodies) is not bool:
         raise ValueError("sample_bodies must be a boolean.")
     frames = observations = 0
-    normalized = []
-    for raw_step in steps:
-        if not isinstance(raw_step, dict):
-            raise ValueError("Each step is an object.")
-        step = normalize_step(raw_step)
-        normalized.append(step)
+    normalized = normalize_steps(steps)
+    if len(normalized) > 64:
+        raise ValueError("The expanded replay exceeds 64 steps.")
+    for step in normalized:
         fields = set(step)
         if "until" in fields:
             fields.remove("until")
@@ -141,6 +157,10 @@ def _spec(args):
                     or len(set(actions)) != len(actions) or type(count) is not int or not 1 <= count <= 240):
                 raise ValueError("An input step requires 1-4 distinct action names and 1-240 frames.")
             frames += count
+        elif fields == {"ray"}:
+            _validate_ray(step["ray"])
+            frames += 1
+            observations += 1
         elif "call" in step or "observe" in step:
             field = "call" if "call" in step else "observe"
             allowed = {field, "node", "args", "capture"} if field == "call" else {field, "node"}
@@ -167,7 +187,7 @@ def _spec(args):
             elif field == "observe":
                 observations += len(members)
         else:
-            raise ValueError("Each step must specify call, action, input, wait or observe.")
+            raise ValueError("Each step must specify call, action, input, wait, observe, watch or ray.")
     if frames > 1200 or not 1 <= observations <= 64:
         raise ValueError("A replay needs 1-64 observations and may wait up to 1200 frames.")
     wire = json.dumps({"scene": scene, "steps": normalized, "allow_partial": allow_partial,
@@ -201,7 +221,7 @@ def planned_interaction(args):
             advanced = False
         elif pressed and "wait" in step:
             advanced = True
-        if advanced and ("observe" in step or "capture" in step or "until" in step):
+        if advanced and ("observe" in step or "capture" in step or "until" in step or "ray" in step):
             return True
     return False
 
@@ -209,7 +229,7 @@ def planned_interaction(args):
 def interaction_samples(args, output):
     """Identify measured rows after a validated InputMap press and a physics step."""
     try:
-        steps = [normalize_step(step) for step in args["steps"]]
+        steps = normalize_steps(args["steps"])
         readings = samples(args, output)
         expected = [(index, _presses(step)) for index, step in enumerate(steps) if _presses(step)]
         events = json.loads(output)["input_events"]

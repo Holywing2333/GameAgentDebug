@@ -226,6 +226,10 @@ class ProtocolTest(unittest.TestCase):
             project = root / "game"
             project.mkdir()
             (project / "doors.txt").write_text("door_A=closed\ndoor_B=open\n", encoding="utf-8")
+            (project / "room.tscn").write_text(
+                '[gd_scene format=3]\n[node name="Room" type="Node"]\nprocess_priority = 2\n',
+                encoding="utf-8",
+            )
             prompt = root / "bug.md"
             prompt.write_text("Open door A without closing door B.", encoding="utf-8")
             read = action("read", path="doors.txt")
@@ -234,7 +238,8 @@ class ProtocolTest(unittest.TestCase):
             ])
             unsafe_batch = json.dumps(read) + json.dumps(action("edit", path="doors.txt", old="door_B=open",
                                                                 new="door_B=closed"))
-            read_batch = json.dumps(read) + json.dumps(action("search", path="doors.txt", query="door_B"))
+            trace = action("trace_property", path="room.tscn", object=".", property="process_priority")
+            read_batch = json.dumps(read) + json.dumps(trace)
             turns = [plan, unsafe_batch, read_batch, read, {"revise": True, "report": "No persisted fix"},
                      action("edit", path="doors.txt", old="door_A=closed", new="door_A=open"),
                      report(summary="Door A restored"), report(revise=False)]
@@ -258,6 +263,9 @@ class ProtocolTest(unittest.TestCase):
             events = [json.loads(line) for line in (run / "events.jsonl").read_text(encoding="utf-8").splitlines()]
             self.assertTrue(any(r["kind"] == "stage_incomplete" and r["stage"] == "repair" for r in events))
             self.assertEqual([r["call"] for r in events if r["kind"] == "read_batch_recovered"], [3])
+            asset_read = next(r for r in events if r["kind"] == "tool_call" and r["tool"] == "trace_property")
+            self.assertTrue(asset_read["ok"])
+            self.assertEqual(json.loads(asset_read["output"])["declarations"][0]["value"], "2")
             self.assertEqual([r["args"]["new"] for r in events
                               if r["kind"] == "tool_call" and r["tool"] == "edit"], ["door_A=open"])
             handoff, _ = json.JSONDecoder().raw_decode(requests[5]["messages"][1]["content"])

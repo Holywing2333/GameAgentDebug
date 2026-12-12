@@ -8,6 +8,49 @@ const COMPONENTS := {
 }
 
 
+class PhysicsRay extends Node:
+	signal finished(reading: Dictionary)
+
+	var anchor: Node
+	var delta: Variant
+	var offset: Variant
+	var mask: int
+
+	func _physics_process(_delta: float) -> void:
+		set_physics_process(false)
+		finished.emit(_measure())
+		queue_free()
+
+	func _measure() -> Dictionary:
+		if not is_instance_valid(anchor) or not anchor.is_inside_tree():
+			return {"error": "Ray origin left the scene"}
+		var start: Variant = anchor.get("global_position")
+		if offset != null:
+			start += offset
+		var end: Variant = start + delta
+		if not start.is_finite() or not end.is_finite() or start == end:
+			return {"error": "Ray endpoints are not distinct finite world positions"}
+		var excluded: Array[RID] = []
+		var ancestor := anchor
+		while ancestor != null:
+			if ancestor is CollisionObject2D or ancestor is CollisionObject3D:
+				excluded.append(ancestor.get_rid())
+			ancestor = ancestor.get_parent()
+		var hit: Dictionary
+		if anchor is Node2D:
+			var query := PhysicsRayQueryParameters2D.create(start, end, mask, excluded)
+			hit = anchor.get_world_2d().direct_space_state.intersect_ray(query)
+		else:
+			var query := PhysicsRayQueryParameters3D.create(start, end, mask, excluded)
+			hit = anchor.get_world_3d().direct_space_state.intersect_ray(query)
+		if hit.is_empty():
+			return {"value": null}
+		var distance: float = start.distance_to(hit.position)
+		if not is_finite(distance):
+			return {"error": "Hit distance is outside the representable range"}
+		return {"value": distance, "collider": hit.get("collider")}
+
+
 func _initialize() -> void:
 	call_deferred("_replay")
 
@@ -153,6 +196,29 @@ func _vector(components: Array) -> Variant:
 	if components.size() == 2:
 		return Vector2(components[0], components[1])
 	return Vector3(components[0], components[1], components[2])
+
+
+func _ray(spec: Dictionary) -> Dictionary:
+	var address := str(spec.origin)
+	var origin := current_scene.get_node_or_null(NodePath(address)) if current_scene != null else null
+	if origin == null:
+		return {"error": "Missing ray origin: " + address + _node_hint(address)}
+	if not ((origin is Node2D and spec.delta.size() == 2) or (origin is Node3D and spec.delta.size() == 3)):
+		return {"error": "The ray delta must match its origin node dimension"}
+	# Query in the physics callback, where the space is unlocked even on a
+	# project that runs its physics server on a separate thread.
+	var query := PhysicsRay.new()
+	query.anchor = origin
+	query.delta = _vector(spec.delta)
+	query.offset = _vector(spec.offset) if spec.has("offset") else null
+	query.mask = int(spec.get("mask", 0xffffffff))
+	root.add_child(query)
+	var reading: Dictionary = await query.finished
+	var hit := reading.get("collider") as Node
+	reading.erase("collider")
+	if is_instance_valid(hit) and current_scene != null and (hit == current_scene or current_scene.is_ancestor_of(hit)):
+		reading["hit_node"] = str(current_scene.get_path_to(hit))
+	return reading
 
 
 func _method_args(values: Array) -> Dictionary:
@@ -316,6 +382,18 @@ func _replay() -> void:
 		var condition_result: Dictionary = {}
 		if step.has("wait"):
 			condition_result = await _wait_until(step, int(step.wait), index, start_tick)
+		elif step.has("ray"):
+			var ray := await _ray(step.ray)
+			if ray.has("error") and not spec.get("allow_partial", false):
+				_fail(ray.error)
+				return
+			var measure := str(step.ray.get("measure", "distance"))
+			if measure == "hit" and ray.has("value"):
+				ray["distance"] = ray.value
+				ray["value"] = ray.distance != null
+			ray.merge({"step": index, "node": str(step.ray.origin), "property": "ray_" + measure,
+				"physics_tick": Engine.get_physics_frames() - start_tick})
+			observations.append(ray)
 		elif step.has("action") or step.has("input"):
 			var actions: Array = step.input if step.has("input") else [step.action]
 			for action in actions:

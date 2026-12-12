@@ -299,6 +299,15 @@ class GodotTests(unittest.TestCase):
         self.assertIsNone(GodotReplay.discover_scene(context, [local, other]))
         self.assertIsNone(GodotReplay.discover_scene(context, ["game/maps/missing.tscn"]))
 
+    def test_replay_canonicalizes_a_single_vector_and_a_grouped_read(self):
+        trace = {**TRACE, "steps": [
+            {"call": {"method": "set_original_position", "node": "Actor", "args": {"vector3": [1, 2, 3]}}},
+            {"observe": [{"node": "Actor", "observe": ["position.x"]}]},
+        ]}
+        steps = json.loads(_spec(trace)[1])["steps"]
+        self.assertEqual(steps[0], {"call": "set_original_position", "node": "Actor", "args": [{"vector3": [1, 2, 3]}]})
+        self.assertEqual(steps[1], {"observe": ["position.x"], "node": "Actor"})
+
     def test_replay_resolves_single_nested_project_for_asset_evidence(self):
         output = MARKER + b'{"observations":[]}\n'
         with tempfile.TemporaryDirectory() as temp:

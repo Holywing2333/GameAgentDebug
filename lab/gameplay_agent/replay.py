@@ -31,6 +31,8 @@ def _normalize_observe(step):
         # A redundant operation tag is distinct from an InputMap action with a pressed state.
         step = {field: value for field, value in step.items() if field != "action"}
     observe = step.get("observe")
+    if isinstance(observe, list) and len(observe) == 1 and isinstance(observe[0], dict) and step.keys() == {"observe"}:
+        observe = observe[0]
     if isinstance(observe, dict):
         names = observe.keys() & {"observe", "props"}
         if step.keys() != {"observe"} or len(names) != 1 or observe.keys() - {"node", *names}:
@@ -66,11 +68,19 @@ def normalize_step(step):
     if isinstance(call, dict):
         if step.keys() != {"call"} or call.keys() - {"node", "method", "args", "capture"} or "method" not in call:
             raise ValueError("A nested call requires method and accepts node, args and capture.")
-        return {**{field: value for field, value in call.items() if field != "method"}, "call": call["method"]}
-    if "method" in step:
+        step = {**{field: value for field, value in call.items() if field != "method"}, "call": call["method"]}
+    elif "method" in step:
         if "call" in step:
             raise ValueError("Choose a single method for the replay call.")
-        return {**{field: value for field, value in step.items() if field != "method"}, "call": step["method"]}
+        step = {**{field: value for field, value in step.items() if field != "method"}, "call": step["method"]}
+    if "call" in step:
+        arguments = step.get("args")
+        if isinstance(arguments, dict) and (
+            arguments.keys() in ({"vector2"}, {"vector3"})
+            or ("position_of" in arguments and arguments.keys() <= {"position_of", "offset"})
+        ):
+            return {**step, "args": [arguments]}
+        return step
     action = step.get("action")
     if isinstance(action, dict):
         if (step.keys() != {"action"} or action.keys() - {"action", "pressed", "node"}

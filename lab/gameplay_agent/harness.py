@@ -201,7 +201,7 @@ class Harness:
         reserved_replay = set(reserve_replay)
         tools = self.workspace.describe(writable=writable, disabled=self.modules.disabled | self.modules.tools.keys())
         batch_reads = (STATIC_READS - self.modules.tools.keys()) | {
-            key for key, tool in self.modules.tools.items() if not (tool.writable or tool.native or tool.contextual)
+            key for key, tool in self.modules.tools.items() if not (tool.writable or tool.contextual)
         }
         batch_reads -= self.modules.disabled
         for key, tool in self.modules.tools.items():
@@ -389,11 +389,20 @@ class Harness:
                     counts = f" ({reasoned} reasoning tokens)" if type(reasoned) is int else ""
                     raise ValueError(f"Model reached its response limit before emitting JSON{counts}.")
                 action, recovered = decode_action(reply.text)
-                if (not report_only and len(replay_gate) == 1
-                        and action.keys() == {"replay"} and isinstance(action["replay"], dict)):
-                    action = {"tool": next(iter(replay_gate)), "args": action["replay"]}
-                    assistant_text = encode(action)
-                    self.log("replay_action_recovered", stage=name, call=self.calls, tool=action["tool"])
+                if not report_only and replay_gate:
+                    canonical = None
+                    if len(replay_gate) == 1 and action.keys() == {"replay"} and isinstance(action["replay"], dict):
+                        canonical = {"tool": next(iter(replay_gate)), "args": action["replay"]}
+                    elif action.keys() == {"reads"} and isinstance(action["reads"], list) and len(action["reads"]) == 1:
+                        read = action["reads"][0]
+                        if (isinstance(read, dict) and read.keys() == {"tool", "args"}
+                                and isinstance(read["tool"], str) and read["tool"] in replay_gate
+                                and isinstance(read["args"], dict)):
+                            canonical = read
+                    if canonical is not None:
+                        action = canonical
+                        assistant_text = encode(action)
+                        self.log("replay_action_recovered", stage=name, call=self.calls, tool=action["tool"])
                 report = report_body(action, name)
                 if isinstance(report, dict):
                     if name == "diagnose":
@@ -435,7 +444,7 @@ class Harness:
                             or any(not isinstance(spec, dict) or set(spec) != {"tool", "args"}
                                    or not isinstance(spec["tool"], str) or spec["tool"] not in batch_reads
                                    or not isinstance(spec["args"], dict) for spec in batch)):
-                        raise ValueError("Read batches require enabled read-only tools without engine or harness access.")
+                        raise ValueError("Read batches require enabled read-only tools without harness access.")
                     feedback = {"reads": [result(spec, False) for spec in batch]}
                     for row in feedback["reads"]:
                         output = row["output"]

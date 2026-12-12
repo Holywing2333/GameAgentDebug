@@ -182,7 +182,7 @@ class ReflectionTests(unittest.TestCase):
             step = action("play_scene", scene="res://room.tscn",
                           steps=[{"input": ["use"], "frames": 2}, {"observe": "opened"}])
             read = action("read", path="rules.txt")
-            turns = [report(hypotheses=["rule"], probes=[], checks=[]), read, {"replay": step["args"]},
+            turns = [report(hypotheses=["rule"], probes=[], checks=[]), read, {"reads": [step]},
                      report(summary="Observed one interaction", checks=[]),
                      action("edit", path="rules.txt", old="closed", new="open"), report(summary="Edit saved"),
                      report(summary="Reviewed", revise=False)]
@@ -211,19 +211,30 @@ class ReflectionTests(unittest.TestCase):
             (project / "doors.txt").write_text("first=closed\nlater=blocked", encoding="utf-8")
             prompt = root / "task.md"
             prompt.write_text("# Tasks\n\n## Progression\nEnter both rooms and leave the building.", encoding="utf-8")
+            plugin = root / "checks.py"
+            plugin.write_text(
+                "from gameplay_agent.harness import Tool\n"
+                "def observe(workspace, args, timeout):\n"
+                "    return 'Exit sensor is blocked.'\n"
+                "def register(modules):\n"
+                "    modules.tools['exit_sensor'] = Tool('Read exit', False, observe, native=True)\n",
+                encoding="utf-8",
+            )
             read = action("read", path="doors.txt")
             edit = action("edit", path="doors.txt", old="first=closed", new="first=open")
-            turns = [report(hypotheses=["door"], probes=[], checks=[]), edit, read,
+            turns = [report(hypotheses=["door"], probes=[], checks=[]), edit,
+                     {"reads": [read, action("exit_sensor")]},
                      report(summary="The later exit needs independent evidence", findings=[
-                         {"observation_id": 2, "summary": "The later exit condition is blocked."},
+                         {"observation_id": 3, "summary": "The later exit condition is blocked."},
                          {"observation_id": 1, "summary": "The attempted write is not evidence."},
                      ]), edit, report(summary="Opened the initial door"), report(revise=False)]
-            audit, _, requests = run_case(project, prompt, root / "run", "interaction-review", turns,
-                                          "--max-revisions", "0")
+            audit, usage, requests = run_case(project, prompt, root / "run", "interaction-review", turns,
+                                              "--max-revisions", "0", "--plugin", str(plugin), "--max-native-calls", "1")
             discovery = audit["diagnosis"]["progression_audit"]
             self.assertEqual(discovery["public_progression"][0]["line"], 3)
-            self.assertEqual([row["observation_id"] for row in discovery["findings"]], [2])
-            self.assertEqual([row["tool"] for row in discovery["observations"]], ["read"])
+            self.assertEqual([row["observation_id"] for row in discovery["findings"]], [3])
+            self.assertEqual([row["tool"] for row in discovery["observations"]], ["read", "exit_sensor"])
+            self.assertEqual(usage["native_calls"], 1)
             self.assertIn("You are the progression agent", requests[1]["messages"][0]["content"])
             repair, _ = json.JSONDecoder().raw_decode(requests[4]["messages"][1]["content"])
             self.assertEqual(repair["handoff"]["diagnosis"]["progression_audit"], discovery)

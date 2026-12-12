@@ -8,12 +8,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from gameplay_agent import evidence
+from gameplay_agent import evidence, reflection
 from gameplay_agent.godot import (GodotReplay, MARKER, PROBE, _spec, calibrate_interaction,
                                   interaction_samples, planned_interaction)
 from gameplay_agent.harness import Harness, Limits, Modules, Tool
 from gameplay_agent.replay import coordinate, observed_after_step, samples, scene_path
 from gameplay_agent.scene_contrast import _peer_outliers, contrast_scenes
+from gameplay_agent.scene_trials import _candidate, _effect
 from gameplay_agent.workspace import Workspace
 
 
@@ -25,6 +26,74 @@ TRACE = {"scene": "res://world.tscn", "steps": [
 
 
 class GodotTests(unittest.TestCase):
+    def test_scene_trial_rejects_unbounded_or_unsupported_change(self):
+        lead = {"property": "duration", "path": "room.tscn", "peer_values": [3, 4],
+                "declaration": {"anchor": "asset"}}
+        trial = {"decision": "trial", "reason": "Compare with the adjacent cycle", "value": 3.5}
+        self.assertEqual(_candidate(lead, trial)["args"]["value"], "3.5")
+        for item in ({"decision": "keep"}, {**trial, "value": "nan"}, {**trial, "value": 6}, {**trial, "reason": ""}):
+            self.assertIsNone(_candidate(lead, item))
+        self.assertIsNone(_candidate({**lead, "property": "reward"}, trial))
+        sensor = {"path": "room.tscn", "sensor": "Pad", "supported_controls": [{"hit_node": "Floor"}]}
+        spec = {"args": {"scene": "res://room.tscn", "steps": [{"ray": {"origin": "Pad", "measure": "hit"}}]}}
+        row = {"node": "Pad", "property": "ray_hit", "step": 0, "value": False, "physics_tick": 1}
+        before = json.dumps({"observations": [row]})
+        for hit, tick in (("Wall", 1), ("Floor", 2)):
+            after = json.dumps({"observations": [{**row, "value": True, "hit_node": hit, "physics_tick": tick}]})
+            self.assertIsNone(_effect(sensor, spec, before, after))
+
+    @unittest.skipUnless(os.getenv("GAMEPLAY_TEST_LINUX_GODOT"), "needs isolated native Godot")
+    def test_native_scene_trials_address_two_independent_owners(self):
+        from run_gameplay_agent import assemble, parser
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            project = root / "project"
+            project.mkdir()
+            (project / "project.godot").write_text('config_version=5\n[application]\nconfig/name="Test"\n')
+            (project / "ferry.gd").write_text('extends AnimatableBody2D\n@export var period := 1.0\n'
+                                              'var elapsed := 0.0\nfunc _physics_process(delta):\n'
+                                              '\telapsed += delta\n\tposition.x = 10 * sin(TAU * elapsed / period)\n')
+            (project / "link.gd").write_text('extends Node2D\n@export var displacement := Vector2.ZERO\n'
+                                             'func _ready():\n\t$Pad.position = displacement\n')
+            for index, period in enumerate((2, 1, 1)):
+                scene = ('[gd_scene load_steps=4 format=3]\n[ext_resource type="Script" path="res://ferry.gd" id="1"]\n'
+                         '[ext_resource type="Script" path="res://link.gd" id="2"]\n'
+                         '[sub_resource type="RectangleShape2D" id="box"]\nsize = Vector2(30, 10)\n'
+                         '[node name="Bay" type="Node2D"]\n[node name="Raft" type="AnimatableBody2D" parent="."]\n'
+                         f'script = ExtResource("1")\nperiod = {period}.0\n')
+                if index == 1:
+                    scene += ('[node name="Link" type="Node2D" parent="."]\nscript = ExtResource("2")\n'
+                              'displacement = Vector2(100, 0)\n[node name="Pad" type="Area2D" parent="Link"]\n'
+                              '[node name="Floor" type="StaticBody2D" parent="."]\n'
+                              '[node name="Shape" type="CollisionShape2D" parent="Floor"]\n'
+                              'position = Vector2(5, 5)\nshape = SubResource("box")\n')
+                (project / f"bay{index}.tscn").write_text(scene)
+            args = parser().parse_args(["swe-game", "--source", str(project), "--godot-bin",
+                                        os.environ["GAMEPLAY_TEST_LINUX_GODOT"]])
+            task = SimpleNamespace(engine="godot", progression=["cross bays"], writable=lambda path: path.endswith(".tscn"))
+            harness = Harness(task, Workspace(project), None, assemble(args, root), Limits(native_calls=12), root,
+                              reflection_policy="interaction-review", review=False)
+            adapter = harness.interactions["godot_replay"]
+            context = adapter.context(harness.workspace)
+            self.assertIsNotNone(harness._discover_scene("godot_replay", adapter, context, ["res://bay0.tscn"]))
+            plan = {"checks": [], "reproduction": {"input_context": {"godot_replay": context}}}
+
+            def decide(name, handoff, *args, **kwargs):
+                if name == "scene_decision":
+                    value = {"period": "1.0", "displacement": "Vector2(5, 0)"}[handoff["instance"]["property"]]
+                    return {"decision": "trial", "value": value, "reason": "exercise test mechanism"}
+                return {}
+
+            with patch.object(harness, "stage", side_effect=decide):
+                plan["progression_audit"] = harness._audit_progression(plan)
+                state = reflection.repair(harness, {"diagnosis": plan, "before": []})
+            self.assertEqual([row["status"] for row in state["scene_trials"]], ["retained", "retained"])
+            self.assertEqual(harness.native_calls, 8)
+            self.assertIn("period = 1.0", (project / "bay0.tscn").read_text())
+            self.assertIn("Vector2(5, 0)", (project / "bay1.tscn").read_text())
+            self.assertEqual(state["after"], [])
+
     def test_motion_leads_need_distinct_scenes_a_common_script_and_an_isolated_value(self):
         rows = [{"script": "res://shared.gd", "path": f"room_{index}.tscn", "node": "Lift",
                  "values": {"lag": lag, "rate": rate}, "observation_id": index}

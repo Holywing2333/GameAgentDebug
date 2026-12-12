@@ -91,6 +91,7 @@ def parser(*, project_only=False):
     p.add_argument("--single", action="store_true", help="One role with shared conversation across stages")
     p.add_argument("--no-review", action="store_true")
     p.add_argument("--no-scene-contrast", action="store_true", help="Disable cross-scene motion and support probes")
+    p.add_argument("--no-scene-trials", action="store_true", help="Keep the contrasts but skip isolated proposal trials")
     p.add_argument("--probe-policy", default="adaptive", help="adaptive, fixed, off or a registered plugin policy")
     p.add_argument("--reflection-policy", default="evidence",
                    help="evidence, replay-review, interaction-review, linear or a registered reflection policy")
@@ -133,6 +134,7 @@ def assemble(args, run):
         from gameplay_agent.godot import (DESCRIPTION, GodotReplay, calibrate_interaction,
                                         interaction_samples, planned_interaction)
         from gameplay_agent.scene_contrast import contrast_scenes
+        from gameplay_agent.scene_trials import trial_contrasts
         replay = GodotReplay(args.godot_image, binary=args.godot_bin)
         modules.tools["godot_replay"] = Tool(
             DESCRIPTION, False, replay.run, native=True, requires_engine=replay.requires_engine,
@@ -140,7 +142,8 @@ def assemble(args, run):
             interaction=InteractionReplay(planned_interaction, interaction_samples, replay.input_context,
                                           engine="godot", calibrate=calibrate_interaction,
                                           related_scenes=replay.related_scenes, discover_scene=replay.discover_scene,
-                                          contrast_scenes=None if args.no_scene_contrast else contrast_scenes))
+                                          contrast_scenes=None if args.no_scene_contrast else contrast_scenes,
+                                          trial_contrasts=None if args.no_scene_trials else trial_contrasts))
         modules.replay_tools.add("godot_replay")
     for path in args.plugin:
         spec = importlib.util.spec_from_file_location("gameplay_ext_" + digest(path)[:16], path)
@@ -235,6 +238,8 @@ def run_cell(args):
         receipt["scene_contrast_adapters"] = sorted(name for name, tool in modules.tools.items()
                                                    if name not in modules.disabled and tool.interaction
                                                    and tool.interaction.contrast_scenes)
+        receipt["scene_trials"] = bool(receipt["scene_contrast_adapters"] and not args.no_scene_trials
+                                       and not args.no_ownership and args.reflection_policy == "interaction-review")
         developer_checks = []
         if args.checks:
             developer_checks, receipt["developer_checks"] = read_developer_checks(args.checks, modules)

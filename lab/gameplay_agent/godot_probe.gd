@@ -207,7 +207,7 @@ func _survey_targets(nodes: Array[Node]) -> Dictionary:
 				if typeof(sensor) != typeof(point) or not (sensor - point).is_equal_approx(displacement):
 					continue
 				sensors.append({"node": str(current_scene.get_path_to(child)), "owner": str(current_scene.get_path_to(actor)),
-					"origin": _components(point), "world": _components(sensor), "property": key,
+					"origin": _components(point), "world": _components(sensor), "property": key, "script": script.resource_path,
 					"surfaces": _approach_points(nodes, point, sensor)})
 				break
 		if moving and not timing.is_empty() and movers.size() < 2:

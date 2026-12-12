@@ -115,6 +115,8 @@ class Harness:
         self.turns = []
         self.diagnostic_observations = deque(maxlen=8)
         self.baseline_readbacks = {}
+        self.contrast_probes = {}
+        self.scene_reservations = {}
         self.baseline_replay_failure = None
         self.stage_error = None
         self.shared = []
@@ -237,6 +239,10 @@ class Harness:
             instruction += (" The paired observations were measured with an exploratory input sequence. "
                             "Check whether that sequence reached the reported interaction. Follow the publicly "
                             "required progression beyond the local repair when the task calls for end-to-end play.")
+        if handoff.get("scene_trials"):
+            instruction += (" Review scene_trials before editing. A retained local trial is already on disk. "
+                            "Its local effect does not prove the full interaction. Use the remaining budget for "
+                            "unresolved causes and actual player inputs. Reinspect any changed asset before editing.")
         if writable and "verify_owner_edit" in self.modules.tools and "verify_owner_edit" not in self.modules.disabled:
             instruction += (" For an uncertain asset owner, use verify_owner_edit with a failed frozen gameplay "
                             "check and one scoped edit. Promote only by that tool when possible. Inconclusive "
@@ -305,6 +311,9 @@ class Harness:
         prefix = [{"role": "system", "content": system}, {"role": "user", "content": encode(context)}]
 
         def result(spec, permitted_write, *, calibration=False):
+            if self._reserve_scene_probe(name, spec):
+                return {"ok": False, "output": "Engine calls reserved for related scenes and candidate checks. "
+                                               "Use an existing measurement or inspect the relevant declaration."}
             ok, output = self.observe(spec, writable=permitted_write)
             if name in ("diagnose", "reproduce", "progression") and ok:
                 location = {field: value for field, value in spec["args"].items()
@@ -622,7 +631,10 @@ class Harness:
             limit = self.limits.native_calls
             if limit is not None and limit - self.native_calls <= 3:
                 return None, None
-            ok, output = self.observe({"tool": tool, "args": args}, operation_timeout=self.remaining() / 2)
+            spec = {"tool": tool, "args": args}
+            ok, output = self.observe(spec, operation_timeout=self.remaining() / 2)
+            if ok:
+                self.contrast_probes[self.observation_id] = (spec, output)
             return self.observation_id, output if ok else None
 
         def trace(args):
@@ -630,16 +642,47 @@ class Harness:
                 return None
             ok, output = self.observe({"tool": "trace_property", "args": args})
             if ok:
-                for row in json.loads(output)["declarations"]:
+                rows = json.loads(output)["declarations"]
+                for row in rows:
                     if all(row.get(key) == value for key, value in args.items()):
-                        return {"observation_id": self.observation_id, **{key: row[key] for key in
-                                ("line", "value", "anchor") if key in row}}
+                        defaults = [{key: other[key] for key in ("path", "line", "value")}
+                                    for other in rows if other.get("layer") in {"scene_default", "script_default"}]
+                        return {"observation_id": self.observation_id, "defaults": defaults[:3],
+                                **{key: row[key] for key in ("line", "value", "anchor") if key in row}}
 
         try:
             return adapter.contrast_scenes(discoveries, replay, trace)
         except (ValueError, KeyError, TypeError, OverflowError) as exc:
             self.log("scene_contrast_unavailable", tool=tool, reason=str(exc)[:300])
             return None
+
+    def _reserve_scene_probe(self, stage, spec):
+        """Prevent a read batch on one scene from consuming the entire interaction budget."""
+        limit = self.limits.native_calls
+        adapter = self.interactions.get(spec["tool"])
+        if (limit is None or not adapter or not adapter.contrast_scenes or not adapter.trial_contrasts
+                or not adapter.context or not adapter.related_scenes or "progression" not in self.modules.roles
+                or not getattr(self.task, "progression", ()) or not self.reflection_policy.audit_progression):
+            return False
+        if stage == "progression":
+            return bool(self.contrast_probes) and limit - self.native_calls <= 3
+        if stage not in ("diagnose", "reproduce") or limit < 10:
+            return False
+        scene = spec["args"].get("scene")
+        if not isinstance(scene, str):
+            return False
+        tool = spec["tool"]
+        if tool not in self.scene_reservations:
+            try:
+                context = adapter.context(self.workspace)
+            except (OSError, ValueError):
+                return False
+            siblings = adapter.related_scenes(context, {scene})
+            if not siblings:
+                return False
+            # One initial trajectory, one discovery and trajectory per sibling, then candidate checks.
+            self.scene_reservations[tool] = min(2, len(siblings)) * 2 + 4
+        return limit - self.native_calls <= min(self.scene_reservations[tool], limit - 3)
 
     def _reproduce(self, plan, before):
         """Offer a bounded pre-write retry when the baseline lacks a failing replay target."""
@@ -831,6 +874,8 @@ class Harness:
                                "or inspect a plausible owner before committing a repair.",
                     "observations": list(self.diagnostic_observations)}
             self.log("diagnosis_fallback", reason=self.stage_error, observations=plan["observations"])
+        # Only the harness may bind a progression audit to its observed declarations.
+        plan.pop("progression_audit", None)
         if self.interactions:
             plan["checks"] = [spec for spec in plan["checks"] if spec["purpose"] == "regression"]
             plan["reproduction"] = {"status": "unmeasured"}

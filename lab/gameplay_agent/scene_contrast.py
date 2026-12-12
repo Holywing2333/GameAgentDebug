@@ -65,7 +65,7 @@ def _peer_outliers(motions):
             gap = min(abs(value - other) for other in peers)
             spread = max(peers) - min(peers)
             if gap > spread and not math.isclose(gap, spread, abs_tol=1e-7):
-                yield {"path": motion["path"], "object": motion["node"], "property": key,
+                yield {"path": motion["path"], "object": motion["node"], "property": key, "script": motion["script"],
                        "measured": value, "peer_values": peers, "observation_id": motion["observation_id"],
                        "evidence": "isolated scalar on moving instances sharing the same script"}
 
@@ -81,7 +81,7 @@ def _support_contrasts(sensors, readings, source):
                 supported.append({"point": surface["point"], "hit_node": control.get("hit_node"),
                                   "world_delta_from_owner": _difference(surface["point"], sensor["origin"])})
         if observed.get("value") is False and supported:
-            yield {**source, "object": sensor["owner"], "property": sensor["property"],
+            yield {**source, "object": sensor["owner"], "property": sensor["property"], "script": sensor.get("script"),
                    "sensor": sensor["node"], "sensor_world": sensor["world"], "supported_controls": supported,
                    "evidence": "vertical ray missed at sensor and hit at same-elevation controls near owner"}
 

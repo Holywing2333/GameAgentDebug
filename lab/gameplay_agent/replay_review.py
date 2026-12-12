@@ -21,6 +21,7 @@ class InteractionReplay:
     related_scenes: Callable | None = None
     discover_scene: Callable | None = None
     contrast_scenes: Callable | None = None
+    trial_contrasts: Callable | None = None
 
 
 @dataclass(frozen=True)

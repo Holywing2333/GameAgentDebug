@@ -146,7 +146,18 @@ def repair(harness, state):
             journal = WriteJournal(harness.workspace, Path(folder) if folder else None)
             harness.write_journal = journal
             try:
-                patch = harness.stage("repair", _role_context(state, focus), allowance, allow_incomplete=True)
+                audit = state["diagnosis"].get("progression_audit", {})
+                initial_call = harness.calls
+                if revision == 0 and policy.audit_progression and journal.can_restore:
+                    for tool, contrast in audit.get("scene_contrasts", {}).items():
+                        adapter = harness.interactions.get(tool)
+                        slots = allowance - (harness.calls - initial_call) - 2
+                        if adapter and adapter.trial_contrasts and slots > 0:
+                            trials = adapter.trial_contrasts(harness, contrast, slots)
+                            if trials:
+                                state.setdefault("scene_trials", []).extend(trials)
+                remaining = allowance - (harness.calls - initial_call)
+                patch = harness.stage("repair", _role_context(state, focus), remaining, allow_incomplete=True)
             finally:
                 harness.write_journal = None
             after = harness.check(specs)
@@ -176,6 +187,10 @@ def repair(harness, state):
                 if checkpoint is not None:
                     rejected_evidence = graph.focus(route.focus, historical=True)
                 journal.restore()
+                if revision == 0:
+                    for trial in state.get("scene_trials", []):
+                        if trial["status"] == "retained":
+                            trial["status"] = "rolled_back"
                 if checkpoint is not None:
                     graph.restore(checkpoint)
                 harness.guards = previous_guards

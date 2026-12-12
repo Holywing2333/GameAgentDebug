@@ -13,6 +13,7 @@ from gameplay_agent.godot import (GodotReplay, MARKER, PROBE, _spec, calibrate_i
                                   interaction_samples, planned_interaction)
 from gameplay_agent.harness import Harness, Limits, Modules, Tool
 from gameplay_agent.replay import coordinate, observed_after_step, samples, scene_path
+from gameplay_agent.scene_contrast import _peer_outliers, contrast_scenes
 from gameplay_agent.workspace import Workspace
 
 
@@ -24,6 +25,56 @@ TRACE = {"scene": "res://world.tscn", "steps": [
 
 
 class GodotTests(unittest.TestCase):
+    def test_motion_leads_need_distinct_scenes_a_common_script_and_an_isolated_value(self):
+        rows = [{"script": "res://shared.gd", "path": f"room_{index}.tscn", "node": "Lift",
+                 "values": {"lag": lag, "rate": rate}, "observation_id": index}
+                for index, (lag, rate) in enumerate([(0.1, 7), (0.2, 7), (0.3, 2)])]
+        leads = list(_peer_outliers(rows))
+        self.assertEqual([(lead["property"], lead["measured"]) for lead in leads], [("rate", 2)])
+        self.assertEqual(list(_peer_outliers([{**row, "path": "one.tscn"} for row in rows])), [])
+        rows[2]["script"] = "res://other.gd"
+        self.assertEqual(list(_peer_outliers(rows)), [])
+
+    def test_sensor_contrast_needs_a_measured_miss_and_a_measured_control(self):
+        target = {"node": "Panel/Sensor", "owner": "Panel", "origin": [50, 12], "world": [100, 12],
+                  "property": "trigger_delta", "surfaces": [{"point": [70, 12]}]}
+        discovery = SimpleNamespace(event=2, spec={"args": {"scene": "res://arena.tscn"}},
+                                    output=json.dumps({"survey_targets": {"movers": [], "sensors": [target]}}))
+
+        def replay(args):
+            steps = json.loads(_spec(args)[1])["steps"]
+            self.assertEqual(steps[1]["ray"]["offset"], [0, -16])
+            self.assertEqual(steps[2]["ray"]["offset"], [-30, -16])
+            self.assertFalse(planned_interaction(args))
+            return 3, json.dumps({"observations": rows})
+
+        rows = [{"node": "Panel/Sensor", "property": "ray_hit", "step": 1, "value": False},
+                {"node": "Panel/Sensor", "property": "ray_hit", "step": 2, "error": "missing"}]
+        self.assertIsNone(contrast_scenes([discovery], replay, self.fail))
+        rows[1].update(value=True, hit_node="Floor")
+        del rows[1]["error"]
+        result = contrast_scenes([discovery], replay, lambda owner: {"anchor": "verified", "observation_id": 4})
+        lead, = result["leads"]
+        self.assertEqual(lead["supported_controls"][0]["world_delta_from_owner"], [20, 0])
+        self.assertEqual((lead["discovery_id"], lead["observation_id"], lead["declaration"]["observation_id"]), (2, 3, 4))
+        rows[0]["value"] = True
+        self.assertIsNone(contrast_scenes([discovery], replay, self.fail))
+
+    def test_contrast_reserves_candidate_calls_and_rejects_unmeasured_motion(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            modules = Modules()
+            modules.tools["read_replay"] = Tool("Native", False, lambda *_: '{"observations":[]}', native=True)
+            harness = Harness(None, Workspace(root), None, modules, Limits(native_calls=4), root)
+            mover = {"node": "Bridge", "axes": "xy", "script": "res://bridge.gd", "values": {"period": 2}}
+            targets = {"movers": [mover], "sensors": [], "ticks_per_second": 60}
+            scenes = [SimpleNamespace(event=index, spec={"args": {"scene": f"res://bay{index}.tscn"}},
+                                      output=json.dumps({"survey_targets": targets})) for index in range(3)]
+            adapter = SimpleNamespace(contrast_scenes=contrast_scenes)
+            self.assertIsNone(harness._contrast_scenes("read_replay", adapter, scenes))
+            self.assertEqual(harness.native_calls, 1)
+            self.assertEqual(harness.baseline_readbacks, {})
+
     def test_watch_expands_without_losing_the_actual_input_phase(self):
         trace = {**TRACE, "steps": [
             {"input": ["walk"], "frames": 2},
@@ -382,7 +433,8 @@ class GodotTests(unittest.TestCase):
                      {"call": "snapshot", "args": [{"position_of": "Landmark", "offset": [1, 0, 0]}],
                       "capture": ["/position/x", "/nodes/0", "/on_floor"]},
                      {"observe": ["Walker2D:is_on_floor()", "Walker2D:get_platform_velocity().x",
-                                  "Walker3D:is_on_floor()", "Walker3D:get_platform_velocity().z"]},
+                                  "Walker3D:is_on_floor()", "Walker3D:get_platform_velocity().z",
+                                  "Walker2D:is_on_floor", "Walker3D:get_platform_velocity.z"]},
                      {"ray": {"origin": "Landmark", "offset": [0, 2, 0], "delta": [0, -4, 0]}},
                      {"ray": {"origin": "Point2D", "delta": [0, 20], "measure": "hit"}},
                      {"ray": {"origin": "Point2D", "delta": [0, 20], "measure": "hit", "mask": 2}}]}
@@ -397,7 +449,7 @@ class GodotTests(unittest.TestCase):
             report = next(line for line in result.stdout.splitlines() if line.startswith(MARKER))
             observations = samples(trace, report[len(MARKER):])
             self.assertEqual([o["value"] for o in observations], [False, False, True, 2.5, "door_c", True,
-                                                                 False, 0.0, False, 0.0, 2.0, True, False])
+                                                                 False, 0.0, False, 0.0, False, 0.0, 2.0, True, False])
             self.assertEqual(observations[-3]["hit_node"], "Ground3D")
             self.assertEqual(observations[-2]["hit_node"], "Ground2D")
             self.assertEqual(observations[-2]["distance"], 8.0)

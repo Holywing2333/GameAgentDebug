@@ -222,6 +222,17 @@ class Harness:
         if name in ("repair", "review") and self.interactions:
             instruction += (" Use the frozen inputs and gameplay outcome checks from the reproduction role. "
                             "For a partial recovery, identify the first remaining failed outcome in the trace.")
+        audit = handoff.get("diagnosis", {}).get("progression_audit", handoff)
+        if audit.get("scene_contrasts"):
+            instruction += (" Inspect each adapter's leads in scene_contrasts for every required stage. Separate differences in "
+                            "initial state from cycle duration and spatial reach. A peer difference is a lead, "
+                            "not a target value. For a missed sensor ray, verify the activation rule and the "
+                            "supported approach in the correct coordinate frame. Resolve each independently "
+                            "supported blocker, preserving unrelated instance tuning. Report remaining gaps by scene.")
+            if writable:
+                instruction += (" The first local fix may be only one part of a coupled progression failure. "
+                                "Use the supplied declaration anchors for supported changes in different scenes "
+                                "before spending remaining turns on readback. Retrace after editing the same file.")
         if handoff.get("exploratory_comparison"):
             instruction += (" The paired observations were measured with an exploratory input sequence. "
                             "Check whether that sequence reached the reported interaction. Follow the publicly "
@@ -605,6 +616,31 @@ class Harness:
         self.log("scene_discovery", observation_id=readback.event, tool=tool, scene=args.get("scene"))
         return {"request": spec, "discovery": readback.summary()}
 
+    def _contrast_scenes(self, tool, adapter, discoveries):
+        """Charge each native comparison and reserve capacity for candidate verification."""
+        def replay(args):
+            limit = self.limits.native_calls
+            if limit is not None and limit - self.native_calls <= 3:
+                return None, None
+            ok, output = self.observe({"tool": tool, "args": args}, operation_timeout=self.remaining() / 2)
+            return self.observation_id, output if ok else None
+
+        def trace(args):
+            if "trace_property" not in self.modules.tools or "trace_property" in self.modules.disabled:
+                return None
+            ok, output = self.observe({"tool": "trace_property", "args": args})
+            if ok:
+                for row in json.loads(output)["declarations"]:
+                    if all(row.get(key) == value for key, value in args.items()):
+                        return {"observation_id": self.observation_id, **{key: row[key] for key in
+                                ("line", "value", "anchor") if key in row}}
+
+        try:
+            return adapter.contrast_scenes(discoveries, replay, trace)
+        except (ValueError, KeyError, TypeError, OverflowError) as exc:
+            self.log("scene_contrast_unavailable", tool=tool, reason=str(exc)[:300])
+            return None
+
     def _reproduce(self, plan, before):
         """Offer a bounded pre-write retry when the baseline lacks a failing replay target."""
         replay = (self.modules.replay_tools & self.modules.tools.keys()) - self.modules.disabled
@@ -712,6 +748,8 @@ class Harness:
         input_context = plan.get("reproduction", {}).get("input_context", {})
         scene_candidates = {}
         discovered = []
+        contrasts = {}
+        measured = set()
         for tool, adapter in self.interactions.items():
             if adapter.related_scenes is None or tool not in input_context:
                 continue
@@ -727,10 +765,28 @@ class Harness:
             if scoped:
                 related = adapter.related_scenes(input_context[tool], scoped)
                 scene_candidates[tool] = {"observed_scope": sorted(scoped), "related_unmeasured": related}
-                for scene in related[:2]:
+                # A replay of an interaction may mention a scene without ever surveying it.
+                surveys = {row.spec["args"]["scene"]: row for row in self.baseline_readbacks.values()
+                           if row.calibration and row.spec["tool"] == tool and row.spec["args"].get("scene")
+                           and not row.input_samples and row.spec["args"].get("sample_bodies")}
+                pending = related[:2]
+                if adapter.contrast_scenes:
+                    family = [scene for scene in sorted(scoped - surveys.keys())
+                              if adapter.related_scenes(input_context[tool], {scene})]
+                    pending = (family + pending)[:max(0, 3 - len(surveys))]
+                for scene in pending:
                     discovery = self._discover_scene(tool, adapter, input_context[tool], [scene])
                     if discovery is not None:
                         discovered.append(discovery)
+                        surveys[scene] = self.baseline_readbacks[discovery["discovery"]["observation_id"]]
+                if adapter.contrast_scenes and len(surveys) > 1:
+                    contrast = self._contrast_scenes(tool, adapter, list(surveys.values())[:3])
+                    if contrast:
+                        contrasts[tool] = contrast
+                        for row in [*contrast["motion"], *contrast["leads"]]:
+                            measured.add(row["observation_id"])
+                            if "declaration" in row:
+                                measured.add(row["declaration"]["observation_id"])
         start = self.observation_id
         report = self.stage("progression", {
             "public_progression": references,
@@ -738,9 +794,10 @@ class Harness:
             "local_reproduction": plan.get("reproduction", {}),
             "scene_candidates": scene_candidates,
             "scene_discovery": discovered,
+            "scene_contrasts": contrasts,
         }, allowance, allow_incomplete=True)
         observations = [row for row in self.diagnostic_observations if row["observation_id"] > start]
-        measured = {row["observation_id"] for row in observations} | {
+        measured |= {row["observation_id"] for row in observations} | {
             scene["discovery"]["observation_id"] for scene in discovered
         }
         findings = report.get("findings", []) if report else []
@@ -752,6 +809,8 @@ class Harness:
                     and isinstance(row.get("summary"), str)]
         audit = {"public_progression": references, "scene_candidates": scene_candidates,
                  "scene_discovery": discovered, "observations": observations, "findings": accepted}
+        if contrasts:
+            audit["scene_contrasts"] = contrasts
         if report and isinstance(report.get("summary"), str):
             audit["summary"] = report["summary"][:1600]
         self.log("progression_audit", **audit)

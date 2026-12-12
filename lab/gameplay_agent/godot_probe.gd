@@ -152,10 +152,75 @@ func _setup_signatures(actor: Node) -> Array:
 	return signatures
 
 
+func _components(point: Variant) -> Array:
+	return [point.x, point.y, point.z] if point is Vector3 else [point.x, point.y]
+
+
+func _approach_points(nodes: Array[Node], owner_point: Variant, sensor: Variant) -> Array:
+	# Suggest surfaces at the sensor's current elevation. A ray must still confirm support.
+	var candidates := []
+	for shape in nodes:
+		var center: Variant
+		if shape.get_parent() is AnimatableBody2D or shape.get_parent() is AnimatableBody3D:
+			continue
+		if sensor is Vector3 and shape is CollisionShape3D and shape.shape is BoxShape3D and shape.get_parent() is StaticBody3D:
+			center = shape.to_global(Vector3.UP * shape.shape.size.y * 0.5)
+		elif sensor is Vector2 and shape is CollisionShape2D and shape.shape is RectangleShape2D and shape.get_parent() is StaticBody2D:
+			center = shape.to_global(Vector2.UP * shape.shape.size.y * 0.5)
+		else:
+			continue
+		if shape.disabled or not center.is_finite() or not is_equal_approx(center.y, sensor.y):
+			continue
+		candidates.append({"shape": str(current_scene.get_path_to(shape)), "point": _components(center),
+			"distance": center.distance_to(owner_point)})
+	candidates.sort_custom(func(first, second): return first.distance < second.distance)
+	return candidates.slice(0, 2)
+
+
+func _survey_targets(nodes: Array[Node]) -> Dictionary:
+	var movers := []
+	var sensors := []
+	for actor in nodes:
+		if not (actor is Node2D or actor is Node3D) or actor.get_script() == null:
+			continue
+		var script: Script = actor.get_script()
+		var point: Variant = actor.get("global_position")
+		var moving := actor is AnimatableBody2D or actor is AnimatableBody3D
+		var timing := {}
+		for field in script.get_script_property_list():
+			if not (int(field.usage) & PROPERTY_USAGE_EDITOR):
+				continue
+			var key := str(field.name)
+			if moving and field.type in [TYPE_FLOAT, TYPE_INT] and timing.size() < 6:
+				var value: Variant = actor.get(key)
+				if typeof(value) in [TYPE_INT, TYPE_FLOAT] and is_finite(value):
+					timing[key] = value
+			if field.type != typeof(point) or sensors.size() >= 2:
+				continue
+			var displacement: Variant = actor.get(key)
+			if typeof(displacement) != typeof(point) or not displacement.is_finite() or displacement.is_zero_approx():
+				continue
+			for child in actor.get_children():
+				if not (child is Area2D or child is Area3D):
+					continue
+				var sensor: Variant = child.get("global_position")
+				if typeof(sensor) != typeof(point) or not (sensor - point).is_equal_approx(displacement):
+					continue
+				sensors.append({"node": str(current_scene.get_path_to(child)), "owner": str(current_scene.get_path_to(actor)),
+					"origin": _components(point), "world": _components(sensor), "property": key,
+					"surfaces": _approach_points(nodes, point, sensor)})
+				break
+		if moving and not timing.is_empty() and movers.size() < 2:
+			movers.append({"node": str(current_scene.get_path_to(actor)), "script": script.resource_path,
+				"axes": "xyz" if actor is Node3D else "xy", "values": timing})
+	return {"movers": movers, "sensors": sensors, "ticks_per_second": Engine.physics_ticks_per_second}
+
+
 func _scene_context() -> Dictionary:
 	var landmarks := []
 	var signatures := {}
-	for node in _scene_nodes(4096):
+	var nodes := _scene_nodes(4096)
+	for node in nodes:
 		if (node == current_scene or node is CharacterBody2D or node is CharacterBody3D) and signatures.size() < 6:
 			var methods := _setup_signatures(node)
 			if not methods.is_empty():
@@ -166,9 +231,8 @@ func _scene_context() -> Dictionary:
 				or node is Marker2D or node is Marker3D):
 			continue
 		var point: Variant = node.get("global_position")
-		var position := [point.x, point.y, point.z] if node is Node3D else [point.x, point.y]
-		landmarks.append({"node": str(current_scene.get_path_to(node)), "class": node.get_class(), "world_position": position})
-	return {"scene_landmarks": landmarks, "setup_signatures": signatures}
+		landmarks.append({"node": str(current_scene.get_path_to(node)), "class": node.get_class(), "world_position": _components(point)})
+	return {"scene_landmarks": landmarks, "setup_signatures": signatures, "survey_targets": _survey_targets(nodes)}
 
 
 func _name_key(value: String) -> String:
@@ -316,10 +380,11 @@ func _read_property(node: Node, property_name: String) -> Dictionary:
 	var parts := property_name.split(".", false, 1)
 	var member := parts[0]
 	var value: Variant
-	if member == "is_on_floor()" or member == "get_platform_velocity()":
+	var getter := member.trim_suffix("()")
+	if getter in ["is_on_floor", "get_platform_velocity"] and (member.ends_with("()") or not _has_name(node.get_property_list(), member)):
 		if not (node is CharacterBody2D or node is CharacterBody3D):
 			return {"error": "CharacterBody2D or CharacterBody3D required for " + property_name}
-		value = node.call(StringName(member.trim_suffix("()")))
+		value = node.call(StringName(getter))
 	else:
 		if not _has_name(node.get_property_list(), member):
 			return {"error": "Missing property: " + property_name}

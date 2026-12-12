@@ -20,6 +20,7 @@ class InteractionReplay:
     calibrate: Callable | None = None
     related_scenes: Callable | None = None
     discover_scene: Callable | None = None
+    contrast_scenes: Callable | None = None
 
 
 @dataclass(frozen=True)

@@ -1,0 +1,115 @@
+"""Cross-check Godot motion and spatial prerequisites with passive, budgeted replays."""
+
+from collections import defaultdict
+import json
+import math
+
+from .replay import samples, scene_path
+
+
+def _difference(point, origin):
+    return [round(value - base, 5) for value, base in zip(point, origin, strict=True)]
+
+
+def _probe_steps(targets):
+    steps = [{"wait": 2}]
+    for sensor in targets["sensors"]:
+        world = sensor["world"]
+        # Use a short local ray and the same elevation and direction at each control.
+        delta = [0, 32] if len(world) == 2 else [0, -1, 0]
+        for point in [world, *(surface["point"] for surface in sensor["surfaces"])]:
+            offset = _difference(point, world)
+            offset[1] -= delta[1] / 2
+            steps.append({"ray": {"origin": sensor["node"], "measure": "hit", "offset": offset, "delta": delta}})
+    movers = targets["movers"]
+    if movers:
+        fields = [f"{actor['node']}:global_position.{axis}" for actor in movers for axis in actor["axes"]]
+        durations = [value for actor in movers for key, value in actor["values"].items()
+                     if key in ("period", "cycle_seconds", "cycle_duration") and 0 < value <= 60]
+        interval = max(durations, default=2) * targets["ticks_per_second"] / 8
+        steps.append({"watch": {"observe": fields, "every": max(1, min(140, math.ceil(interval))), "count": 9}})
+    return steps
+
+
+def _motion(actor, readings):
+    """Report the dominant measured axis only, retaining the physical ticks for comparison."""
+    traces = defaultdict(list)
+    for row in readings:
+        value = row.get("value")
+        if (row["node"] == actor["node"] and row["physics_tick"] is not None
+                and type(value) in (float, int) and math.isfinite(value)):
+            traces[row["property"]].append([row["physics_tick"], round(value, 4)])
+    best = None
+    span = 0
+    for field, series in traces.items():
+        values = [value for _, value in series]
+        extent = max(values) - min(values)
+        if len(series) == 9 and extent > span:
+            best = {"axis": field, "tick_value": series}
+            span = extent
+    return best
+
+
+def _peer_outliers(motions):
+    """A scalar is isolated only if its nearest peer is farther away than all peers' spread."""
+    groups = defaultdict(list)
+    for motion in motions:
+        for key, value in motion["values"].items():
+            if motion["script"] and type(value) in (int, float) and math.isfinite(value):
+                groups[motion["script"], key].append((motion, value))
+    for (_, key), group in groups.items():
+        if len(group) < 3 or len({row["path"] for row, _ in group}) < 2:
+            continue
+        for index, (motion, value) in enumerate(group):
+            peers = [other for slot, (_, other) in enumerate(group) if slot != index]
+            gap = min(abs(value - other) for other in peers)
+            spread = max(peers) - min(peers)
+            if gap > spread and not math.isclose(gap, spread, abs_tol=1e-7):
+                yield {"path": motion["path"], "object": motion["node"], "property": key,
+                       "measured": value, "peer_values": peers, "observation_id": motion["observation_id"],
+                       "evidence": "isolated scalar on moving instances sharing the same script"}
+
+
+def _support_contrasts(sensors, readings, source):
+    rays = iter(row for row in readings if row["property"] == "ray_hit")
+    for sensor in sensors:
+        observed = next(rays)
+        supported = []
+        for surface in sensor["surfaces"]:
+            control = next(rays)
+            if control.get("value") is True:
+                supported.append({"point": surface["point"], "hit_node": control.get("hit_node"),
+                                  "world_delta_from_owner": _difference(surface["point"], sensor["origin"])})
+        if observed.get("value") is False and supported:
+            yield {**source, "object": sensor["owner"], "property": sensor["property"],
+                   "sensor": sensor["node"], "sensor_world": sensor["world"], "supported_controls": supported,
+                   "evidence": "vertical ray missed at sensor and hit at same-elevation controls near owner"}
+
+
+def contrast_scenes(discoveries, replay, trace):
+    """Group pre-write discovery results. Only the harness can execute a probe or read a declaration."""
+    motions, leads = [], []
+    for discovery in discoveries:
+        targets = json.loads(discovery.output).get("survey_targets")
+        if not targets or not (targets["movers"] or targets["sensors"]):
+            continue
+        args = {**discovery.spec["args"], "sample_bodies": False, "steps": _probe_steps(targets)}
+        event, output = replay(args)
+        if not output:
+            continue
+        try:
+            readings = samples(args, output)
+            source = {"path": scene_path(args, output), "observation_id": event, "discovery_id": discovery.event}
+        except (ValueError, KeyError, TypeError):
+            continue
+        for actor in targets["movers"]:
+            if series := _motion(actor, readings):
+                motions.append({**source, **actor, **series})
+        leads.extend(_support_contrasts(targets["sensors"], readings, source))
+    leads.extend(_peer_outliers(motions))
+    for lead in leads[:6]:
+        owner = {key: lead[key] for key in ("path", "object", "property")}
+        if binding := trace(owner):
+            lead["declaration"] = binding
+    if motions or leads:
+        return {"leads": leads[:6], "motion": motions, "scope": "passive baseline, verify with gameplay input"}

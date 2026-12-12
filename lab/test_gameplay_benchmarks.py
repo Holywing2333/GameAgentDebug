@@ -13,6 +13,30 @@ def write_json(path, content):
 
 
 class BenchmarkTests(unittest.TestCase):
+    def test_long_bugfix_contract_keeps_public_progression_and_acceptance(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            package = root / "package"
+            visible = package / "visible"
+            visible.mkdir(parents=True)
+            write_json(package / "manifest.json", {"game_id": "room", "mode": "bugfix", "target_engine": "godot"})
+            (package / "private-reference.md").write_text("evaluator-only sequence", encoding="utf-8")
+            (visible / "PROMPT.md").write_text("Repair the lift.", encoding="utf-8")
+            (visible / "BUG_REPORT.md").write_text("Lift stops after the first ride.", encoding="utf-8")
+            (visible / "GAMEPLAY_REQUIREMENTS.md").write_text(
+                "# Lift requirements\n\n## Device catalog\n" + "Unrelated catalog entry.\n" * 260
+                + "```md\n## Acceptance\nFenced sample must not become a requirement.\n```\n"
+                + "## Progression\nReach the second room by riding the lift.\n"
+                + "## Acceptance\nClear both rooms with ordinary controls.\n", encoding="utf-8",
+            )
+            task = prepare("swe-game", package, root / "run")
+            self.assertEqual(task.reported_symptom, "Lift stops after the first ride.")
+            self.assertIn("Reach the second room by riding the lift.", task.prompt)
+            self.assertIn("Clear both rooms with ordinary controls.", task.prompt)
+            self.assertIn("[Lines 268", task.prompt)
+            self.assertNotIn("Fenced sample must not become a requirement.", task.prompt)
+            self.assertNotIn("evaluator-only sequence", task.prompt)
+
     def test_roblox_zip_with_declared_sidecar(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)

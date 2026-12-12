@@ -44,6 +44,7 @@ class ReflectionPolicy:
     independent_reproduction: bool = False
     retain_measured_candidate: bool = False
     input_reproduction: bool = False
+    compare_unbound_inputs: bool = False
 
 
 POLICIES = {
@@ -52,7 +53,8 @@ POLICIES = {
     "replay-review": ReflectionPolicy(route_by_evidence, share_observations=True, restore_passing=True,
                                      independent_reproduction=True, retain_measured_candidate=True),
 }
-POLICIES["interaction-review"] = replace(POLICIES["replay-review"], input_reproduction=True)
+POLICIES["interaction-review"] = replace(POLICIES["replay-review"], input_reproduction=True,
+                                         compare_unbound_inputs=True)
 
 
 def _attempt_budget(harness, revision):
@@ -181,6 +183,11 @@ def repair(harness, state):
 
         if not restored and changed:
             selected = revision
+            state.pop("exploratory_comparison", None)
+            if policy.compare_unbound_inputs:
+                comparison = harness.compare_unbound_inputs(state["diagnosis"])
+                if comparison is not None:
+                    state["exploratory_comparison"] = {**comparison, "candidate_revision": selected}
         if not restored:
             state["after"] = after
             if changed or selected is None:

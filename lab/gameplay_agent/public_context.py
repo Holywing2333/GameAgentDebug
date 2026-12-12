@@ -1,0 +1,90 @@
+"""Keep a bounded, extractive view of the public gameplay contract."""
+
+from pathlib import Path
+import re
+
+
+_DOCUMENT_LIMIT = 96_000
+_EXCERPT_LIMIT = 4096
+_HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(\S.*?)\s*#*\s*$")
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_ACCEPTANCE = re.compile(
+    r"\b(?:acceptance|verification|validation|success criteria|expected behavio[u]?r|regressions?)\b"
+    r"|验收|验证|预期行为|回归", re.IGNORECASE,
+)
+_OUTCOME = re.compile(
+    r"\b(?:progression|end states?|outcomes?|reproduction|requirements?|scope)\b"
+    r"|推进|通关|结局|玩法需求|复现", re.IGNORECASE,
+)
+
+
+def _headings(lines):
+    fence = ""
+    for index, line in enumerate(lines):
+        boundary = _FENCE.match(line)
+        if boundary and not fence:
+            fence = boundary[1]
+            continue
+        if fence:
+            if (boundary and boundary[1].startswith(fence) and not boundary[2].strip()):
+                fence = ""
+            continue
+        heading = _HEADING.match(line)
+        if heading:
+            yield index, len(heading[1]), heading[2]
+
+
+def contract_excerpt(path: Path) -> tuple[str, str]:
+    """Return an excerpt with line references and the literal public prefix."""
+    with path.open(encoding="utf-8-sig") as stream:
+        text = stream.read(_DOCUMENT_LIMIT + 1)
+    prefix = text[:_EXCERPT_LIMIT]
+    if len(text) <= _EXCERPT_LIMIT:
+        return text, prefix
+
+    lines = text[:_DOCUMENT_LIMIT].splitlines()
+    headings = list(_headings(lines))
+    sections = []
+    for i, (start, depth, title) in enumerate(headings):
+        # The document title cannot stand in for a specific outcome section.
+        kind = 0 if _ACCEPTANCE.search(title) else 1 if _OUTCOME.search(title) else None
+        if kind is None or depth == 1:
+            continue
+        end = next((headings[j][0] for j in range(i + 1, len(headings)) if headings[j][1] <= depth), len(lines))
+        sections.append((kind, start, end))
+
+    footnote = "[Public document excerpt. Inspect omitted lines in the source file.]"
+    budget = _EXCERPT_LIMIT - len(footnote) - 2
+    if not sections:
+        return prefix[:budget] + "\n\n" + footnote, prefix
+
+    # Reserve space for the introduction and distribute the remainder over
+    # named sections. Nested headings already represented by a parent are skipped.
+    selected = []
+    for _, start, end in sorted(sections):
+        if any(start < last and first < end for first, last in selected):
+            continue
+        selected.append((start, end))
+        if len(selected) == 4:
+            break
+    intro = min(first for first, _ in selected)
+    if intro > 0:
+        selected.insert(0, (0, intro))
+
+    excerpts = []
+    for index, (start, end) in enumerate(selected):
+        allowance = budget // (len(selected) - index)
+        body = []
+        length = 0
+        for line in lines[start:end]:
+            if length + len(line) + 1 > allowance - 32:
+                if not body:
+                    body.append(line[:max(0, allowance - 35)] + "…")
+                break
+            body.append(line)
+            length += len(line) + 1
+        block = f"[Lines {start + 1}–{start + len(body)}]\n" + "\n".join(body).rstrip()
+        excerpts.append((start, block))
+        budget -= len(block) + 2
+    ordered = [block for _, block in sorted(excerpts)]
+    return "\n\n".join([*ordered, footnote]), prefix

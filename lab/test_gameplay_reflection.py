@@ -156,6 +156,50 @@ class ReflectionTests(unittest.TestCase):
             self.assertEqual(audit["after"][0]["matched"], True)
             self.assertEqual(usage["reflection"]["input_evidence"], "unavailable")
 
+    def test_unbound_input_comparison_reaches_review_without_becoming_a_check(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            project.mkdir()
+            (project / "rules.txt").write_text("closed", encoding="utf-8")
+            prompt = root / "task.txt"
+            prompt.write_text("Open the door with normal input.", encoding="utf-8")
+            plugin = root / "native.py"
+            plugin.write_text(
+                "import json\n"
+                "from gameplay_agent.harness import Tool\n"
+                "from gameplay_agent.godot import planned_interaction, interaction_samples\n"
+                "from gameplay_agent.replay_review import InteractionReplay\n"
+                "def observe(workspace, args, timeout):\n"
+                "    opened = workspace.path('rules.txt').read_text() == 'open'\n"
+                "    return json.dumps({'input_events': [{'step': 0, 'actions': ['use'], 'physics_tick': 0}], "
+                "'observations': [{'node': '.', 'property': 'opened', 'step': 1, 'physics_tick': 2, 'value': opened}]})\n"
+                "def register(modules):\n"
+                "    adapter = InteractionReplay(planned_interaction, interaction_samples, engine='godot')\n"
+                "    modules.tools['play_scene'] = Tool('Replay', False, observe, native=True, interaction=adapter)\n"
+                "    modules.replay_tools.add('play_scene')\n", encoding="utf-8",
+            )
+            step = action("play_scene", scene="res://room.tscn",
+                          steps=[{"input": ["use"], "frames": 2}, {"observe": "opened"}])
+            turns = [report(hypotheses=["rule"], probes=[], checks=[]), step,
+                     report(summary="Observed one interaction", checks=[]),
+                     action("edit", path="rules.txt", old="closed", new="open"), report(summary="Edit saved"),
+                     report(summary="Reviewed", revise=False)]
+            audit, usage, requests = run_case(project, prompt, root / "run", "interaction-review", turns,
+                                              "--plugin", str(plugin), "--engine", "godot",
+                                              "--max-revisions", "0", "--max-native-calls", "2")
+            self.assertEqual(usage["native_calls"], 2)
+            self.assertEqual(audit["before"], [])
+            self.assertEqual(audit["after"], [])
+            pair = audit["exploratory_comparison"]
+            self.assertEqual(pair["status"], "exploratory")
+            self.assertNotEqual(pair["baseline_event"], pair["candidate_event"])
+            sample = pair["observations"][0]
+            self.assertEqual((sample["property"], sample["before"], sample["after"], sample["changed"]),
+                             ("opened", False, True, True))
+            review, _ = json.JSONDecoder().raw_decode(requests[-1]["messages"][1]["content"])
+            self.assertEqual(review["handoff"]["exploratory_comparison"], pair)
+
     def test_unknown_measurement_is_not_a_regression_or_a_pass(self):
         previous = [{"matched": True, "check": {"purpose": "regression"}}]
         current = [{**previous[0], "matched": None}]

@@ -6,7 +6,7 @@ from typing import Callable
 
 from . import evidence
 from .evidence_graph import request_key
-from .replay import samples
+from .replay import coordinate, samples, scene_path
 
 
 @dataclass(frozen=True)
@@ -65,6 +65,34 @@ class Readback:
         if self.calibration:
             summary["calibration"] = True
         return summary
+
+
+def compare_inputs(before, after):
+    """Return comparable observations even when neither replay produced a target check."""
+    if (before.calibration or after.calibration or request_key(before.spec) != request_key(after.spec)
+            or not before.input_samples or not after.input_samples):
+        return []
+    if "scene" in before.spec["args"]:
+        try:
+            if scene_path(before.spec["args"], before.output) != scene_path(after.spec["args"], after.output):
+                return []
+        except (AttributeError, TypeError, ValueError):
+            return []
+    rows = []
+    for index in sorted(before.input_samples & after.input_samples):
+        initial, candidate = before.samples[index], after.samples[index]
+        position = coordinate(initial)
+        match = evidence.replay_match(candidate["value"], initial["value"])
+        if position is None or position != coordinate(candidate) or match is None:
+            continue
+        if ("node_reference" in initial) != ("node_reference" in candidate):
+            continue  # Distinguish a node reference from an ordinary string.
+        rows.append({"sample": index, "step": initial["step"], "node": initial["node"],
+                     "property": initial["property"], "before": initial["value"], "after": candidate["value"],
+                     "before_tick": initial["physics_tick"], "after_tick": candidate["physics_tick"],
+                     "changed": not match})
+    # Surface changed rows without dropping their schema or pointer.
+    return sorted(rows, key=lambda entry: not entry["changed"])[:8]
 
 
 def _bound_check(row, readbacks, *, require_input):

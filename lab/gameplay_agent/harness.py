@@ -138,7 +138,7 @@ class Harness:
         if self.graph is not None:
             self.graph.invalidate(relative(self.workspace, path) if single_destination else None)
 
-    def observe(self, spec, writable=False, *, trial_workspace=None):
+    def observe(self, spec, writable=False, *, trial_workspace=None, operation_timeout=None):
         # Frozen checks and hypothesis probes use the default read-only permission.
         # Model-selected writes additionally pass through the task's file policy.
         name, args = spec["tool"], spec["args"]
@@ -170,7 +170,10 @@ class Harness:
                 # Tool plugins must not mutate the replay specification that
                 # will be reused on later candidates.
                 context = self if extra.contextual else (trial_workspace or self.workspace)
-                output = extra.handler(context, deepcopy(args), self.remaining())
+                timeout = self.remaining()
+                if operation_timeout is not None:
+                    timeout = min(timeout, operation_timeout)
+                output = extra.handler(context, deepcopy(args), timeout)
             else:
                 output = self.workspace.run(name, args, writable=writable)
             ok = True
@@ -180,9 +183,9 @@ class Harness:
         if len(output) > 20000:
             output = output[:20000] + "\n[truncated]"
         self.observation_id += 1
-        provenance = {"scope": "owner_trial"} if trial_workspace is not None else {}
+        provenance = {"scope": "owner_trial"} if trial_workspace is not None else {"observation_id": self.observation_id}
         if self.graph is not None and trial_workspace is None:
-            provenance = {"observation_id": self.observation_id, "evidence_revision": self.graph.revision}
+            provenance["evidence_revision"] = self.graph.revision
         self.log("tool_call", tool=name, args=args, ok=ok, output=output, native_call=engine_call,
                  seconds=round(time.monotonic()-started, 3),
                  **provenance)
@@ -215,6 +218,10 @@ class Harness:
         if name in ("repair", "review") and self.interactions:
             instruction += (" Use the frozen inputs and gameplay outcome checks from the reproduction role. "
                             "For a partial recovery, identify the first remaining failed outcome in the trace.")
+        if handoff.get("exploratory_comparison"):
+            instruction += (" The paired observations were measured with an exploratory input sequence. "
+                            "Check whether that sequence reached the reported interaction. Follow the publicly "
+                            "required progression beyond the local repair when the task calls for end-to-end play.")
         if writable and "verify_owner_edit" in self.modules.tools and "verify_owner_edit" not in self.modules.disabled:
             instruction += (" For an uncertain asset owner, use verify_owner_edit with a failed frozen gameplay "
                             "check and one scoped edit. Promote only by that tool when possible. Inconclusive "
@@ -492,6 +499,29 @@ class Harness:
         index = observation_index(spec)
         return (interaction is not None and index is not None
                 and index in interaction.sample_indices(spec["args"], output))
+
+    def compare_unbound_inputs(self, diagnosis):
+        """Remeasure the latest actual interaction after a write, even without a target check."""
+        interaction = diagnosis.get("reproduction", {}).get("observed_interaction", {})
+        baseline = self.baseline_readbacks.get(interaction.get("readback", {}).get("observation_id"))
+        if baseline is None or baseline.calibration or not baseline.input_samples:
+            return None
+        spec = baseline.spec
+        adapter = self.interactions.get(spec["tool"])
+        limit = self.limits.native_calls
+        if adapter is None or (limit is not None and self.native_calls >= limit):
+            return None
+        # Leave the following review the rest of the wall-time allowance.
+        ok, output = self.observe(spec, operation_timeout=self.remaining() / 2)
+        result = {"baseline_event": baseline.event, "candidate_event": self.observation_id}
+        candidate = (replay_review.Readback.from_result(self.observation_id, spec, output, interaction=adapter)
+                     if ok else None)
+        rows = replay_review.compare_inputs(baseline, candidate) if candidate is not None else []
+        result.update(status="exploratory" if rows else "unmeasured", observations=rows)
+        if not ok:
+            result["reason"] = output[:500]
+        self.log("exploratory_input_comparison", **result)
+        return result
 
     def check(self, specs, *, baseline_readbacks=None):
         reads = 0

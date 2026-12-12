@@ -10,6 +10,7 @@ import stat
 from tempfile import TemporaryDirectory
 
 from .project import prepare_project
+from .public_context import contract_excerpt
 from .staging import copy_tree as _copy_tree, relative_path as _relative, tree as _tree
 
 
@@ -76,17 +77,15 @@ def _swe(source, run):
     prompt = (workspace / "PROMPT.md").read_text(encoding="utf-8-sig")
     reported_symptom = None
     if mode == "bugfix":
-        # Give each role the public objective and step-by-step symptom at the outset.
+        # Preserve public acceptance and progression even when most of the file is omitted.
         material = []
         for name in ("BUGFIX_TASK.md", "BUG_REPORT.md", "GAMEPLAY_REQUIREMENTS.md"):
             path = workspace / name
             if path.is_file():
-                with path.open(encoding="utf-8-sig") as stream:
-                    text = stream.read(4097)
+                excerpt, prefix = contract_excerpt(path)
                 if name == "BUG_REPORT.md":
-                    reported_symptom = text[:4096]
-                suffix = "\n[Excerpt. Read the full file if needed.]" if len(text) > 4096 else ""
-                material.append(f"Public task material, {name}\n{text[:4096]}{suffix}")
+                    reported_symptom = prefix
+                material.append(f"Public task material, {name}\n{excerpt}")
         if material:
             prompt = "\n\n".join([*material, prompt])
     layout = {

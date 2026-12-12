@@ -16,6 +16,8 @@ ROLES = {
         "event wiring or data. When the requested behavior is missing, identify the implementation gap. "
         "For a task with several reported failures, name each failing interaction and its possible "
         "owner separately in the summary. Keep measured failures distinct from cases not yet inspected. "
+        "If the public acceptance spans several scenes or stages, trace the required progression after identifying "
+        "the initial symptom. Inspect later interaction prerequisites independently. "
         'Return a JSON report such as {"report":{"summary":"H1 script condition, H2 scene override",'
         '"hypotheses":["H1","H2"],"probes":[{"tool":"read","args":{"path":"scene.tscn"},'
         '"predictions":{"H1":"door_a_locked = false","H2":"door_a_locked = true"}}],'

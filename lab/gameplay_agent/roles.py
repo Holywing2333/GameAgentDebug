@@ -57,6 +57,15 @@ ROLES = {
         "Use purpose regression for a neighboring passing behavior. "
         "Use an empty checks list when the attempt did not measure a relevant outcome."
     ),
+    "progression": Role(
+        "Audit the later transitions required by the public gameplay contract on the untouched project. "
+        "Use the local diagnosis as context, then inspect a later required interaction or ending independently. "
+        "Prefer a small engine observation at its exact scene and actor. If the relevant input is unavailable, "
+        "trace the authored prerequisite and explain the missing measurement. Identify the earliest break in the "
+        "remaining progression and distinguish measured evidence from suspicions. "
+        'Return a summary and findings such as {"report":{"summary":"The later trigger needs a support check",'
+        '"findings":[{"observation_id":21,"summary":"The collision query missed under the trigger"}]}}.'
+    ),
     "repair": Role(
         "Resolve the reported gameplay problem in the candidate workspace. Inspect the handoff and measured "
         "evidence. Once an observed mechanism explains the symptom, persist one tightly scoped change and measure "

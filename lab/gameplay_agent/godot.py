@@ -45,7 +45,8 @@ DESCRIPTION = (
     'after a script call can precede engine synchronization. If a setup call abbreviates the scenario, '
     'identify the starting condition of that replay and keep cold-start evidence separate. In exploratory '
     'replays, allow_partial:true retains available property observations and records each failed read. '
-    'The replay returns declared input_actions, dispatched input_events, and public methods on the scene root and its actors.'
+    'The replay returns declared input_actions, dispatched input_events, and public methods. Set sample_bodies:true '
+    'to discover exact spatial landmark paths, actor positions, and argument signatures for player and scene root methods.'
 )
 MARKER = b"GAMEPLAY_REPLAY_RESULT="
 PROBE = Path(__file__).with_name("godot_probe.gd")

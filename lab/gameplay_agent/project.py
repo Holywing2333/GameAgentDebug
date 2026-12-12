@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 
+from .public_context import progression_sections
 from .staging import copy_tree, relative_path
 
 
@@ -21,6 +22,7 @@ class ProjectTask:
     task_id: str
     metadata: dict
     benchmark: str = "project"
+    progression: tuple = ()
 
     @staticmethod
     def writable(path):
@@ -66,7 +68,8 @@ def prepare_project(source, run, prompt_file, engine=None, *, keep_unreal_binari
     copy_tree(source, workspace, generated, omit_names=OMIT_NAMES)
     return ProjectTask(workspace, prompt, engine, source.name,
                        {"project_source": str(source), "prompt": str(prompt_file.resolve()),
-                        "scene": "developer", "agent_budget_seconds": 1200})
+                        "scene": "developer", "agent_budget_seconds": 1200},
+                       progression=progression_sections(prompt, prompt_file.name))
 
 
 def describe_changes(before, after):

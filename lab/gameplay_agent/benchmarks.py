@@ -42,6 +42,7 @@ class Task:
     asset_roots: tuple = ()
     hashes: dict = field(default_factory=dict, repr=False)
     reported_symptom: str | None = field(default=None, repr=False)
+    progression: tuple = ()
 
     def writable(self, path):
         if not isinstance(path, (str, Path)):
@@ -76,15 +77,18 @@ def _swe(source, run):
     _copy_tree(package / "visible", workspace)
     prompt = (workspace / "PROMPT.md").read_text(encoding="utf-8-sig")
     reported_symptom = None
+    progression = ()
     if mode == "bugfix":
         # Preserve public acceptance and progression even when most of the file is omitted.
         material = []
         for name in ("BUGFIX_TASK.md", "BUG_REPORT.md", "GAMEPLAY_REQUIREMENTS.md"):
             path = workspace / name
             if path.is_file():
-                excerpt, prefix = contract_excerpt(path)
+                excerpt, prefix, sections = contract_excerpt(path)
                 if name == "BUG_REPORT.md":
                     reported_symptom = prefix
+                if name == "GAMEPLAY_REQUIREMENTS.md":
+                    progression = sections
                 material.append(f"Public task material, {name}\n{excerpt}")
         if material:
             prompt = "\n\n".join([*material, prompt])
@@ -108,7 +112,7 @@ def _swe(source, run):
                 "visual_judge": matrix.get("visual_judge"), "release": receipt.get("release"),
                 "agent_budget_seconds": (matrix.get("agent") or {}).get("timeout_s")}
     return Task("swe-game", workspace, prompt, manifest["target_engine"], case or game, metadata,
-                reported_symptom=reported_symptom)
+                reported_symptom=reported_symptom, progression=progression)
 
 
 def _ce(source, run, sample):

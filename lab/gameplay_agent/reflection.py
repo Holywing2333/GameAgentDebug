@@ -45,6 +45,7 @@ class ReflectionPolicy:
     retain_measured_candidate: bool = False
     input_reproduction: bool = False
     compare_unbound_inputs: bool = False
+    audit_progression: bool = False
 
 
 POLICIES = {
@@ -54,7 +55,7 @@ POLICIES = {
                                      independent_reproduction=True, retain_measured_candidate=True),
 }
 POLICIES["interaction-review"] = replace(POLICIES["replay-review"], input_reproduction=True,
-                                         compare_unbound_inputs=True)
+                                         compare_unbound_inputs=True, audit_progression=True)
 
 
 def _attempt_budget(harness, revision):

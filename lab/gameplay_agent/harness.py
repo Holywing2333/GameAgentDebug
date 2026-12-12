@@ -288,14 +288,14 @@ class Harness:
         if self.interactions.keys() & (pending_replay | reserved_replay):
             replay_system += ("\nDispatch an actual gameplay input, advance physics, and sample the result. "
                               "Choose a configured action from input_context. Put setup calls before the input. "
-                              "If a calibration was returned, use its live actor addresses and move to the reported "
-                              "interaction before checking the outcome.")
+                              "Use returned scene_landmarks and setup_signatures to start near the reported interaction "
+                              "when possible. Then send normal player input and measure the outcome.")
         context = {"engine": self.task.engine, "task_prompt": self.task.prompt, "handoff": handoff}
         prefix = [{"role": "system", "content": system}, {"role": "user", "content": encode(context)}]
 
         def result(spec, permitted_write, *, calibration=False):
             ok, output = self.observe(spec, writable=permitted_write)
-            if name in ("diagnose", "reproduce") and ok:
+            if name in ("diagnose", "reproduce", "progression") and ok:
                 location = {field: value for field, value in spec["args"].items()
                             if field in ("path", "start", "query", "scene", "object", "property", "graph", "node")}
                 self.diagnostic_observations.append({"observation_id": self.observation_id, "tool": spec["tool"],
@@ -649,6 +649,35 @@ class Harness:
                     break
         return ({**plan, "runtime_observations": observations} if observations else plan), before
 
+    def _audit_progression(self, plan):
+        """Give a separate read-only role the acceptance stages beyond the local symptom."""
+        references = getattr(self.task, "progression", ())
+        remaining = self.limits.calls - self.calls
+        allowance = min(5, (remaining - 3) // 3)
+        if (not self.reflection_policy.audit_progression or "progression" not in self.modules.roles
+                or not references or allowance < 2):
+            return None
+        start = self.observation_id
+        report = self.stage("progression", {
+            "public_progression": references,
+            "initial_diagnosis": plan.get("summary"),
+            "local_reproduction": plan.get("reproduction", {}),
+        }, allowance, allow_incomplete=True)
+        observations = [row for row in self.diagnostic_observations if row["observation_id"] > start]
+        measured = {row["observation_id"] for row in observations}
+        findings = report.get("findings", []) if report else []
+        if not isinstance(findings, list):
+            findings = []
+        accepted = [{key: row[key] for key in ("observation_id", "summary")}
+                    for row in findings[:8] if isinstance(row, dict)
+                    and type(row.get("observation_id")) is int and row["observation_id"] in measured
+                    and isinstance(row.get("summary"), str)]
+        audit = {"public_progression": references, "observations": observations, "findings": accepted}
+        if report and isinstance(report.get("summary"), str):
+            audit["summary"] = report["summary"][:1600]
+        self.log("progression_audit", **audit)
+        return audit
+
     def execute(self):
         """Measure the initial candidate, repair it, then verify with the same checks."""
         constraints = {}
@@ -673,6 +702,8 @@ class Harness:
         # Capture observations on the untouched copy before granting any write permission.
         before = self.check(plan["checks"])
         plan, before = self._reproduce(plan, before)
+        if (progression := self._audit_progression(plan)) is not None:
+            plan["progression_audit"] = progression
         self.frozen_checks = tuple(plan["checks"])
         measured = self.modules.policies[self.policy](plan, limit=self.limits.probes, observe=self.observe)
         state = {"diagnosis": plan, "localization": measured, "before": before}

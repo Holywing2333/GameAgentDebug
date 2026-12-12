@@ -109,6 +109,8 @@ MAGIS 将定位、实施和质量复核分交不同角色，以审核结果驱�
 
 公开需求过长时，输入适配器按 Markdown 章节提取验收条件、推进过程和适用范围，并保留原文行号供各角色核对。候选保存后，如果原工程已经执行过输入但未能建立冻结目标检查，Harness 可重新运行该探索序列。比较使用同一解析场景、同一动作阶段与可比的读数类型。复核角色收到前后观测事件及读数差异，利用它们确认已到达的交互和仍需验证的流程。探索比较与官方评分分别保留各自的测量凭据。
 
+公开任务明确描述关卡推进或结局时，`interaction-review` 可在原工程上安排只读的流程核查。该角色独立追踪后续交互的触发条件，修复角色接收它实际读取的资产和观测编号。Harness 将核查纳入既有调用预算，并校对报告引用是否属于该角色的实际操作。局部复现与后续流程共用同一证据图。
+
 Godot 适配器从当前工程读取场景与 InputMap 动作，并从原生重放返回动作步骤和物理帧号。一个检查可验证交互的终点，同一重放的其他样本可验证中间状态及附近的回归行为。缺少输入证据接口的引擎继续使用通用重放复核，运行记录可查到该能力的可用状态。
 
 当复现角色只提出被动读数，且公开故障描述能唯一对应工程的一项动作时，适配器可以执行一次短时校准，返回实际响应的角色地址和运动读数。Harness 为原始交互验证与候选复测保留预算，并把校准与故障重放分别记录。冻结目标检查需要绑定复现角色对所报告交互的实测结果。
@@ -121,7 +123,7 @@ Godot 重放可用 `until` 在有界帧数内检测着地、越过阈值或机�
 
 通过 `--plugin /path/to/local_extension.py` 为一次运行注册扩展。插件由实验者维护，在宿主 Python 中加载。模块在每次运行开始时组装，每个插件文件的摘要写入凭据。
 
-- **角色**在 `modules.roles` 中替换 `diagnose`、`repair`、`review`。保留各阶段报告字段，定位返回 `hypotheses`、`probes`、`checks`，复核返回布尔值 `revise`。
+- **角色**在 `modules.roles` 中替换 `diagnose`、`reproduce`、`progression`、`repair` 和 `review`。定位报告给出假设与探针，复现报告引用实测样本，流程核查报告引用本角色的观测编号，复核报告给出布尔值 `revise`。
 - **工具**以 `Tool(description, writable, handler, native=False, single_destination=False)` 注册在 `modules.tools`。处理函数接收 `(workspace, args, remaining_seconds)` 并返回文本。写工具用 `args.path` 接收目的路径并通过工作区写入。确认候选侧变化限于该文件及新建的父目录后，可声明 `single_destination=True` 参与恢复。原生调用计入共享预算。
 - **声明试改**通过 `modules.replay_tools` 注册符合步骤、对象、属性、相对帧和值约定的原生重放工具。将一次只改一个声明的受信编辑器注册进 `modules.trial_editors`，其影响回调接收 `(workspace, scene, edit_args, observed_peers)`。Harness 单独验证试改的文件范围与实际行为。
 - **策略**在 `modules.policies` 中注册接受 `(plan, *, limit, observe)` 的函数。函数用只读 `observe` 获得 `(ok, output)`，返回 `remaining` 与 `trace`。下面注册一个沿用固定序执行的策略以验证装载和阶段交接。

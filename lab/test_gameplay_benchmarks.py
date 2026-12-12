@@ -34,6 +34,8 @@ class BenchmarkTests(unittest.TestCase):
             self.assertIn("Reach the second room by riding the lift.", task.prompt)
             self.assertIn("Clear both rooms with ordinary controls.", task.prompt)
             self.assertIn("[Lines 268", task.prompt)
+            self.assertEqual(task.progression, ({"document": "GAMEPLAY_REQUIREMENTS.md",
+                                                 "heading": "Progression", "line": 268},))
             self.assertNotIn("Fenced sample must not become a requirement.", task.prompt)
             self.assertNotIn("evaluator-only sequence", task.prompt)
 

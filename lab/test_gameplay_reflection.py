@@ -200,6 +200,32 @@ class ReflectionTests(unittest.TestCase):
             review, _ = json.JSONDecoder().raw_decode(requests[-1]["messages"][1]["content"])
             self.assertEqual(review["handoff"]["exploratory_comparison"], pair)
 
+    def test_progression_role_hands_off_only_its_read_observations(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            project.mkdir()
+            (project / "doors.txt").write_text("first=closed\nlater=blocked", encoding="utf-8")
+            prompt = root / "task.md"
+            prompt.write_text("# Tasks\n\n## Progression\nEnter both rooms and leave the building.", encoding="utf-8")
+            read = action("read", path="doors.txt")
+            edit = action("edit", path="doors.txt", old="first=closed", new="first=open")
+            turns = [report(hypotheses=["door"], probes=[], checks=[]), edit, read,
+                     report(summary="The later exit needs independent evidence", findings=[
+                         {"observation_id": 2, "summary": "The later exit condition is blocked."},
+                         {"observation_id": 1, "summary": "The attempted write is not evidence."},
+                     ]), edit, report(summary="Opened the initial door"), report(revise=False)]
+            audit, _, requests = run_case(project, prompt, root / "run", "interaction-review", turns,
+                                          "--max-revisions", "0")
+            discovery = audit["diagnosis"]["progression_audit"]
+            self.assertEqual(discovery["public_progression"][0]["line"], 3)
+            self.assertEqual([row["observation_id"] for row in discovery["findings"]], [2])
+            self.assertEqual([row["tool"] for row in discovery["observations"]], ["read"])
+            self.assertIn("You are the progression agent", requests[1]["messages"][0]["content"])
+            repair, _ = json.JSONDecoder().raw_decode(requests[4]["messages"][1]["content"])
+            self.assertEqual(repair["handoff"]["diagnosis"]["progression_audit"], discovery)
+            self.assertEqual((root / "run/workspace/doors.txt").read_text(), "first=open\nlater=blocked")
+
     def test_unknown_measurement_is_not_a_regression_or_a_pass(self):
         previous = [{"matched": True, "check": {"purpose": "regression"}}]
         current = [{**previous[0], "matched": None}]

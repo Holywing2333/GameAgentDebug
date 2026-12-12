@@ -331,8 +331,8 @@ class GodotTests(unittest.TestCase):
                             '\n[node name="Ground2D" type="StaticBody2D" parent="."]\n'
                             '\n[node name="Shape" type="CollisionShape2D" parent="Ground2D"]\n'
                             'shape = SubResource("RayBox2D")\n'
-                            '\n[node name="Point2D" type="Node2D" parent="."]\nposition = Vector2(0, -10)\n')
-            trace = {**TRACE, "steps": [*TRACE["steps"][:3],
+                            '\n[node name="Point2D" type="Marker2D" parent="."]\nposition = Vector2(0, -10)\n')
+            trace = {**TRACE, "sample_bodies": True, "steps": [*TRACE["steps"][:3],
                      {"observe": ["./door_c:is_open", "./door_c:opens_on_use", ".:player_has_key"]},
                      {"call": "snapshot", "args": [{"position_of": "Landmark", "offset": [1, 0, 0]}],
                       "capture": ["/position/x", "/nodes/0", "/on_floor"]},
@@ -363,6 +363,10 @@ class GodotTests(unittest.TestCase):
             runtime = json.loads(report[len(MARKER):])
             self.assertIn("ui_accept", runtime["input_actions"])
             self.assertIn("snapshot", runtime["scene_methods"]["."])
+            snapshot = next(m for m in runtime["setup_signatures"]["."] if m["method"] == "snapshot")
+            self.assertEqual(snapshot["arguments"], [{"name": "position", "type": "Vector3", "optional": False}])
+            self.assertIn({"node": "Point2D", "class": "Marker2D", "world_position": [0, -10]},
+                          runtime["scene_landmarks"])
             bad = {**TRACE, "steps": [{"call": "unknown", "node": "DOOR_C", "capture": [""]}]}
             spec.write_text(_spec(bad)[1], encoding="utf-8")
             result = subprocess.run(cmd, capture_output=True, env=env, timeout=20)

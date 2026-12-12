@@ -130,6 +130,47 @@ func _body_positions() -> Dictionary:
 	return result
 
 
+func _setup_signatures(actor: Node) -> Array:
+	var script: Script = actor.get_script()
+	var signatures := []
+	if script == null:
+		return signatures
+	for method in script.get_script_method_list():
+		var name := str(method.name)
+		var parameters: Array = method.get("args", [])
+		if parameters.is_empty() or name.begins_with("_") or name.begins_with("@"):
+			continue
+		var required: int = parameters.size() - method.get("default_args", []).size()
+		var arguments := []
+		for index in range(mini(parameters.size(), 8)):
+			var parameter: Dictionary = parameters[index]
+			arguments.append({"name": parameter.name, "type": type_string(int(parameter.type)),
+				"optional": index >= required})
+		signatures.append({"method": name, "arguments": arguments})
+		if signatures.size() >= 10:
+			break
+	return signatures
+
+
+func _scene_context() -> Dictionary:
+	var landmarks := []
+	var signatures := {}
+	for node in _scene_nodes(4096):
+		if (node == current_scene or node is CharacterBody2D or node is CharacterBody3D) and signatures.size() < 6:
+			var methods := _setup_signatures(node)
+			if not methods.is_empty():
+				signatures[str(current_scene.get_path_to(node))] = methods
+		if landmarks.size() >= 24 or not (node is Node2D or node is Node3D):
+			continue
+		if not (node.get_script() != null or node is CollisionObject2D or node is CollisionObject3D
+				or node is Marker2D or node is Marker3D):
+			continue
+		var point: Variant = node.get("global_position")
+		var position := [point.x, point.y, point.z] if node is Node3D else [point.x, point.y]
+		landmarks.append({"node": str(current_scene.get_path_to(node)), "class": node.get_class(), "world_position": position})
+	return {"scene_landmarks": landmarks, "setup_signatures": signatures}
+
+
 func _name_key(value: String) -> String:
 	return value.to_lower().replace("_", "").replace("-", "").replace(" ", "")
 
@@ -377,6 +418,7 @@ func _replay() -> void:
 	var input_events := []
 	var sample_bodies: bool = spec.get("sample_bodies", false)
 	var start_bodies := _body_positions() if sample_bodies else {}
+	var context := _scene_context() if sample_bodies else {}
 	for index in range(spec.steps.size()):
 		var step: Dictionary = spec.steps[index]
 		var condition_result: Dictionary = {}
@@ -464,5 +506,6 @@ func _replay() -> void:
 	}
 	if sample_bodies:
 		result["body_motion"] = {"before": start_bodies, "after": _body_positions()}
+		result.merge(context)
 	print("GAMEPLAY_REPLAY_RESULT=", JSON.stringify(result))
 	quit(0)

@@ -58,6 +58,9 @@ class Tool:
     # A replay adapter may validate that execution reached the intended observation phase.
     replay_observed: Callable | None = None
     interaction: replay_review.InteractionReplay | None = None
+    # Some serialized views include the names of every possible state or pin.
+    # A substring there cannot establish a model-proposed repair target.
+    require_target_selector: bool = False
 
 
 class Modules:
@@ -255,6 +258,10 @@ class Harness:
             instruction += (" Review scene_trials before editing. A retained local trial is already on disk. "
                             "Its local effect does not prove the full interaction. Use the remaining budget for "
                             "unresolved causes and actual player inputs. Reinspect any changed asset before editing.")
+            if getattr(self.task, "progression", ()):
+                instruction += (" Judge each trial against its own required transition in the public progression. "
+                                "Before recommending a reversal, identify contrary evidence, an explicit scope "
+                                "restriction or a regression. A later scene can fail independently of the opening symptom.")
         if writable and "verify_owner_edit" in self.modules.tools and "verify_owner_edit" not in self.modules.disabled:
             instruction += (" For an uncertain asset owner, use verify_owner_edit with a failed frozen gameplay "
                             "check and one scoped edit. Promote only by that tool when possible. Inconclusive "
@@ -311,6 +318,9 @@ class Harness:
             report_system += (' Include summary, hypotheses, probes, and checks inside report. '
                               'Use [] for probes or checks without a grounded observation. '
                               'Use a select pointer only on JSON output, with syntax /observations/0/value.')
+            for key, tool in self.modules.tools.items():
+                if tool.require_target_selector and not tool.writable and key not in self.modules.disabled:
+                    report_system += f" Targets using {key} require a select pointer. {tool.description}"
         replay_system = (f"{identity} Reproduce the symptom on the original candidate with a small native replay. "
                          'Return one JSON action as {"tool":"name","args":{}}. Use one of these replay tools.\n'
                          + "\n".join(f"{key}: {self.modules.tools[key].description}"
@@ -383,6 +393,13 @@ class Harness:
             while sum(len(m["content"]) for m in history) > 48000 and len(history) >= 2:
                 del history[:2]
             messages = prefix + history
+            if name == "scene_decision" and history:
+                # In a shared dialogue the preceding decision can otherwise
+                # appear more recent than the new instance and its valid IDs.
+                messages = [prefix[0], {"role": "user", "content": encode({
+                    "engine": self.task.engine, "task_prompt": self.task.prompt})}, *history]
+                messages[-1] = {"role": "user", "content": messages[-1]["content"] +
+                                "\nCurrent scene decision handoff:\n" + encode(handoff)}
             turns_left = allowance - i
             report_only = turns_left <= report_turns
             replay_gate = pending_replay or (reserved_replay if turns_left <= report_turns + replay_turns else ())
@@ -628,6 +645,12 @@ class Harness:
         replay_tools = self.modules.replay_tools if self.reflection_policy.independent_reproduction else ()
         rows = evidence.check(specs, observe, share_observations=self.reflection_policy.share_observations,
                               typed_replays=replay_tools)
+        for row in rows:
+            spec = row["check"]
+            reader = self.modules.tools.get(spec["tool"])
+            if (reader and reader.require_target_selector and spec["purpose"] == "target"
+                    and "select" not in spec and spec not in self.developer_checks):
+                row.update(matched=None, unmeasured_reason="A structural target needs an explicit JSON selector.")
         if self.interactions:
             for row in rows:
                 spec = row["check"]

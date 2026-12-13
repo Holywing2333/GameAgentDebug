@@ -75,6 +75,25 @@ def scripted_gateway(turns):
 
 
 class ProtocolTest(unittest.TestCase):
+    def test_shared_scene_decision_keeps_history_before_current_instance(self):
+        prompts = []
+
+        def complete(messages, **_):
+            prompts.append(messages)
+            return Reply(json.dumps(report(decision="keep", reason="no signal")), "fixture", {})
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            task = SimpleNamespace(engine="custom", prompt="Review the course")
+            h = Harness(task, Workspace(root), SimpleNamespace(complete=complete), Modules(), Limits(), root, single=True)
+            h.shared.extend([{"role": "assistant", "content": "previous rail"},
+                             {"role": "user", "content": "previous receipt"}])
+            h.stage("scene_decision", {"instance": "new ferry"}, 1)
+        self.assertEqual([m["role"] for m in prompts[0]], ["system", "user", "assistant", "user"])
+        self.assertIn("previous rail", prompts[0][2]["content"])
+        self.assertIn("new ferry", prompts[0][-1]["content"])
+        self.assertNotIn("new ferry", h.shared[1]["content"])
+
     def test_editor_in_reads_must_be_resubmitted_explicitly(self):
         calls, prompts = [], []
         edit = action("save_graph", path="local.asset")

@@ -169,6 +169,17 @@ def blueprint(workspace, args, output, batch):
         return batch.node("pin", [path, name, node, port, direction], f"{node}.{port}", path=path,
                           graph=name, object=node, pin=port, direction=direction, **data)
 
+    if "edge" in args:
+        edge = args["edge"]
+        src = pin(edge["from_node"], edge["from_pin"], "out")
+        dst = pin(edge["to_node"], edge["to_pin"], "in")
+        batch.link(batch.root, "checks_source", src)
+        batch.link(batch.root, "checks_destination", dst)
+        if data["connected"] is True:
+            batch.link(src, "wired_to", dst, reverse=True)
+        batch.selectors["/connected"] = dst
+        return
+
     for index, row in enumerate(data):
         node = row["id"]
         symbol = batch.node("blueprint_node", [path, name, node], row["title"], path=path, graph=name, object=node)

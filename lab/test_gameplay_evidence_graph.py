@@ -204,6 +204,47 @@ PrefabInstance:
             self.assertEqual(result["locations"][1]["evidence_path"][-1],
                              {"from": "Use.then", "relation": "wired_to", "to": "Timeline.PlayFromStart", "event": 1})
 
+    def test_blueprint_edge_requires_consistent_endpoints_and_an_explicit_target(self):
+        edge = {"from_node": "Sensor", "from_pin": "ready", "to_node": "Motor", "to_pin": "resume"}
+        source = {"name": "ready", "direction": "out", "value": "", "links": []}
+        dest = {"name": "resume", "direction": "in", "value": "", "links": []}
+        nodes = [{"id": "Sensor", "title": "Sensor", "pins": [source]},
+                 {"id": "Motor", "title": "Motor", "pins": [dest]}]
+        view = {"graphs": [{"name": "Logic", "nodes": nodes}]}
+        args = {"path": "Content/Ferry.uasset", "graph": "Logic", "edge": edge}
+        self.assertFalse(json.loads(Blueprint.page(view, args))["connected"])
+        with self.assertRaises(ValueError):
+            Blueprint.page(view, {**args, "edge": {**edge, "to_pin": "typo"}})
+        source["links"].append({"node": "Motor", "pin": "resume"})
+        with self.assertRaises(ValueError):
+            Blueprint.page(view, args)
+        dest["links"].append({"node": "Sensor", "pin": "ready"})
+        self.assertTrue(json.loads(Blueprint.page(view, args))["connected"])
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            editor = root / "Engine/Binaries/Win64/UnrealEditor-Cmd.exe"
+            editor.parent.mkdir(parents=True)
+            editor.touch()
+            asset = root / args["path"]
+            asset.parent.mkdir()
+            asset.touch()
+            adapter, modules = Blueprint(root, root), Modules()
+            adapter.graphs[asset] = (adapter._signature(asset), view)
+            adapter.register(modules)
+            modules.graph = EvidenceGraph(EXTRACTORS)
+            literal = {**action("bp_graph", path=args["path"], graph="Logic"), "purpose": "target", "expect": "resume"}
+            typed = {**action("bp_graph", **args), "purpose": "target", "select": "/connected", "expect": True}
+            harness = Harness(None, Workspace(root), None, modules, Limits(native_calls=0), root)
+            checks = [literal, typed, {**literal, "purpose": "regression"}]
+            self.assertEqual([r["matched"] for r in harness.check(checks)], [None, True, True])
+            self.assertTrue(any(row.get("pin") == "resume"
+                                for row in modules.graph.locate(check_index=1)["locations"]))
+            harness.developer_checks = [literal]
+            self.assertTrue(harness.check([literal])[0]["matched"])
+            source["links"].clear()
+            dest["links"].clear()
+            self.assertFalse(harness.check([typed])[0]["matched"])
+
     def test_blueprint_link_only_patch_defaults_absent_operation_lists(self):
         link = {"from_node": "Action", "from_pin": "then", "to_node": "Effect", "to_pin": "execute"}
         draft = {"graph": "EventGraph", "add_links": [link]}

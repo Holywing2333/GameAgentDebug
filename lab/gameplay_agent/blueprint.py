@@ -60,13 +60,37 @@ class Blueprint:
         return normalized
 
     @staticmethod
+    def _connected(nodes, link):
+        """Distinguish absent edges from misspelled pins and incomplete graph dumps."""
+        if (not isinstance(link, dict) or link.keys() != PATCH_FIELDS["add_links"]
+                or any(not isinstance(v, str) or not v.strip() for v in link.values())):
+            raise ValueError("An edge needs from_node, from_pin, to_node and to_pin.")
+
+        def points_at(side, direction, other):
+            matches = [p for n in nodes if n["id"] == link[side + "_node"] for p in n["pins"]
+                       if p["direction"] == direction and p["name"] == link[side + "_pin"]]
+            if len(matches) != 1:
+                raise ValueError("Expected one known " + direction + " pin on the specified node.")
+            return any(row["node"] == link[other + "_node"] and row["pin"] == link[other + "_pin"]
+                       for row in matches[0]["links"])
+
+        connected = points_at("from", "out", "to")
+        if connected != points_at("to", "in", "from"):
+            raise ValueError("The two native endpoints disagree about the edge.")
+        return connected
+
+    @staticmethod
     def page(graph, args):
         selected = args.get("graph")
+        if "edge" in args and (not selected or "node" in args or "offset" in args):
+            raise ValueError("Supply path, graph and edge without node or offset for a connection check.")
         if not selected:
             return json.dumps([{"name": g["name"], "nodes": len(g["nodes"])} for g in graph["graphs"]])
         nodes = next((g["nodes"] for g in graph["graphs"] if g["name"] == selected), None)
         if nodes is None:
             raise ValueError("Graph not found")
+        if "edge" in args:
+            return json.dumps({"connected": Blueprint._connected(nodes, args["edge"])})
         offset = int(args.get("offset", 0))
         if offset < 0:
             raise ValueError("offset must be >= 0")
@@ -150,8 +174,11 @@ class Blueprint:
     def register(self, modules):
         modules.tools["bp_graph"] = Tool(
             "args {path, graph?, node?, offset?}. List graphs or six nodes with pins and links. "
-            "Use a graph and exact node ID for a stable check on one node.", False, self.invoke, native=True,
-            requires_engine=self._graph_requires_engine)
+            "For an exact directed connection use {path,graph,edge:{from_node,from_pin,to_node,to_pin}}. "
+            'Check the desired connection with select "/connected" and boolean expect. '
+            "Pin names alone cannot distinguish a wired input from an unused one.",
+            False, self.invoke, native=True, requires_engine=self._graph_requires_engine,
+            require_target_selector=True)
         modules.tools["bp_edit"] = Tool(
             "args {path, patch:{graph,add_nodes?,remove_links?,add_links?}}. Omitted operation lists are empty. "
             "Optional add_nodes uses [{id,function}]. Only add nodes that the actual gameplay fix needs. "

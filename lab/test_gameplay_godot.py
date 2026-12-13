@@ -12,9 +12,10 @@ from gameplay_agent import evidence, reflection
 from gameplay_agent.godot import (GodotReplay, MARKER, PROBE, _spec, calibrate_interaction,
                                   interaction_samples, planned_interaction)
 from gameplay_agent.harness import Harness, Limits, Modules, Tool
+from gameplay_agent.public_context import mechanic_passages
 from gameplay_agent.replay import coordinate, observed_after_step, samples, scene_path
 from gameplay_agent.scene_contrast import _connects_heights, _peer_outliers, _run_up, contrast_scenes
-from gameplay_agent.scene_trials import _candidate, _effect, _selected_control
+from gameplay_agent.scene_trials import _candidate, _effect, _requirements, _selected_control
 from gameplay_agent.workspace import Workspace
 
 
@@ -26,6 +27,27 @@ TRACE = {"scene": "res://world.tscn", "steps": [
 
 
 class GodotTests(unittest.TestCase):
+    def test_current_mechanic_retrieves_the_public_rule_and_keeps_line_numbers(self):
+        task = SimpleNamespace(benchmark="project", progression=[{"document": "play.md", "line": 1}],
+                               prompt="# Progression\nBoard a raft.\nUse a wind switch to raise the bridge.\n"
+                                      "A switch also controls the lamps.\nAvoid lava.")
+        document, lines = _requirements(SimpleNamespace(task=task))
+        self.assertEqual(document["origin"], "task_prompt")
+        for name in ("WindSwitch", "wind_switch_2"):
+            matches = mechanic_passages(lines, [name, "switch_offset"])
+            self.assertEqual([row["line"] for row in matches], [3, 4])
+            self.assertEqual(matches[0]["excerpt"], task.prompt.splitlines()[2])
+        self.assertFalse(mechanic_passages(lines, ["torch"]))
+
+    def test_document_passages_use_only_successful_readbacks(self):
+        task = SimpleNamespace(progression=[{"document": "play.md", "line": 80}])
+        reader = SimpleNamespace(task=task, observation_id=5, observe=lambda spec: (True, "26: Wind rail\n27: Stop"))
+        doc, lines = _requirements(reader)
+        self.assertEqual(doc["observation_id"], 5)
+        self.assertEqual(lines[0], (26, "Wind rail"))
+        reader.observe = lambda spec: (False, "27: unavailable")
+        self.assertEqual(_requirements(reader), ({}, []))
+
     def test_cadence_match_needs_an_unambiguous_mechanical_peer(self):
         def row(index, period, axis="x", size=12, scale=1):
             return {"path": f"room{index}.tscn", "node": "Shuttle", "script": "res://shuttle.gd",

@@ -7,6 +7,7 @@ import re
 from tempfile import TemporaryDirectory
 
 from .owner_trial import _assert_footprint
+from .public_context import mechanic_passages
 from .replay import samples, scene_path
 from .scene_contrast import _motion, same_point
 from .staging import copy_tree
@@ -70,7 +71,28 @@ def _trial(harness, lead, change, probe, control):
         return {"status": "retained", "local_effect": effect, "write_event": harness.observation_id}
 
 
-def _proposal(harness, lead, contrast, probe):
+def _requirements(harness):
+    """Read the public progression document once for all pending instance decisions."""
+    for ref in getattr(harness.task, "progression", ()):
+        if not isinstance(ref, dict) or not isinstance(ref.get("document"), str):
+            continue
+        if getattr(harness.task, "benchmark", None) == "project":
+            # The task prompt may live outside the candidate. Never look up
+            # another workspace file just because it shares the prompt's name.
+            return {"document": ref["document"], "origin": "task_prompt"}, list(
+                enumerate(harness.task.prompt[:96000].splitlines(), 1))
+        line = ref.get("line")
+        start = max(1, line - 55) if type(line) is int else 1
+        ok, output = harness.observe({"tool": "read", "args": {"path": ref["document"],
+                                                               "start": start, "limit": 115}})
+        if ok:
+            rows = [(int(m[1]), m[2]) for row in output.splitlines() if (m := re.match(r"^(\d+): (.+)", row))]
+            return {"document": ref["document"], "observation_id": harness.observation_id}, rows
+        break
+    return {}, []
+
+
+def _proposal(harness, lead, contrast, probe, requirement):
     script = lead.get("script")
     if not isinstance(script, str) or not script.startswith("res://") or not script.endswith(".gd"):
         return None
@@ -86,6 +108,8 @@ def _proposal(harness, lead, contrast, probe):
     context = {"instance": lead, "script_excerpt": source[:5200], "script_read": harness.observation_id,
                "observed_motion": [row for row in contrast["motion"] if row["script"] == script
                                    or (row["path"] == lead["path"] and row["node"] in carriers)]}
+    if requirement:
+        context["public_mechanic"] = requirement
     return harness.stage("scene_decision", context, 1, allow_incomplete=True)
 
 
@@ -154,6 +178,7 @@ def trial_contrasts(harness, contrast, allowance):
         return []
     reserve = sum(row["tool"] in harness.modules.replay_tools for row in harness.frozen_checks)
     results = []
+    document, lines = _requirements(harness) if allowance > 0 else ({}, [])
     for path in sorted(leads)[:min(3, allowance)]:
         lead = leads[path]
         probe = harness.contrast_probes.get(lead["observation_id"])
@@ -163,7 +188,12 @@ def trial_contrasts(harness, contrast, allowance):
         if "motion_match" in lead:
             report["motion_match"] = lead["motion_match"]
         try:
-            decision = _proposal(harness, lead, contrast, probe)
+            identities = [PurePosixPath(lead.get("script") or "").stem, lead["object"].rsplit("/", 1)[-1],
+                          lead["property"], lead.get("sensor", "").rsplit("/", 1)[-1]]
+            excerpts = mechanic_passages(lines, identities)
+            if excerpts:
+                report["public_mechanic"] = {**document, "passages": excerpts}
+            decision = _proposal(harness, lead, contrast, probe, report.get("public_mechanic"))
             report.update(decision=decision, status="deferred")
             control = _selected_control(lead, decision)
             change = _candidate(lead, decision, control)

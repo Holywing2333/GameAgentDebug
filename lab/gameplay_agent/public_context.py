@@ -48,6 +48,32 @@ def progression_sections(text, document):
     return _progression_references(_headings(text[:_DOCUMENT_LIMIT].splitlines()), document)
 
 
+def mechanic_passages(lines, identifiers):
+    """Rank literal public requirements by identifier overlap. No inferred obligations.
+
+    Inputs are (line number, text) pairs from a bounded document window.
+    Both code identifiers and multiword labels can name a mechanic.
+    """
+    def terms(text):
+        text = re.sub(r"([a-z])([A-Z])", r"\1 \2", text)
+        return re.findall(r"[a-z]{3,}|[\u4e00-\u9fff]{2,}", text.casefold())
+
+    labels = [terms(text) for text in identifiers if isinstance(text, str)]
+    ignored = {"node", "object", "area", "default", "script", "position", "offset", "scene", "body"}
+    words = {term for label in labels for term in label} - ignored
+    phrases = {" ".join(label) for label in labels if len(label) > 1 and words.intersection(label)}
+    ranked = []
+    for number, line in lines:
+        tokens = terms(line[:800])
+        overlap = words.intersection(tokens)
+        if not overlap:
+            continue
+        sequence = " " + " ".join(tokens) + " "
+        exact = any(f" {phrase} " in sequence for phrase in phrases)
+        ranked.append((not exact, -len(overlap), number, line[:480]))
+    return [{"line": number, "excerpt": text} for _, _, number, text in sorted(ranked)[:3]]
+
+
 def contract_excerpt(path: Path):
     """Return the excerpt, the literal public prefix, and source progression references."""
     with path.open(encoding="utf-8-sig") as stream:

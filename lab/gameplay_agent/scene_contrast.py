@@ -21,6 +21,57 @@ def same_point(measured, expected):
                     for a, b in zip(measured, expected)))
 
 
+def _run_up(sensor, movers):
+    """Look behind a narrow takeoff ledge for contact before a player leaves the floor."""
+    surfaces = sensor["surfaces"]
+    if len(surfaces) != 2 or not all("half" in row for row in surfaces):
+        return None
+    ledge, floor = surfaces
+    front, back = ledge["point"], floor["point"]
+    horizontal = (0, 2) if len(front) == 3 else (0,)
+    axis = max(horizontal, key=lambda i: abs(front[i] - back[i]))
+    span = front[axis] - back[axis]
+    if abs(span) > ledge["half"][axis] + floor["half"][axis] + 1e-5:
+        return None  # A gap between surfaces prevents inferring a continuous approach.
+    if abs(span) <= floor["half"][axis] or floor["half"][axis] <= ledge["half"][axis]:
+        return None
+    point = list(front)
+    point[axis] = (front[axis] + back[axis]) / 2
+    if any(abs(point[i] - back[i]) >= floor["half"][i] for i in horizontal):
+        return None
+    for actor in movers:
+        deck = actor.get("deck")
+        if not deck or len(deck["point"]) != len(point):
+            continue
+        middle = deck["point"]
+        if (middle[axis] - front[axis]) * span <= 0 or (sensor["origin"][axis] - middle[axis]) * span <= 0:
+            continue
+        if any(abs(front[i] - middle[i]) > deck["half"][i] for i in horizontal if i != axis):
+            continue
+        return {"point": point, "approach_to": actor["node"], "takeoff": front, "floor": back}
+
+
+def _connects_heights(surface, sensor, motions, readings):
+    """Require an observed vertical transfer, allowing one sample of timing uncertainty."""
+    actor = surface["approach_to"]
+    for motion in motions:
+        if motion["node"] != actor or motion["axis"] != "global_position.y":
+            continue
+        for axis in motion["axes"].replace("y", ""):
+            lateral = [row.get("value") for row in readings
+                       if row["node"] == actor and row["property"] == f"global_position.{axis}"]
+            if len(lateral) != len(motion["tick_value"]) or any(type(v) not in (int, float) for v in lateral):
+                return False
+            if max(lateral) - min(lateral) > 1e-4:
+                return False
+        heights = [y + motion["deck"]["offset_y"] for _, y in motion["tick_value"]]
+        step = max(abs(a - b) for a, b in zip(heights, heights[1:]))
+        low, high = sorted([sensor["origin"][1], sensor["world"][1]])
+        return (high > low and max(heights) - min(heights) >= high - low - step
+                and min(heights) <= low + step and max(heights) >= high - step)
+    return False
+
+
 def _probe_steps(targets):
     steps = [{"wait": 2}]
     for sensor in targets["sensors"]:
@@ -85,17 +136,21 @@ def _peer_outliers(motions):
                        "evidence": "isolated scalar on moving instances sharing the same script"}
 
 
-def _support_contrasts(sensors, readings, source):
+def _support_contrasts(sensors, readings, source, motions):
     rays = iter(row for row in readings if row["property"] == "ray_hit")
     for sensor in sensors:
         observed = next(rays)
         supported = []
         for surface in sensor["surfaces"]:
             control = next(rays)
+            if "approach_to" in surface and not _connects_heights(surface, sensor, motions, readings):
+                continue
             if (control.get("value") is True and control.get("hit_node")
                     and same_point(control.get("origin_world"), sensor["world"])):
                 supported.append({"control_id": len(supported), "point": surface["point"], "hit_node": control["hit_node"],
                                   "world_delta_from_owner": _difference(surface["point"], sensor["origin"])})
+                if "approach_to" in surface:
+                    supported[-1]["before_takeoff"] = surface
         if observed.get("value") is False and supported and same_point(observed.get("origin_world"), sensor["world"]):
             yield {**source, "object": sensor["owner"], "property": sensor["property"], "script": sensor.get("script"),
                    "sensor": sensor["node"], "sensor_world": sensor["world"], "owner_world": sensor["origin"],
@@ -110,6 +165,9 @@ def contrast_scenes(discoveries, replay, trace):
         targets = json.loads(discovery.output).get("survey_targets")
         if not targets or not (targets["movers"] or targets["sensors"]):
             continue
+        for sensor in targets["sensors"]:
+            if approach := _run_up(sensor, targets["movers"]):
+                sensor["surfaces"].insert(0, approach)
         args = {**discovery.spec["args"], "sample_bodies": False, "steps": _probe_steps(targets)}
         event, output = replay(args)
         if not output:
@@ -119,10 +177,12 @@ def contrast_scenes(discoveries, replay, trace):
             source = {"path": scene_path(args, output), "observation_id": event, "discovery_id": discovery.event}
         except (ValueError, KeyError, TypeError):
             continue
+        local = []
         for actor in targets["movers"]:
             if series := _motion(actor, readings):
-                motions.append({**source, **actor, **series})
-        leads.extend(_support_contrasts(targets["sensors"], readings, source))
+                local.append({**source, **actor, **series})
+        motions.extend(local)
+        leads.extend(_support_contrasts(targets["sensors"], readings, source, local))
     leads.extend(_peer_outliers(motions))
     for lead in leads[:6]:
         owner = {key: lead[key] for key in ("path", "object", "property")}

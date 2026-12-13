@@ -157,6 +157,22 @@ func _components(point: Variant) -> Array:
 	return [point.x, point.y, point.z] if point is Vector3 else [point.x, point.y]
 
 
+func _box_surface(shape: Node, dimension: int) -> Dictionary:
+	# A rotated or skewed box needs polygon intersection. Keep it out of the
+	# axis-aligned approach estimate rather than using an oversized world AABB.
+	if dimension == TYPE_VECTOR3 and shape is CollisionShape3D and shape.shape is BoxShape3D and not shape.disabled:
+		var basis: Basis = shape.global_transform.basis
+		if basis.is_equal_approx(Basis.IDENTITY):
+			var half: Vector3 = shape.shape.size * 0.5
+			return {"point": _components(shape.to_global(Vector3.UP * half.y)), "half": _components(half)}
+	if dimension == TYPE_VECTOR2 and shape is CollisionShape2D and shape.shape is RectangleShape2D and not shape.disabled:
+		var frame: Transform2D = shape.global_transform
+		if frame.x.is_equal_approx(Vector2.RIGHT) and frame.y.is_equal_approx(Vector2.DOWN):
+			var half: Vector2 = shape.shape.size * 0.5
+			return {"point": _components(shape.to_global(Vector2.UP * half.y)), "half": _components(half)}
+	return {}
+
+
 func _approach_points(nodes: Array[Node], owner_point: Variant, sensor: Variant) -> Array:
 	# Suggest surfaces at the sensor's current elevation. A ray must still confirm support.
 	var candidates := []
@@ -172,8 +188,10 @@ func _approach_points(nodes: Array[Node], owner_point: Variant, sensor: Variant)
 			continue
 		if shape.disabled or not center.is_finite() or not is_equal_approx(center.y, sensor.y):
 			continue
-		candidates.append({"shape": str(current_scene.get_path_to(shape)), "point": _components(center),
+		var surface := _box_surface(shape, typeof(sensor))
+		surface.merge({"shape": str(current_scene.get_path_to(shape)), "point": _components(center),
 			"distance": center.distance_to(owner_point)})
+		candidates.append(surface)
 	candidates.sort_custom(func(first, second): return first.distance < second.distance)
 	return candidates.slice(0, 2)
 
@@ -212,8 +230,17 @@ func _survey_targets(nodes: Array[Node]) -> Dictionary:
 					"surfaces": _approach_points(nodes, point, sensor)})
 				break
 		if moving and not timing.is_empty() and movers.size() < 2:
-			movers.append({"node": str(current_scene.get_path_to(actor)), "script": script.resource_path,
-				"axes": "xyz" if actor is Node3D else "xy", "values": timing})
+			var mover := {"node": str(current_scene.get_path_to(actor)), "script": script.resource_path,
+				"axes": "xyz" if actor is Node3D else "xy", "values": timing}
+			var decks := []
+			for child in actor.get_children():
+				var deck := _box_surface(child, typeof(point))
+				if not deck.is_empty():
+					decks.append(deck)
+			if decks.size() == 1:
+				mover["deck"] = decks[0]
+				mover["deck"]["offset_y"] = decks[0].point[1] - point.y
+			movers.append(mover)
 	return {"movers": movers, "sensors": sensors, "ticks_per_second": Engine.physics_ticks_per_second}
 
 

@@ -75,7 +75,9 @@ ROLES = {
         "interaction, choose ONE control_id from this instance's supported_controls. For a timing parameter "
         "select the measured peer value most consistent with the trajectory, peer count and declared defaults. "
         "For a sensor choose the ray-confirmed point most consistent with the activation side and the available "
-        "time to reach its owner. Prefer the nearest plausible approach if others require extra travel. "
+        "time to reach its owner. A pressure sensor on the takeoff ledge can be skipped by an early jump. "
+        "For contact before boarding, prefer a supported before_takeoff approach if the timer permits the trip. "
+        "For interactions that require proximity, prefer a supported point near the owner. "
         "The harness resolves that ID to a scalar or spatial offset. Keep the original if the observed difference "
         "has no mechanical justification for a change. Preserve unrelated geometry and tuning. "
         'Return {"report":{"decision":"trial","control_id":<integer from supported_controls>,"reason":"why"}} '

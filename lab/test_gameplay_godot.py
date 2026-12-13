@@ -13,7 +13,7 @@ from gameplay_agent.godot import (GodotReplay, MARKER, PROBE, _spec, calibrate_i
                                   interaction_samples, planned_interaction)
 from gameplay_agent.harness import Harness, Limits, Modules, Tool
 from gameplay_agent.replay import coordinate, observed_after_step, samples, scene_path
-from gameplay_agent.scene_contrast import _peer_outliers, contrast_scenes
+from gameplay_agent.scene_contrast import _connects_heights, _peer_outliers, _run_up, contrast_scenes
 from gameplay_agent.scene_trials import _candidate, _effect, _selected_control
 from gameplay_agent.workspace import Workspace
 
@@ -164,6 +164,30 @@ class GodotTests(unittest.TestCase):
         rows[1]["origin_world"] = [100, 12]
         rows[0]["value"] = True
         self.assertIsNone(contrast_scenes([discovery], replay, self.fail))
+
+    def test_pre_jump_control_requires_a_connected_approach_and_a_vertical_transfer(self):
+        ledge = {"point": [12, 60], "half": [8, 2]}
+        floor = {"point": [50, 60], "half": [30, 2]}
+        sensor = {"origin": [-10, 28], "world": [100, 60], "surfaces": [ledge, floor]}
+        lift = {"node": "Lift", "axes": "xy", "deck": {"point": [0, 60], "half": [3, 3], "offset_y": -3}}
+        control = _run_up(sensor, [lift])
+        self.assertEqual(control["point"], [31, 60])
+        self.assertIsNone(_run_up({**sensor, "surfaces": [ledge, {**floor, "point": [60, 60]}]}, [lift]))
+        self.assertIsNone(_run_up({**sensor, "origin": [90, 28]}, [lift]))
+        move = {**lift, "axis": "global_position.y", "tick_value": [[i, 63 - 4*i] for i in range(9)]}
+        lateral = [{"node": "Lift", "property": "global_position.x", "value": 0}] * 9
+        self.assertTrue(_connects_heights(control, sensor, [move], lateral))
+        self.assertFalse(_connects_heights(control, {**sensor, "origin": [-10, 6]}, [move], lateral))
+        self.assertFalse(_connects_heights(control, sensor, [move], lateral[:-1]))
+        lateral[1] = {**lateral[1], "value": 7}
+        self.assertFalse(_connects_heights(control, sensor, [move], lateral))
+
+    def test_run_up_aligns_to_narrow_ledge_and_rejects_an_off_axis_deck(self):
+        sensor = {"origin": [13, 5, 12], "world": [15, 1, 7], "surfaces": [
+            {"point": [12, 1, 8], "half": [2, 1, 1]}, {"point": [11, 1, 2], "half": [4, 1, 5]}]}
+        deck = {"point": [12, 1, 10], "half": [1, 1, 1]}
+        self.assertEqual(_run_up(sensor, [{"node": "Cabin", "deck": deck}])["point"], [12, 1, 5])
+        self.assertIsNone(_run_up(sensor, [{"node": "Cabin", "deck": {**deck, "point": [16, 1, 10]}}]))
 
     def test_contrast_reserves_candidate_calls_and_rejects_unmeasured_motion(self):
         with tempfile.TemporaryDirectory() as temp:

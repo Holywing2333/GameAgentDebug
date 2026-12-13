@@ -56,6 +56,24 @@ class GodotTests(unittest.TestCase):
             after = json.dumps({"observations": [{**measured, **bad}]})
             self.assertIsNone(_effect(sensor, spec, before, after, target))
 
+    def test_timing_trial_resolves_a_peer_id_in_the_current_lead_only(self):
+        motions = [{"script": "res://lift.gd", "path": f"port{i}.tscn", "node": "Lift",
+                    "values": {"duration": value}, "observation_id": i}
+                   for i, value in enumerate((9, 4, 3, 4))]
+        lead, = _peer_outliers(motions)
+        lead["declaration"] = {"anchor": "this-version"}
+        self.assertEqual(lead["supported_controls"], [
+            {"control_id": 0, "value": 3, "peer_count": 1},
+            {"control_id": 1, "value": 4, "peer_count": 2},
+        ])
+        decision = {"decision": "trial", "control_id": 1, "reason": "compare cycle with most peers"}
+        selected = _selected_control(lead, decision)
+        self.assertEqual(_candidate(lead, decision, selected)["args"]["value"], "4")
+        for invalid in (2, -1, True, "1", None):
+            bad = {**decision, "control_id": invalid, "value": "3"}
+            self.assertIsNone(_candidate(lead, bad, _selected_control(lead, bad)))
+        self.assertIsNone(_selected_control(lead, {**decision, "decision": "keep"}))
+
     @unittest.skipUnless(os.getenv("GAMEPLAY_TEST_LINUX_GODOT"), "needs isolated native Godot")
     def test_native_scene_trials_address_two_independent_owners(self):
         from run_gameplay_agent import assemble, parser
@@ -95,8 +113,8 @@ class GodotTests(unittest.TestCase):
 
             def decide(name, handoff, *args, **kwargs):
                 if name == "scene_decision":
-                    choice = {"period": {"value": "1.0"}, "displacement": {"control_id": 0}}
-                    return {"decision": "trial", **choice[handoff["instance"]["property"]], "reason": "exercise test mechanism"}
+                    control, = handoff["instance"]["supported_controls"]
+                    return {"decision": "trial", "control_id": control["control_id"], "reason": "exercise test mechanism"}
                 return {}
 
             with patch.object(harness, "stage", side_effect=decide):

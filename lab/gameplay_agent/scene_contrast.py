@@ -1,6 +1,6 @@
 """Cross-check Godot motion and spatial prerequisites with passive, budgeted replays."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 import json
 import math
 
@@ -75,8 +75,13 @@ def _peer_outliers(motions):
             gap = min(abs(value - other) for other in peers)
             spread = max(peers) - min(peers)
             if gap > spread and not math.isclose(gap, spread, abs_tol=1e-7):
+                # Present a measured value once even when several independent actors support it.
+                counts = Counter(peers)
+                controls = [{"control_id": i, "value": number, "peer_count": counts[number]}
+                            for i, number in enumerate(sorted(counts))]
                 yield {"path": motion["path"], "object": motion["node"], "property": key, "script": motion["script"],
                        "measured": value, "peer_values": peers, "observation_id": motion["observation_id"],
+                       "supported_controls": controls,
                        "evidence": "isolated scalar on moving instances sharing the same script"}
 
 

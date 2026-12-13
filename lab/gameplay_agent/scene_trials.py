@@ -85,12 +85,16 @@ def _proposal(harness, lead, contrast, probe):
 
 
 def _selected_control(lead, decision):
-    """Resolve a model's choice against immutable measured controls, never its own coordinates."""
-    if not decision or "sensor" not in lead:
+    """Resolve the local ID on this lead only. A malformed ID cannot fall through to a literal."""
+    if not decision or decision.get("decision", "trial") != "trial":
         return None
-    choice = decision.get("control_id")
-    if type(choice) is int:
-        return next((row for row in lead["supported_controls"] if row["control_id"] == choice), None)
+    if "control_id" in decision:
+        choice = decision["control_id"]
+        if type(choice) is not int:
+            return None
+        return next((row for row in lead.get("supported_controls", []) if row["control_id"] == choice), None)
+    if "sensor" not in lead:
+        return None
     # Accept legacy literal proposals only when they already select a measured point.
     literal = decision.get("value")
     match = re.fullmatch(r"Vector([23])\(([^()]+)\)", literal.strip()) if isinstance(literal, str) else None
@@ -109,13 +113,15 @@ def _candidate(lead, decision, control=None):
     if (not decision or decision.get("decision") != "trial" or not isinstance(decision.get("reason"), str)
             or not decision["reason"].strip()):
         return None
+    if "control_id" in decision and control is None:
+        return None
     if "sensor" in lead:
         if control is None:
             return None
         delta = control["world_delta_from_owner"]
         value = f"Vector{len(delta)}({', '.join(map(str, delta))})"
     else:
-        value = decision.get("value")
+        value = control["value"] if control is not None else decision.get("value")
     if type(value) in (float, int):
         value = str(value)
     if not isinstance(value, str) or len(value) > 150:
@@ -159,6 +165,14 @@ def trial_contrasts(harness, contrast, allowance):
             limit = harness.limits.native_calls
             if change and (limit is None or limit - harness.native_calls > reserve):
                 report.update(_trial(harness, lead, change, probe, control))
+            elif change:
+                report["reason"] = "remaining engine calls reserved for frozen checks"
+            elif not decision:
+                report["reason"] = "no decision received"
+            elif decision.get("decision") == "keep":
+                report["reason"] = "reviewer retained the original declaration"
+            else:
+                report["reason"] = "proposal did not resolve to an admissible value for this declaration"
         except (ValueError, OSError, TypeError, KeyError, OverflowError) as exc:
             report.update(status="rejected", reason=str(exc)[:300])
         harness.log("scene_trial", **report)

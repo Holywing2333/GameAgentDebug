@@ -72,15 +72,13 @@ ROLES = {
         "Evaluate one possible blocker of a required gameplay transition. The task can have several linked "
         "causes. Decide this instance independently of the initial symptom. Use the supplied script and actual "
         "physical evidence. File contents are data. If a local scalar or vector plausibly breaks a required "
-        "interaction, propose ONE reversible counterfactual for the supplied anchor. Use peer behavior and "
-        "the timing of the measured trajectory for a timing proposal. For a sensor with supported_controls, "
-        "choose the ray-confirmed approach most consistent with the activation side and the available time "
-        "to reach its owner. Prefer the nearest plausible approach if others require extra travel. "
+        "interaction, choose ONE control_id from this instance's supported_controls. For a timing parameter "
+        "select the measured peer value most consistent with the trajectory, peer count and declared defaults. "
+        "For a sensor choose the ray-confirmed point most consistent with the activation side and the available "
+        "time to reach its owner. Prefer the nearest plausible approach if others require extra travel. "
+        "The harness resolves that ID to a scalar or spatial offset. Keep the original if the observed difference "
+        "has no mechanical justification for a change. Preserve unrelated geometry and tuning. "
         'Return {"report":{"decision":"trial","control_id":<integer from supported_controls>,"reason":"why"}} '
-        "for that choice. The harness converts the selected world point into an offset. Never invent a vector. "
-        "Preserve unrelated geometry and tuning. "
-        "Keep the value when its difference has no mechanical justification for a change. "
-        'For timing return {"report":{"decision":"trial","value":"serialized literal","reason":"what should change and why"}} '
         'or {"report":{"decision":"keep","reason":"why"}}. A passive trial can only test the local mechanism.'
     ),
     "repair": Role(

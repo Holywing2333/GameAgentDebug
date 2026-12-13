@@ -370,16 +370,74 @@ class GodotReplay:
                 "declared_input_actions": actions[:32]}
 
     @staticmethod
-    def related_scenes(context, observed):
-        """Find authored siblings of a named, numbered scene using visible paths."""
-        def family(uri):
-            path = PurePosixPath(uri.removeprefix("res://"))
-            match = re.fullmatch(r"(.*[^0-9])[0-9]+", path.stem)
-            return (path.parent, match[1]) if match else None
+    def _family(uri):
+        path = PurePosixPath(uri.removeprefix("res://"))
+        match = re.fullmatch(r"(.*[^0-9])[0-9]+", path.stem)
+        return (path.parent, match[1]) if match else None
 
-        families = {key for uri in observed if (key := family(uri)) is not None}
+    @classmethod
+    def related_scenes(cls, context, observed):
+        """Find authored siblings of a named, numbered scene using visible paths."""
+        families = {key for uri in observed if (key := cls._family(uri)) is not None}
         names = context.get("scenes", ())
-        return [uri for uri in names if uri not in observed and family(uri) in families][:6]
+        return [uri for uri in names if uri not in observed and cls._family(uri) in families][:6]
+
+    @classmethod
+    def contrast_scope(cls, workspace, context, observed, references):
+        """Choose related playable scenes before spending the three comparison slots.
+
+        Opening a reusable component in isolation is useful for diagnosis, but its
+        default transform and clock are not independent level observations.
+        """
+        names = context.get("scenes", ())
+        project = PurePosixPath(context.get("project", "."))
+        paths = {str(project / uri.removeprefix("res://")): uri for uri in names}
+        direct = set(names).intersection(observed)
+        reads = {paths.get(path, path) for path in references}.intersection(names)
+        groups = {}
+        for uri in names:
+            if key := cls._family(uri):
+                groups.setdefault(key, set()).add(uri)
+        families = {frozenset(group): (len(group & direct), len(group & reads))
+                    for group in groups.values() if len(group) > 1}
+        if not families:
+            return []
+        best = max(families.values())
+        if best == (0, 0):
+            # Only infer parents through an actual PackedScene instance, never
+            # from similarity between a component name and a level name.
+            components = direct | reads
+            if not components:
+                return []
+            hosts = set()
+            for path, uri in paths.items():
+                if not uri.endswith(".tscn") or not any(uri in group for group in families):
+                    continue
+                try:
+                    with workspace.path(path).open(encoding="utf-8-sig") as stream:
+                        lines = stream.read(128_000).splitlines()
+                except (OSError, ValueError):
+                    continue
+                ids = set()
+                for line in lines:
+                    if line.startswith("[ext_resource "):
+                        fields = dict(re.findall(r'(\w+)="([^"]+)"', line))
+                        if (fields.get("type") == "PackedScene" and fields.get("path") in components
+                                and fields.get("id")):
+                            ids.add(fields["id"])
+                    elif line.startswith("[node "):
+                        link = re.search(r'\binstance=ExtResource\("([^"]+)"\)', line)
+                        if link and link[1] in ids:
+                            hosts.add(uri)
+                            break
+            families = {group: (0, len(group & hosts)) for group in families}
+            best = max(families.values())
+            reads = hosts
+        winners = [group for group, rank in families.items() if rank == best]
+        if len(winners) != 1 or best == (0, 0):
+            return []
+        order = [uri for uri in names if uri in winners[0]]
+        return sorted(order, key=lambda uri: (uri not in direct, uri not in reads))[:3]
 
     @staticmethod
     def discover_scene(context, references):

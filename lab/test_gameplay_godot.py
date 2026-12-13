@@ -485,6 +485,29 @@ class GodotTests(unittest.TestCase):
         self.assertEqual(GodotReplay.related_scenes({"scenes": available}, {prior}), siblings)
         self.assertEqual(GodotReplay.related_scenes({"scenes": available}, {"res://unrelated.tscn"}), [])
 
+    def test_contrast_scope_separates_a_prefab_from_its_authored_siblings(self):
+        prefab = "res://parts/Raft.tscn"
+        maps = [f"res://worlds/shore{i}.tscn" for i in range(10)]
+        other = ["res://worlds/ice1.tscn", "res://worlds/ice2.tscn"]
+        context = {"project": "island", "scenes": [prefab, *maps, *other]}
+        pick = GodotReplay.contrast_scope
+        self.assertEqual(pick(None, context, {prefab, maps[-1]}, []), [maps[-1], *maps[:2]])
+        self.assertEqual(pick(None, context, {prefab}, ["island/worlds/ice1.tscn"]), other)
+        self.assertEqual(pick(None, context, {maps[1], other[0]}, []), [])
+
+    def test_contrast_scope_requires_a_real_instantiation_for_parent_inference(self):
+        with tempfile.TemporaryDirectory() as folder:
+            workspace = Workspace(Path(folder))
+            prefab = "res://raft.tscn"
+            scene = Path(folder) / "bay2.tscn"
+            context = {"scenes": [prefab, "res://bay1.tscn", "res://bay2.tscn"]}
+            declaration = '[ext_resource type="PackedScene" path="res://raft.tscn" id="3_abc"]\n'
+            scene.write_text(declaration + '[node name="Decoy" instance=ExtResource("4")]\n')
+            self.assertEqual(GodotReplay.contrast_scope(workspace, context, {prefab}, []), [])
+            scene.write_text(declaration + '[node name="Boat" instance=ExtResource("3_abc")]\n')
+            self.assertEqual(GodotReplay.contrast_scope(workspace, context, {prefab}, []),
+                             ["res://bay2.tscn", "res://bay1.tscn"])
+
     def test_discovery_selects_only_a_scene_supported_by_observed_paths(self):
         local = "res://maps/courtyard.tscn"
         other = "res://maps/basement.tscn"

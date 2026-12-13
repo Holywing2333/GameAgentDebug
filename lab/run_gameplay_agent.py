@@ -142,6 +142,7 @@ def assemble(args, run):
             interaction=InteractionReplay(planned_interaction, interaction_samples, replay.input_context,
                                           engine="godot", calibrate=calibrate_interaction,
                                           related_scenes=replay.related_scenes, discover_scene=replay.discover_scene,
+                                          contrast_scope=replay.contrast_scope,
                                           contrast_scenes=None if args.no_scene_contrast else contrast_scenes,
                                           trial_contrasts=None if args.no_scene_trials else trial_contrasts))
         modules.replay_tools.add("godot_replay")

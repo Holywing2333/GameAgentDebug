@@ -840,7 +840,12 @@ class Harness:
                 failed_scene = failure["args"].get("scene")
                 if isinstance(failed_scene, str):
                     scoped.add(failed_scene)
-            if scoped:
+            selected = None
+            if adapter.contrast_scenes and adapter.contrast_scope:
+                paths = [row["location"]["path"] for row in self.diagnostic_observations
+                         if isinstance(row["location"].get("path"), str)]
+                selected = adapter.contrast_scope(self.workspace, input_context[tool], scoped, paths)
+            if scoped or selected:
                 related = adapter.related_scenes(input_context[tool], scoped)
                 scene_candidates[tool] = {"observed_scope": sorted(scoped), "related_unmeasured": related}
                 # A replay of an interaction may mention a scene without ever surveying it.
@@ -848,7 +853,11 @@ class Harness:
                            if row.calibration and row.spec["tool"] == tool and row.spec["args"].get("scene")
                            and not row.input_samples and row.spec["args"].get("sample_bodies")}
                 pending = related[:2]
-                if adapter.contrast_scenes:
+                if selected is not None:
+                    scene_candidates[tool]["contrast_scope"] = selected
+                    surveys = {scene: surveys[scene] for scene in selected if scene in surveys}
+                    pending = [scene for scene in selected if scene not in surveys]
+                elif adapter.contrast_scenes:
                     family = [scene for scene in sorted(scoped - surveys.keys())
                               if adapter.related_scenes(input_context[tool], {scene})]
                     pending = (family + pending)[:max(0, 3 - len(surveys))]

@@ -22,6 +22,8 @@ class InteractionReplay:
     discover_scene: Callable | None = None
     contrast_scenes: Callable | None = None
     trial_contrasts: Callable | None = None
+    # Select a coherent comparison set without discarding other observations.
+    contrast_scope: Callable | None = None
 
 
 @dataclass(frozen=True)

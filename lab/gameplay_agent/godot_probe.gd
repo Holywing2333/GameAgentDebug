@@ -196,6 +196,27 @@ func _approach_points(nodes: Array[Node], owner_point: Variant, sensor: Variant)
 	return candidates.slice(0, 2)
 
 
+func _occupied_at_height(nodes: Array[Node], sensor: Variant) -> Array:
+	# A ray that starts inside a pedestal can report the floor underneath it.
+	# Keep collision volumes crossing the standing plane for a second check.
+	var solids := []
+	for shape in nodes:
+		var parent := shape.get_parent()
+		if not (parent is StaticBody3D or parent is StaticBody2D):
+			continue
+		if parent is AnimatableBody2D or parent is AnimatableBody3D or int(parent.get("collision_layer")) == 0:
+			continue
+		var surface := _box_surface(shape, typeof(sensor))
+		if surface.is_empty():
+			continue
+		var depth: float = (surface.point[1] - sensor.y) if sensor is Vector3 else (sensor.y - surface.point[1])
+		if depth > 0.0001 and depth <= 2.0 * surface.half[1] + 0.0001:
+			solids.append(surface)
+			if solids.size() == 24:
+				break
+	return solids
+
+
 func _survey_targets(nodes: Array[Node]) -> Dictionary:
 	var movers := []
 	var sensors := []
@@ -208,10 +229,16 @@ func _survey_targets(nodes: Array[Node]) -> Dictionary:
 		var moving := actor is AnimatableBody2D or actor is AnimatableBody3D
 		var timing := {}
 		var track_axis := ""
+		var windows := {}
+		var first_sensor := sensors.size()
 		for field in script.get_script_property_list():
 			if not (int(field.usage) & PROPERTY_USAGE_EDITOR):
 				continue
 			var key := str(field.name)
+			if field.type in [TYPE_FLOAT, TYPE_INT] and key.ends_with("_seconds"):
+				var window: Variant = actor.get(key)
+				if typeof(window) in [TYPE_INT, TYPE_FLOAT] and is_finite(window) and window > 0:
+					windows[key] = window
 			if (moving or key in ["period", "cycle_seconds", "cycle_duration"]) and field.type in [TYPE_FLOAT, TYPE_INT] and timing.size() < 6:
 				var value: Variant = actor.get(key)
 				if typeof(value) in [TYPE_INT, TYPE_FLOAT] and is_finite(value):
@@ -236,8 +263,11 @@ func _survey_targets(nodes: Array[Node]) -> Dictionary:
 					continue
 				sensors.append({"node": str(current_scene.get_path_to(child)), "owner": str(current_scene.get_path_to(actor)),
 					"origin": _components(point), "world": _components(sensor), "property": key, "script": script.resource_path,
-					"surfaces": _approach_points(nodes, point, sensor)})
+					"surfaces": _approach_points(nodes, point, sensor), "solids": _occupied_at_height(nodes, sensor)})
 				break
+		if windows.size() == 1:
+			for index in range(first_sensor, sensors.size()):
+				sensors[index]["windows"] = windows
 		# An independently moving object can supply a local rhythm. Its value
 		# is usable only after the Python side confirms motion in a replay.
 		if not moving and track_axis != "" and not timing.is_empty() and scene_clocks.size() < 6:

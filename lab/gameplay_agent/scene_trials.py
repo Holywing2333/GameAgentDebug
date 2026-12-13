@@ -100,25 +100,72 @@ def _requirements(harness):
     return {}, []
 
 
+def _single_hypothesis(lead, motions, source):
+    """A physical contrast gets one intervention. The reviewer can always abstain.
+
+    Keep the raw discovery intact so later review can still see all alternatives.
+    """
+    controls = lead["supported_controls"]
+    if "rate_match" in lead:
+        fitted = [row for row in controls if row["control_id"] == lead["rate_match"]["control_id"]
+                  and "reference_span_per_second" in row]
+        if len(fitted) == 1:
+            context = {**lead, "supported_controls": fitted,
+                       "trial_basis": "Test the unique rate-preserving clock or keep the original."}
+            # Keep the reference measurements but avoid advertising a second
+            # ID that cannot be exercised in this single-intervention branch.
+            if "motion_match" in context:
+                context["motion_match"] = {k: v for k, v in lead["motion_match"].items() if k != "control_id"}
+            return context
+    windows = lead.get("windows", {})
+    before = [row for row in controls if "before_takeoff" in row]
+    if len(windows) != 1 or len(before) != 1:
+        return lead
+    name, duration = next(iter(windows.items()))
+    script = "\n".join(line.split("#", 1)[0] for line in source.splitlines())
+    if (not re.search(r"\bget_overlapping_bodies\s*\(", script)
+            or not re.search(r"\b\w+\s*=\s*" + re.escape(name) + r"\b", script)):
+        return lead
+    carrier = before[0]["before_takeoff"]["approach_to"]
+    for row in motions:
+        if row["path"] != lead["path"] or row["node"] != carrier:
+            continue
+        values = row["tick_value"]
+        hz = row.get("ticks_per_second", 0)
+        if hz <= 0 or len(values) != 9:
+            continue
+        elapsed = (values[-1][0] - values[0][0]) / hz
+        cycles = [v for key, v in row["values"].items() if key in ("period", "cycle_seconds", "cycle_duration")]
+        if (len(cycles) != 1 or not 0 < elapsed <= duration or abs(elapsed - cycles[0]) > 1 / hz
+                or abs(values[-1][1] - values[0][1]) > 0.05 * _span(row)):
+            continue
+        return {**lead, "supported_controls": before, "trial_basis": {
+            "prediction": "Contact before takeoff can survive one measured carrier cycle. Check the script or abstain.",
+            "observed_cycle_seconds": elapsed, "window_seconds": duration, "carrier": carrier}}
+    return lead
+
+
 def _proposal(harness, lead, contrast, probe, requirement):
     script = lead.get("script")
     if not isinstance(script, str) or not script.startswith("res://") or not script.endswith(".gd"):
-        return None
+        return lead, None
     project = probe[0]["args"].get("project", ".")
     path = (PurePosixPath(project) / script.removeprefix("res://")).as_posix()
     ok, source = harness.observe({"tool": "read", "args": {"path": path, "limit": 180}})
     if not ok:
-        return None
+        return lead, None
+    read_id = harness.observation_id
+    lead = _single_hypothesis(lead, contrast["motion"], source)
     # The carrier that links a trigger to its owner may use a different script.
     # Match its scene as well as its node path to avoid cross-scene collisions.
     carriers = {row["before_takeoff"]["approach_to"] for row in lead["supported_controls"]
                 if "before_takeoff" in row}
-    context = {"instance": lead, "script_excerpt": source[:5200], "script_read": harness.observation_id,
+    context = {"instance": lead, "script_excerpt": source[:5200], "script_read": read_id,
                "observed_motion": [row for row in contrast["motion"] if row["script"] == script
                                    or (row["path"] == lead["path"] and row["node"] in carriers)]}
     if requirement:
         context["public_mechanic"] = requirement
-    return harness.stage("scene_decision", context, 1, allow_incomplete=True)
+    return lead, harness.stage("scene_decision", context, 1, allow_incomplete=True)
 
 
 def _selected_control(lead, decision):
@@ -151,6 +198,8 @@ def _candidate(lead, decision, control=None):
             or not decision["reason"].strip()):
         return None
     if "control_id" in decision and control is None:
+        return None
+    if "trial_basis" in lead and control is None:
         return None
     if "sensor" in lead:
         if control is None:
@@ -206,7 +255,9 @@ def trial_contrasts(harness, contrast, allowance):
             excerpts = mechanic_passages(lines, identities)
             if excerpts:
                 report["public_mechanic"] = {**document, "passages": excerpts}
-            decision = _proposal(harness, lead, contrast, probe, report.get("public_mechanic"))
+            lead, decision = _proposal(harness, lead, contrast, probe, report.get("public_mechanic"))
+            if "trial_basis" in lead:
+                report["trial_basis"] = lead["trial_basis"]
             report.update(decision=decision, status="deferred")
             control = _selected_control(lead, decision)
             change = _candidate(lead, decision, control)

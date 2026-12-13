@@ -218,6 +218,14 @@ def _peer_outliers(motions):
                        "evidence": "isolated scalar on moving instances sharing the same script"}
 
 
+def _occupied(point, solids):
+    """Reject a center inside a solid extending through the ground plane."""
+    horizontal = (0, 2) if len(point) == 3 else (0,)
+    return any(len(row["point"]) == len(point) and
+               all(abs(point[i] - row["point"][i]) < row["half"][i] for i in horizontal)
+               for row in solids)
+
+
 def _support_contrasts(sensors, readings, source, motions):
     rays = iter(row for row in readings if row["property"] == "ray_hit")
     for sensor in sensors:
@@ -225,6 +233,8 @@ def _support_contrasts(sensors, readings, source, motions):
         supported = []
         for surface in sensor["surfaces"]:
             control = next(rays)
+            if _occupied(surface["point"], sensor.get("solids", [])):
+                continue
             if "approach_to" in surface and not _connects_heights(surface, sensor, motions, readings):
                 continue
             if (control.get("value") is True and control.get("hit_node")
@@ -236,7 +246,7 @@ def _support_contrasts(sensors, readings, source, motions):
         if observed.get("value") is False and supported and same_point(observed.get("origin_world"), sensor["world"]):
             yield {**source, "object": sensor["owner"], "property": sensor["property"], "script": sensor.get("script"),
                    "sensor": sensor["node"], "sensor_world": sensor["world"], "owner_world": sensor["origin"],
-                   "supported_controls": supported,
+                   "supported_controls": supported, "windows": sensor.get("windows", {}),
                    "evidence": "vertical ray missed at sensor and hit at same-elevation controls near owner"}
 
 
@@ -267,7 +277,8 @@ def contrast_scenes(discoveries, replay, trace):
                     clocks.append({"node": clock["node"], "axis": series["axis"], "values": clock["values"]})
         for actor in targets["movers"]:
             if series := _motion(actor, readings):
-                local.append({**source, **actor, **series, "scene_clocks": clocks})
+                local.append({**source, **actor, **series, "scene_clocks": clocks,
+                              "ticks_per_second": targets["ticks_per_second"]})
         motions.extend(local)
         leads.extend(_support_contrasts(targets["sensors"], readings, source, local))
     leads.extend(_peer_outliers(motions))

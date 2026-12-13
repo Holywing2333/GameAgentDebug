@@ -14,8 +14,8 @@ from gameplay_agent.godot import (GodotReplay, MARKER, PROBE, _spec, calibrate_i
 from gameplay_agent.harness import Harness, Limits, Modules, Tool
 from gameplay_agent.public_context import mechanic_passages
 from gameplay_agent.replay import coordinate, observed_after_step, samples, scene_path
-from gameplay_agent.scene_contrast import _connects_heights, _peer_outliers, _run_up, contrast_scenes
-from gameplay_agent.scene_trials import _candidate, _effect, _requirements, _selected_control
+from gameplay_agent.scene_contrast import _connects_heights, _occupied, _peer_outliers, _run_up, contrast_scenes
+from gameplay_agent.scene_trials import _candidate, _effect, _requirements, _selected_control, _single_hypothesis
 from gameplay_agent.workspace import Workspace
 
 
@@ -81,6 +81,10 @@ class GodotTests(unittest.TestCase):
         trial = {"decision": "trial", "reason": "same travel rate", **lead["rate_match"]}
         control = _selected_control(lead, trial)
         self.assertEqual(control["scene_sources"], ["Ferry"])
+        planned = _single_hypothesis(lead, rows, "")
+        self.assertEqual(planned["supported_controls"], [control])
+        self.assertGreater(len(lead["supported_controls"]), 1)
+        self.assertIsNone(_candidate(planned, {"decision": "trial", "value": 5, "reason": "other"}))
         self.assertEqual(_candidate(lead, trial, control)["args"]["value"], "3")
         self.assertIsNone(_candidate(lead, {"decision": "trial", "reason": "unsupported", "value": 3}))
         for options in ([], [{**clock, "axis": "global_position.y"}], [clock, {**clock, "values": {"period": 3.1}}],
@@ -88,6 +92,25 @@ class GodotTests(unittest.TestCase):
             rows[0]["scene_clocks"] = options
             item, = _peer_outliers(rows)
             self.assertNotIn("rate_match", item)
+
+    def test_contact_window_needs_a_sampled_return_and_ground_activation(self):
+        pre = {"control_id": 7, "before_takeoff": {"approach_to": "Elevator"}}
+        lead = {"path": "mine.tscn", "sensor": "Pad", "supported_controls": [pre, {"control_id": 8}],
+                "windows": {"hold_seconds": 8}}
+        motion = {"path": "mine.tscn", "node": "Elevator", "ticks_per_second": 20, "values": {"period": 6},
+                  "tick_value": [(i * 15, abs(4-i)) for i in range(9)]}
+        script = "for item in pad.get_overlapping_bodies():\n    remaining = hold_seconds"
+        pick = _single_hypothesis(lead, [motion], script)
+        self.assertEqual(pick["supported_controls"], [pre])
+        self.assertEqual(len(lead["supported_controls"]), 2)
+        for change in ({"path": "other.tscn"}, {"values": {"period": 9}},
+                       {"tick_value": [(i*15,i) for i in range(9)]}):
+            self.assertIs(_single_hypothesis(lead, [{**motion, **change}], script), lead)
+        self.assertIs(_single_hypothesis(lead, [motion], "# " + script), lead)
+        short = {**lead, "windows": {"hold_seconds": 2}}
+        self.assertIs(_single_hypothesis(short, [motion], script), short)
+        self.assertTrue(_occupied([3, 0, 4], [{"point": [3, 2, 4], "half": [1, 1, 1]}]))
+        self.assertFalse(_occupied([3, 0, 6], [{"point": [3, 2, 4], "half": [1, 1, 1]}]))
 
     def test_scene_trial_rejects_unbounded_or_unsupported_change(self):
         lead = {"property": "duration", "path": "room.tscn", "peer_values": [3, 4],

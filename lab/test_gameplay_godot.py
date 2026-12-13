@@ -26,6 +26,24 @@ TRACE = {"scene": "res://world.tscn", "steps": [
 
 
 class GodotTests(unittest.TestCase):
+    def test_cadence_match_needs_an_unambiguous_mechanical_peer(self):
+        def row(index, period, axis="x", size=12, scale=1):
+            return {"path": f"room{index}.tscn", "node": "Shuttle", "script": "res://shuttle.gd",
+                    "axis": "global_position." + axis, "observation_id": index, "deck": {"half": [size, 5]},
+                    "values": {"period": period},
+                    "tick_value": [[i, scale * abs(4 - i)] for i in range(9)]}
+
+        group = [row(1, 17), row(2, 5, scale=-1), row(3, 6, "y"), row(4, 7, size=4)]
+        lead, = _peer_outliers(group)
+        match = lead["motion_match"]
+        self.assertEqual(match["observations"], [2])
+        self.assertEqual(_selected_control(lead, match)["value"], 5)
+        for extra in [row(5, 6), row(5, 6, scale=5), row(5, 6, scale=0),
+                      {**row(5, 6), "tick_value": [[i, i] for i in range(9)]}]:
+            rows = group + [extra] if extra == row(5, 6) else [group[0], extra, *group[2:]]
+            item, = _peer_outliers(rows)
+            self.assertNotIn("motion_match", item)
+
     def test_scene_trial_rejects_unbounded_or_unsupported_change(self):
         lead = {"property": "duration", "path": "room.tscn", "peer_values": [3, 4],
                 "declaration": {"anchor": "asset"}}

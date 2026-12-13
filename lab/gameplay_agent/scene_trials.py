@@ -79,8 +79,13 @@ def _proposal(harness, lead, contrast, probe):
     ok, source = harness.observe({"tool": "read", "args": {"path": path, "limit": 180}})
     if not ok:
         return None
+    # The carrier that links a trigger to its owner may use a different script.
+    # Match its scene as well as its node path to avoid cross-scene collisions.
+    carriers = {row["before_takeoff"]["approach_to"] for row in lead["supported_controls"]
+                if "before_takeoff" in row}
     context = {"instance": lead, "script_excerpt": source[:5200], "script_read": harness.observation_id,
-               "observed_motion": [row for row in contrast["motion"] if row["script"] == script]}
+               "observed_motion": [row for row in contrast["motion"] if row["script"] == script
+                                   or (row["path"] == lead["path"] and row["node"] in carriers)]}
     return harness.stage("scene_decision", context, 1, allow_incomplete=True)
 
 
@@ -155,6 +160,8 @@ def trial_contrasts(harness, contrast, allowance):
         if probe is None or not harness.task.writable(path):
             continue
         report = {key: lead[key] for key in ("path", "object", "property", "observation_id")}
+        if "motion_match" in lead:
+            report["motion_match"] = lead["motion_match"]
         try:
             decision = _proposal(harness, lead, contrast, probe)
             report.update(decision=decision, status="deferred")

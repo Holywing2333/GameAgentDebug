@@ -111,6 +111,29 @@ def _motion(actor, readings):
     return best
 
 
+def _motion_matches(subject, other):
+    """Compare like mechanisms across scenes. Opposite travel directions can share a cadence."""
+    axis = subject.get("axis")
+    if (axis not in {"global_position.x", "global_position.y", "global_position.z"}
+            or other.get("axis") != axis or other["path"] == subject["path"]):
+        return False
+    if not same_point(subject.get("deck", {}).get("half"), other.get("deck", {}).get("half")):
+        return False
+    spans = []
+    for item in (subject, other):
+        trace = item.get("tick_value", [])
+        if len(trace) != 9 or any(b[0] <= a[0] for a, b in zip(trace, trace[1:])):
+            return False
+        values = [value for _, value in trace]
+        if not all(math.isfinite(value) for value in values):
+            return False
+        # A partial monotone sweep cannot establish a comparable excursion.
+        if not (min(values) < min(values[0], values[-1]) or max(values) > max(values[0], values[-1])):
+            return False
+        spans.append(max(values) - min(values))
+    return min(spans) > 0 and max(spans) <= 2 * min(spans)
+
+
 def _peer_outliers(motions):
     """A scalar is isolated only if its nearest peer is farther away than all peers' spread."""
     groups = defaultdict(list)
@@ -130,9 +153,22 @@ def _peer_outliers(motions):
                 counts = Counter(peers)
                 controls = [{"control_id": i, "value": number, "peer_count": counts[number]}
                             for i, number in enumerate(sorted(counts))]
+                # Detection uses the whole script family. Selecting a period for
+                # a moving deck needs a more specific control than a shared default.
+                match = {}
+                if key in ("period", "cycle_seconds", "cycle_duration"):
+                    analogues = [(row, number) for row, number in group
+                                 if row is not motion and _motion_matches(motion, row)]
+                    if analogues and len({number for _, number in analogues}) == 1:
+                        number = analogues[0][1]
+                        match = {"motion_match": {
+                            "axis": motion["axis"], "deck_half": motion["deck"]["half"],
+                            "control_id": next(c["control_id"] for c in controls if c["value"] == number),
+                            "observations": [row["observation_id"] for row, _ in analogues],
+                            "basis": "same script, axis and collision dimensions, comparable measured excursion"}}
                 yield {"path": motion["path"], "object": motion["node"], "property": key, "script": motion["script"],
                        "measured": value, "peer_values": peers, "observation_id": motion["observation_id"],
-                       "supported_controls": controls,
+                       "supported_controls": controls, **match,
                        "evidence": "isolated scalar on moving instances sharing the same script"}
 
 

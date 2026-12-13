@@ -16,7 +16,7 @@ from gameplay_agent import evidence
 from gameplay_agent.harness import Harness, Limits, Modules, Tool
 from gameplay_agent.providers import Reply
 from gameplay_agent.replay import observed_after_step
-from gameplay_agent.workspace import Workspace
+from gameplay_agent.workspace import Workspace, WriteJournal
 from run_gameplay_agent import main
 
 
@@ -75,6 +75,48 @@ def scripted_gateway(turns):
 
 
 class ProtocolTest(unittest.TestCase):
+    def test_editor_in_reads_must_be_resubmitted_explicitly(self):
+        calls, prompts = [], []
+        edit = action("save_graph", path="local.asset")
+        turns = iter([{"reads": [edit]}, {"reads": [action("read", path="local.asset"), edit]},
+                      edit, report(summary="Saved")])
+
+        def complete(messages, **_):
+            prompts.append(messages)
+            return Reply(json.dumps(next(turns)), "fixture", {})
+
+        def save(workspace, args, timeout):
+            calls.append(args["path"])
+            return "saved"
+
+        modules = Modules()
+        modules.tools["save_graph"] = Tool("persist a graph", True, save)
+        modules.tools["copy"] = Tool("read-only replacement", False, save)
+        modules.disabled.add("archive")
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            task = SimpleNamespace(engine="custom", prompt="Fix a link", writable=lambda path: True)
+            harness = Harness(task, Workspace(root), SimpleNamespace(complete=complete), modules, Limits(), root)
+            harness.stage("repair", {}, 4)
+        self.assertIn("Enabled editors: create, edit, save_graph.", prompts[0][0]["content"])
+        self.assertIn("save_graph is an enabled editor", prompts[1][-1]["content"])
+        self.assertIn("read-only tools", prompts[2][-1]["content"])
+        self.assertEqual(calls, ["local.asset"])
+        self.assertEqual(harness.observation_id, 1)
+
+    def test_persist_repair_rechecks_once_and_honors_explicit_abstention(self):
+        for first, expected in [(report(summary="Planned"), 2), (report(blocker="Missing component"), 1)]:
+            with self.subTest(first=first), TemporaryDirectory() as folder:
+                root = Path(folder)
+                task = SimpleNamespace(engine="custom", prompt="Fix a link")
+                provider = SimpleNamespace(complete=lambda *args, **kwargs: Reply(json.dumps(first), "fixture", {}))
+                harness = Harness(task, Workspace(root), provider, Modules(), Limits(), root)
+                harness.write_journal = WriteJournal(harness.workspace, None)
+                result = harness.stage("repair", {"reflection_subgoal": {"subgoal": "persist_repair"}}, 6)
+                self.assertEqual(harness.calls, expected)
+                self.assertEqual(result, first["report"])
+                self.assertFalse(harness.write_journal.paths)
+
     def test_reasoning_exhaustion_preserves_the_report_and_repair_path(self):
         exhausted = Reply("", "deepseek-flash", {"completion_tokens": 4096,
                                                  "completion_tokens_details": {"reasoning_tokens": 4096}}, "length")

@@ -156,6 +156,7 @@ class Blueprint:
             "args {path, patch:{graph,add_nodes?,remove_links?,add_links?}}. Omitted operation lists are empty. "
             "Optional add_nodes uses [{id,function}]. Only add nodes that the actual gameplay fix needs. "
             "Links use from_node/from_pin/to_node/to_pin. Engine function example /Script/Engine.Class:Function. "
+            "When correcting a destination pin, preserve the original source pin and upstream side effects. "
             "Reopens the saved asset to verify edges.", True,
             lambda workspace, args, timeout: self.invoke(workspace, args, timeout, edit=True),
             native=True, single_destination=True)

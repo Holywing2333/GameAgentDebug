@@ -199,6 +199,7 @@ func _approach_points(nodes: Array[Node], owner_point: Variant, sensor: Variant)
 func _survey_targets(nodes: Array[Node]) -> Dictionary:
 	var movers := []
 	var sensors := []
+	var scene_clocks := []
 	for actor in nodes:
 		if not (actor is Node2D or actor is Node3D) or actor.get_script() == null:
 			continue
@@ -206,18 +207,26 @@ func _survey_targets(nodes: Array[Node]) -> Dictionary:
 		var point: Variant = actor.get("global_position")
 		var moving := actor is AnimatableBody2D or actor is AnimatableBody3D
 		var timing := {}
+		var track_axis := ""
 		for field in script.get_script_property_list():
 			if not (int(field.usage) & PROPERTY_USAGE_EDITOR):
 				continue
 			var key := str(field.name)
-			if moving and field.type in [TYPE_FLOAT, TYPE_INT] and timing.size() < 6:
+			if (moving or key in ["period", "cycle_seconds", "cycle_duration"]) and field.type in [TYPE_FLOAT, TYPE_INT] and timing.size() < 6:
 				var value: Variant = actor.get(key)
 				if typeof(value) in [TYPE_INT, TYPE_FLOAT] and is_finite(value):
 					timing[key] = value
-			if field.type != typeof(point) or sensors.size() >= 2:
+			if field.type != typeof(point):
 				continue
 			var displacement: Variant = actor.get(key)
 			if typeof(displacement) != typeof(point) or not displacement.is_finite() or displacement.is_zero_approx():
+				continue
+			if key in ["travel", "travel_vector", "motion", "displacement"]:
+				var direction: Variant = displacement.abs()
+				var major: int = direction.max_axis_index()
+				if is_equal_approx(direction.length(), direction[major]):
+					track_axis = "xyz"[major]
+			if sensors.size() >= 2:
 				continue
 			for child in actor.get_children():
 				if not (child is Area2D or child is Area3D):
@@ -229,6 +238,10 @@ func _survey_targets(nodes: Array[Node]) -> Dictionary:
 					"origin": _components(point), "world": _components(sensor), "property": key, "script": script.resource_path,
 					"surfaces": _approach_points(nodes, point, sensor)})
 				break
+		# An independently moving object can supply a local rhythm. Its value
+		# is usable only after the Python side confirms motion in a replay.
+		if not moving and track_axis != "" and not timing.is_empty() and scene_clocks.size() < 6:
+			scene_clocks.append({"node": str(current_scene.get_path_to(actor)), "axis": track_axis, "values": timing})
 		if moving and not timing.is_empty() and movers.size() < 2:
 			var mover := {"node": str(current_scene.get_path_to(actor)), "script": script.resource_path,
 				"axes": "xyz" if actor is Node3D else "xy", "values": timing}
@@ -241,7 +254,8 @@ func _survey_targets(nodes: Array[Node]) -> Dictionary:
 				mover["deck"] = decks[0]
 				mover["deck"]["offset_y"] = decks[0].point[1] - point.y
 			movers.append(mover)
-	return {"movers": movers, "sensors": sensors, "ticks_per_second": Engine.physics_ticks_per_second}
+	return {"movers": movers, "sensors": sensors, "ticks_per_second": Engine.physics_ticks_per_second,
+		"scene_clocks": scene_clocks}
 
 
 func _scene_context() -> Dictionary:

@@ -85,6 +85,11 @@ def _probe_steps(targets):
     movers = targets["movers"]
     if movers:
         fields = [f"{actor['node']}:global_position.{axis}" for actor in movers for axis in actor["axes"]]
+        # Sample optional rhythm references inside the same replay, after
+        # reserving all observations for the primary actors and support rays.
+        slots = max(0, (64 - (len(steps) - 1)) // 9 - len(fields))
+        fields.extend(f"{item['node']}:global_position.{item['axis']}"
+                      for item in targets.get("scene_clocks", [])[:slots])
         durations = [value for actor in movers for key, value in actor["values"].items()
                      if key in ("period", "cycle_seconds", "cycle_duration") and 0 < value <= 60]
         interval = max(durations, default=2) * targets["ticks_per_second"] / 8
@@ -134,6 +139,43 @@ def _motion_matches(subject, other):
     return min(spans) > 0 and max(spans) <= 2 * min(spans)
 
 
+def _span(motion):
+    values = [v for _, v in motion["tick_value"]]
+    return max(values) - min(values)
+
+
+def _rate_control(subject, key, analogues, controls):
+    """A shorter track may need a shorter cycle even with the same mechanism.
+
+    Use displacement per cycle as a proxy for the velocity scale, not a
+    playback speed measurement. Only offer a value actually present locally.
+    """
+    original = subject["values"][key]
+    peer = analogues[0][1]
+    if min(peer, original) <= 0:
+        return None
+    rates = [_span(row) / period for row, period in analogues]
+    if not rates or min(rates) <= 0 or max(rates) > 1.1 * min(rates):
+        return None
+    rate = sum(rates) / len(rates)
+    span = _span(subject)
+    error = lambda duration: abs((span / duration) / rate - 1)
+    existing = min(error(t) for t in [original, peer, *(row["value"] for row in controls if row["value"] > 0)])
+    possible = {}
+    for clock in subject.get("scene_clocks", []):
+        value = clock["values"].get(key)
+        if (clock["axis"] != subject["axis"] or type(value) not in (int, float)
+                or not min(original, peer) < value < max(original, peer)):
+            continue
+        if error(value) <= 0.05 and error(value) < existing / 2:
+            possible.setdefault(value, []).append(clock["node"])
+    if len(possible) != 1:
+        return None
+    duration, sources = possible.popitem()
+    return {"control_id": len(controls), "value": duration, "peer_count": 0, "scene_sources": sources,
+            "reference_span_per_second": rate, "relative_error": round(error(duration), 5)}
+
+
 def _peer_outliers(motions):
     """A scalar is isolated only if its nearest peer is farther away than all peers' spread."""
     groups = defaultdict(list)
@@ -166,6 +208,10 @@ def _peer_outliers(motions):
                             "control_id": next(c["control_id"] for c in controls if c["value"] == number),
                             "observations": [row["observation_id"] for row, _ in analogues],
                             "basis": "same script, axis and collision dimensions, comparable measured excursion"}}
+                        if calibrated := _rate_control(motion, key, analogues, controls):
+                            controls.append(calibrated)
+                            match["rate_match"] = {"control_id": calibrated["control_id"],
+                                "basis": "same-scene clock preserves the comparable mechanism's travel per second"}
                 yield {"path": motion["path"], "object": motion["node"], "property": key, "script": motion["script"],
                        "measured": value, "peer_values": peers, "observation_id": motion["observation_id"],
                        "supported_controls": controls, **match,
@@ -214,9 +260,14 @@ def contrast_scenes(discoveries, replay, trace):
         except (ValueError, KeyError, TypeError):
             continue
         local = []
+        clocks = []
+        for clock in targets.get("scene_clocks", []):
+            if series := _motion(clock, readings):
+                if series["axis"] == "global_position." + clock["axis"]:
+                    clocks.append({"node": clock["node"], "axis": series["axis"], "values": clock["values"]})
         for actor in targets["movers"]:
             if series := _motion(actor, readings):
-                local.append({**source, **actor, **series})
+                local.append({**source, **actor, **series, "scene_clocks": clocks})
         motions.extend(local)
         leads.extend(_support_contrasts(targets["sensors"], readings, source, local))
     leads.extend(_peer_outliers(motions))

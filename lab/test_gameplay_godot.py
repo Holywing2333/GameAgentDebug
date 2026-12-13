@@ -66,6 +66,29 @@ class GodotTests(unittest.TestCase):
             item, = _peer_outliers(rows)
             self.assertNotIn("motion_match", item)
 
+    def test_track_length_match_can_only_select_one_supported_local_clock(self):
+        def track(index, axis, duration, distance):
+            return {"path": f"bay{index}.tscn", "node": "Cart", "script": "res://cart.gd",
+                    "axis": "global_position." + axis, "observation_id": index, "deck": {"half": [7, 3]},
+                    "values": {"period": duration},
+                    "tick_value": [[i, distance * abs(4 - i) / 4] for i in range(9)]}
+
+        rows = [track(0, "x", 1, 15), track(1, "x", 5, 25), track(2, "y", 6, 20)]
+        clock = {"node": "Ferry", "axis": "global_position.x", "values": {"period": 3}}
+        rows[0]["scene_clocks"] = [clock]
+        lead, = _peer_outliers(rows)
+        lead["declaration"] = {"anchor": "live"}
+        trial = {"decision": "trial", "reason": "same travel rate", **lead["rate_match"]}
+        control = _selected_control(lead, trial)
+        self.assertEqual(control["scene_sources"], ["Ferry"])
+        self.assertEqual(_candidate(lead, trial, control)["args"]["value"], "3")
+        self.assertIsNone(_candidate(lead, {"decision": "trial", "reason": "unsupported", "value": 3}))
+        for options in ([], [{**clock, "axis": "global_position.y"}], [clock, {**clock, "values": {"period": 3.1}}],
+                        [{**clock, "values": {"period": 2}}]):
+            rows[0]["scene_clocks"] = options
+            item, = _peer_outliers(rows)
+            self.assertNotIn("rate_match", item)
+
     def test_scene_trial_rejects_unbounded_or_unsupported_change(self):
         lead = {"property": "duration", "path": "room.tscn", "peer_values": [3, 4],
                 "declaration": {"anchor": "asset"}}

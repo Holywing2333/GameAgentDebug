@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from .owner_trial import _assert_footprint
 from .public_context import mechanic_passages
 from .replay import samples, scene_path
-from .scene_contrast import _motion, same_point
+from .scene_contrast import _motion, _span, same_point
 from .staging import copy_tree
 from .workspace import IGNORED, Workspace
 
@@ -47,7 +47,15 @@ def _effect(lead, spec, baseline, output, control=None):
         if left["node"] != actor["node"] and left["property"].startswith("global_position."):
             if "value" not in left or left["value"] != right.get("value"):
                 return None
-    return {"changed_trajectory": new}
+    result = {"changed_trajectory": new}
+    if control and "reference_span_per_second" in control:
+        rate = control["reference_span_per_second"]
+        before_error = abs(_span(old) / lead["measured"] / rate - 1)
+        after_error = abs(_span(new) / control["value"] / rate - 1)
+        if after_error > 0.1 or after_error >= before_error:
+            return None
+        result["rate_error"] = [before_error, after_error]
+    return result
 
 
 def _trial(harness, lead, change, probe, control):
@@ -159,8 +167,12 @@ def _candidate(lead, decision, control=None):
         if not re.search(r"period|phase|duration|delay|cycle|speed|frequency", lead["property"], re.I):
             return None
         number = float(value)
-        if not math.isfinite(number) or not min(lead["peer_values"]) <= number <= max(lead["peer_values"]):
+        if not math.isfinite(number):
             return None
+        if not min(lead["peer_values"]) <= number <= max(lead["peer_values"]):
+            if (not control or "reference_span_per_second" not in control
+                    or control != _selected_control(lead, decision)):
+                return None
     return {"tool": "set_observed_value", "args": {"path": lead["path"], "value": value,
                                                      "anchor": lead["declaration"]["anchor"]}}
 
@@ -185,8 +197,9 @@ def trial_contrasts(harness, contrast, allowance):
         if probe is None or not harness.task.writable(path):
             continue
         report = {key: lead[key] for key in ("path", "object", "property", "observation_id")}
-        if "motion_match" in lead:
-            report["motion_match"] = lead["motion_match"]
+        for key in ("motion_match", "rate_match"):
+            if key in lead:
+                report[key] = lead[key]
         try:
             identities = [PurePosixPath(lead.get("script") or "").stem, lead["object"].rsplit("/", 1)[-1],
                           lead["property"], lead.get("sensor", "").rsplit("/", 1)[-1]]

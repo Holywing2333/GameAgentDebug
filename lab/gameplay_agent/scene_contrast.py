@@ -11,6 +11,16 @@ def _difference(point, origin):
     return [round(value - base, 5) for value, base in zip(point, origin, strict=True)]
 
 
+def same_point(measured, expected):
+    """Allow only engine float and serialization rounding at the target position."""
+    return (isinstance(measured, list) and isinstance(expected, list)
+            and len(measured) == len(expected) and len(measured) in (2, 3)
+            and all(type(a) in (float, int) and type(b) in (float, int)
+                    and math.isfinite(a) and math.isfinite(b)
+                    and math.isclose(a, b, abs_tol=1e-4, rel_tol=2e-7)
+                    for a, b in zip(measured, expected)))
+
+
 def _probe_steps(targets):
     steps = [{"wait": 2}]
     for sensor in targets["sensors"]:
@@ -77,12 +87,14 @@ def _support_contrasts(sensors, readings, source):
         supported = []
         for surface in sensor["surfaces"]:
             control = next(rays)
-            if control.get("value") is True:
-                supported.append({"point": surface["point"], "hit_node": control.get("hit_node"),
+            if (control.get("value") is True and control.get("hit_node")
+                    and same_point(control.get("origin_world"), sensor["world"])):
+                supported.append({"control_id": len(supported), "point": surface["point"], "hit_node": control["hit_node"],
                                   "world_delta_from_owner": _difference(surface["point"], sensor["origin"])})
-        if observed.get("value") is False and supported:
+        if observed.get("value") is False and supported and same_point(observed.get("origin_world"), sensor["world"]):
             yield {**source, "object": sensor["owner"], "property": sensor["property"], "script": sensor.get("script"),
-                   "sensor": sensor["node"], "sensor_world": sensor["world"], "supported_controls": supported,
+                   "sensor": sensor["node"], "sensor_world": sensor["world"], "owner_world": sensor["origin"],
+                   "supported_controls": supported,
                    "evidence": "vertical ray missed at sensor and hit at same-elevation controls near owner"}
 
 

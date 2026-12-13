@@ -14,7 +14,7 @@ from gameplay_agent.godot import (GodotReplay, MARKER, PROBE, _spec, calibrate_i
 from gameplay_agent.harness import Harness, Limits, Modules, Tool
 from gameplay_agent.replay import coordinate, observed_after_step, samples, scene_path
 from gameplay_agent.scene_contrast import _peer_outliers, contrast_scenes
-from gameplay_agent.scene_trials import _candidate, _effect
+from gameplay_agent.scene_trials import _candidate, _effect, _selected_control
 from gameplay_agent.workspace import Workspace
 
 
@@ -34,13 +34,27 @@ class GodotTests(unittest.TestCase):
         for item in ({"decision": "keep"}, {**trial, "value": "nan"}, {**trial, "value": 6}, {**trial, "reason": ""}):
             self.assertIsNone(_candidate(lead, item))
         self.assertIsNone(_candidate({**lead, "property": "reward"}, trial))
-        sensor = {"path": "room.tscn", "sensor": "Pad", "supported_controls": [{"hit_node": "Floor"}]}
+
+    def test_spatial_trial_binds_control_to_its_world_point_even_on_shared_terrain(self):
+        target = {"control_id": 0, "point": [5, 3, 1], "hit_node": "Floor", "world_delta_from_owner": [-2, -1, 0]}
+        sensor = {"path": "room.tscn", "sensor": "Pad", "sensor_world": [10, 3, 1],
+                  "declaration": {"anchor": "bound"}, "supported_controls": [target]}
+        choice = {"decision": "trial", "control_id": 0, "value": "Vector3(5, 0, 8)", "reason": "supported"}
+        self.assertEqual(_selected_control(sensor, choice), target)
+        self.assertEqual(_candidate(sensor, choice, target)["args"]["value"], "Vector3(-2, -1, 0)")
+        self.assertEqual(_selected_control(sensor, {"value": "Vector3(-2, -1, 0)"}), target)
+        for bad in (False, -1, 1, "0", None):
+            self.assertIsNone(_selected_control(sensor, {**choice, "control_id": bad}))
         spec = {"args": {"scene": "res://room.tscn", "steps": [{"ray": {"origin": "Pad", "measure": "hit"}}]}}
-        row = {"node": "Pad", "property": "ray_hit", "step": 0, "value": False, "physics_tick": 1}
+        row = {"node": "Pad", "property": "ray_hit", "step": 0, "value": False, "physics_tick": 1,
+               "origin_world": sensor["sensor_world"]}
         before = json.dumps({"observations": [row]})
-        for hit, tick in (("Wall", 1), ("Floor", 2)):
-            after = json.dumps({"observations": [{**row, "value": True, "hit_node": hit, "physics_tick": tick}]})
-            self.assertIsNone(_effect(sensor, spec, before, after))
+        measured = {**row, "value": True, "hit_node": "Floor", "origin_world": [5.000001, 3, 1]}
+        after = json.dumps({"observations": [measured]})
+        self.assertEqual(_effect(sensor, spec, before, after, target)["control_id"], 0)
+        for bad in ({"hit_node": "Wall"}, {"physics_tick": 2}, {"origin_world": [6, 3, 1]}, {"origin_world": None}):
+            after = json.dumps({"observations": [{**measured, **bad}]})
+            self.assertIsNone(_effect(sensor, spec, before, after, target))
 
     @unittest.skipUnless(os.getenv("GAMEPLAY_TEST_LINUX_GODOT"), "needs isolated native Godot")
     def test_native_scene_trials_address_two_independent_owners(self):
@@ -81,8 +95,8 @@ class GodotTests(unittest.TestCase):
 
             def decide(name, handoff, *args, **kwargs):
                 if name == "scene_decision":
-                    value = {"period": "1.0", "displacement": "Vector2(5, 0)"}[handoff["instance"]["property"]]
-                    return {"decision": "trial", "value": value, "reason": "exercise test mechanism"}
+                    choice = {"period": {"value": "1.0"}, "displacement": {"control_id": 0}}
+                    return {"decision": "trial", **choice[handoff["instance"]["property"]], "reason": "exercise test mechanism"}
                 return {}
 
             with patch.object(harness, "stage", side_effect=decide):
@@ -91,7 +105,8 @@ class GodotTests(unittest.TestCase):
             self.assertEqual([row["status"] for row in state["scene_trials"]], ["retained", "retained"])
             self.assertEqual(harness.native_calls, 8)
             self.assertIn("period = 1.0", (project / "bay0.tscn").read_text())
-            self.assertIn("Vector2(5, 0)", (project / "bay1.tscn").read_text())
+            self.assertRegex((project / "bay1.tscn").read_text(), r"displacement = Vector2\(5(?:\.0)?, 0(?:\.0)?\)")
+            self.assertEqual(state["scene_trials"][1]["local_effect"]["point"], [5, 0])
             self.assertEqual(state["after"], [])
 
     def test_motion_leads_need_distinct_scenes_a_common_script_and_an_isolated_value(self):
@@ -117,8 +132,8 @@ class GodotTests(unittest.TestCase):
             self.assertFalse(planned_interaction(args))
             return 3, json.dumps({"observations": rows})
 
-        rows = [{"node": "Panel/Sensor", "property": "ray_hit", "step": 1, "value": False},
-                {"node": "Panel/Sensor", "property": "ray_hit", "step": 2, "error": "missing"}]
+        rows = [{"node": "Panel/Sensor", "property": "ray_hit", "step": 1, "value": False, "origin_world": [100, 12]},
+                {"node": "Panel/Sensor", "property": "ray_hit", "step": 2, "error": "missing", "origin_world": [100, 12]}]
         self.assertIsNone(contrast_scenes([discovery], replay, self.fail))
         rows[1].update(value=True, hit_node="Floor")
         del rows[1]["error"]
@@ -126,6 +141,9 @@ class GodotTests(unittest.TestCase):
         lead, = result["leads"]
         self.assertEqual(lead["supported_controls"][0]["world_delta_from_owner"], [20, 0])
         self.assertEqual((lead["discovery_id"], lead["observation_id"], lead["declaration"]["observation_id"]), (2, 3, 4))
+        rows[1]["origin_world"] = [140, 12]
+        self.assertIsNone(contrast_scenes([discovery], replay, self.fail))
+        rows[1]["origin_world"] = [100, 12]
         rows[0]["value"] = True
         self.assertIsNone(contrast_scenes([discovery], replay, self.fail))
 

@@ -8,12 +8,12 @@ from tempfile import TemporaryDirectory
 
 from .owner_trial import _assert_footprint
 from .replay import samples, scene_path
-from .scene_contrast import _motion
+from .scene_contrast import _motion, same_point
 from .staging import copy_tree
 from .workspace import IGNORED, Workspace
 
 
-def _effect(lead, spec, baseline, output):
+def _effect(lead, spec, baseline, output, control=None):
     """Check only a local prediction. This result never enters the gameplay pass count."""
     args = spec["args"]
     if scene_path(args, output) != lead["path"] or scene_path(args, baseline) != lead["path"]:
@@ -24,11 +24,18 @@ def _effect(lead, spec, baseline, output):
         return None
     if "sensor" in lead:
         # Only the first ray follows the sensor directly. Other rays have offsets from its old location.
-        allowed = {row["hit_node"] for row in lead["supported_controls"] if row.get("hit_node")}
+        if not control:
+            return None
         for left, right in zip(before, after, strict=True):
             if left["node"] == lead["sensor"] and left["property"] == "ray_hit":
-                if left.get("value") is False and right.get("value") is True and right.get("hit_node") in allowed:
-                    return {"sensor_support": right["hit_node"], "tick": right["physics_tick"]}
+                # Multiple platforms can share one collider. Match the selected world position as well.
+                if (left.get("value") is False and right.get("value") is True
+                        and right["node"] == left["node"] and right["property"] == left["property"]
+                        and right.get("hit_node") == control["hit_node"]
+                        and same_point(left.get("origin_world"), lead["sensor_world"])
+                        and same_point(right.get("origin_world"), control["point"])):
+                    return {"sensor_support": right["hit_node"], "tick": right["physics_tick"],
+                            "point": right["origin_world"], "control_id": control["control_id"]}
                 return None
         return None
     actor = {"node": lead["object"]}
@@ -42,7 +49,7 @@ def _effect(lead, spec, baseline, output):
     return {"changed_trajectory": new}
 
 
-def _trial(harness, lead, change, probe):
+def _trial(harness, lead, change, probe, control):
     spec, baseline = probe
     with TemporaryDirectory(prefix="scene-trial-") as folder:
         root = Path(folder) / "project"
@@ -52,7 +59,7 @@ def _trial(harness, lead, change, probe):
         if not ok:
             return {"status": "rejected", "reason": result[:300]}
         ok, output = harness.observe(spec, trial_workspace=branch, operation_timeout=harness.remaining() / 2)
-        effect = _effect(lead, spec, baseline, output) if ok else None
+        effect = _effect(lead, spec, baseline, output, control) if ok else None
         if not effect:
             return {"status": "unconfirmed"}
         _assert_footprint(harness.workspace, branch, lead["path"])
@@ -77,11 +84,38 @@ def _proposal(harness, lead, contrast, probe):
     return harness.stage("scene_decision", context, 1, allow_incomplete=True)
 
 
-def _candidate(lead, decision):
+def _selected_control(lead, decision):
+    """Resolve a model's choice against immutable measured controls, never its own coordinates."""
+    if not decision or "sensor" not in lead:
+        return None
+    choice = decision.get("control_id")
+    if type(choice) is int:
+        return next((row for row in lead["supported_controls"] if row["control_id"] == choice), None)
+    # Accept legacy literal proposals only when they already select a measured point.
+    literal = decision.get("value")
+    match = re.fullmatch(r"Vector([23])\(([^()]+)\)", literal.strip()) if isinstance(literal, str) else None
+    if match and len(literal) <= 150:
+        try:
+            components = [float(v) for v in match[2].split(",")]
+        except ValueError:
+            return None
+        if len(components) == int(match[1]):
+            return next((row for row in lead["supported_controls"]
+                         if same_point(components, row["world_delta_from_owner"])), None)
+    return None
+
+
+def _candidate(lead, decision, control=None):
     if (not decision or decision.get("decision") != "trial" or not isinstance(decision.get("reason"), str)
             or not decision["reason"].strip()):
         return None
-    value = decision.get("value")
+    if "sensor" in lead:
+        if control is None:
+            return None
+        delta = control["world_delta_from_owner"]
+        value = f"Vector{len(delta)}({', '.join(map(str, delta))})"
+    else:
+        value = decision.get("value")
     if type(value) in (float, int):
         value = str(value)
     if not isinstance(value, str) or len(value) > 150:
@@ -118,10 +152,13 @@ def trial_contrasts(harness, contrast, allowance):
         try:
             decision = _proposal(harness, lead, contrast, probe)
             report.update(decision=decision, status="deferred")
-            change = _candidate(lead, decision)
+            control = _selected_control(lead, decision)
+            change = _candidate(lead, decision, control)
+            if control is not None:
+                report["selected_control"] = control
             limit = harness.limits.native_calls
             if change and (limit is None or limit - harness.native_calls > reserve):
-                report.update(_trial(harness, lead, change, probe))
+                report.update(_trial(harness, lead, change, probe, control))
         except (ValueError, OSError, TypeError, KeyError, OverflowError) as exc:
             report.update(status="rejected", reason=str(exc)[:300])
         harness.log("scene_trial", **report)

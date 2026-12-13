@@ -24,7 +24,8 @@ class PhysicsRay extends Node:
 	func _measure() -> Dictionary:
 		if not is_instance_valid(anchor) or not anchor.is_inside_tree():
 			return {"error": "Ray origin left the scene"}
-		var start: Variant = anchor.get("global_position")
+		var origin: Variant = anchor.get("global_position")
+		var start: Variant = origin
 		if offset != null:
 			start += offset
 		var end: Variant = start + delta
@@ -44,11 +45,11 @@ class PhysicsRay extends Node:
 			var query := PhysicsRayQueryParameters3D.create(start, end, mask, excluded)
 			hit = anchor.get_world_3d().direct_space_state.intersect_ray(query)
 		if hit.is_empty():
-			return {"value": null}
+			return {"value": null, "origin_world": origin}
 		var distance: float = start.distance_to(hit.position)
 		if not is_finite(distance):
 			return {"error": "Hit distance is outside the representable range"}
-		return {"value": distance, "collider": hit.get("collider")}
+		return {"value": distance, "collider": hit.get("collider"), "origin_world": origin}
 
 
 func _initialize() -> void:
@@ -319,6 +320,8 @@ func _ray(spec: Dictionary) -> Dictionary:
 	query.mask = int(spec.get("mask", 0xffffffff))
 	root.add_child(query)
 	var reading: Dictionary = await query.finished
+	if reading.has("origin_world"):
+		reading["origin_world"] = _components(reading["origin_world"])
 	var hit := reading.get("collider") as Node
 	reading.erase("collider")
 	if is_instance_valid(hit) and current_scene != null and (hit == current_scene or current_scene.is_ancestor_of(hit)):

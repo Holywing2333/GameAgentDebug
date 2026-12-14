@@ -46,6 +46,7 @@ class ReflectionPolicy:
     input_reproduction: bool = False
     compare_unbound_inputs: bool = False
     audit_progression: bool = False
+    protect_local_trials: bool = False
 
 
 POLICIES = {
@@ -55,7 +56,8 @@ POLICIES = {
                                      independent_reproduction=True, retain_measured_candidate=True),
 }
 POLICIES["interaction-review"] = replace(POLICIES["replay-review"], input_reproduction=True,
-                                         compare_unbound_inputs=True, audit_progression=True)
+                                         compare_unbound_inputs=True, audit_progression=True,
+                                         protect_local_trials=True)
 
 
 def _attempt_budget(harness, revision):
@@ -121,6 +123,37 @@ def _handoff(route, after, paths, restored, candidate_revision):
     }
 
 
+def _live_trials(state, journal):
+    """Never credit a later edit with an observation from different bytes."""
+    live = set()
+    for trial in state.get("scene_trials", []):
+        if trial["status"] != "retained" or not trial.get("tested_sha256"):
+            continue
+        path = trial["path"]
+        digest = journal._digest(journal.workspace.path(path))
+        if digest and digest.hex() == trial["tested_sha256"]:
+            live.add(path)
+        else:
+            trial["status"] = "superseded"
+    return live
+
+
+def _trial_candidate(audit, state, journal):
+    # Only close a complete independent batch. Leave partial, ambiguous or
+    # failing diagnoses to the ordinary repair role, with its remaining budget.
+    leads = [lead["path"] for group in audit.get("scene_contrasts", {}).values()
+             for lead in group.get("leads", [])]
+    if (len(leads) < 2 or len(set(leads)) != len(leads) or not journal.can_restore
+            or any(row["matched"] is False for row in state["before"])
+            or set(leads) != set(journal.changed_paths) or set(leads) != _live_trials(state, journal)):
+        return None
+    return {"summary": "Saved the independently replayed edits together for checks and review.",
+            "changed_paths": sorted(leads),
+            "observed_results": [str(row["local_effect"]) for row in state["scene_trials"]
+                                 if row["status"] == "retained"],
+            "outstanding_limitations": ["Local effects do not establish end-to-end progression."]}
+
+
 def repair(harness, state):
     """Run a bounded sequence of guarded repair attempts and retain the selected candidate."""
     policy = harness.reflection_policy
@@ -129,6 +162,7 @@ def repair(harness, state):
     selected = None  # The original visible project until a repair candidate is retained.
     focus = {}
     attempts = []
+    supported = set()
     for revision in range(harness.limits.revisions + 1):
         previous, parent = state["after"], selected
         previous_guards = harness.guards.copy()
@@ -136,7 +170,7 @@ def repair(harness, state):
         allowance, reserve = _attempt_budget(harness, revision)
         guard_available = ("verify_owner_edit" in harness.modules.tools
                            and "verify_owner_edit" not in harness.modules.disabled)
-        protect = policy.restore_passing and (guard_available or bool(previous_guards)
+        protect = policy.restore_passing and (guard_available or bool(previous_guards) or bool(supported)
                                              or any(row["matched"] is True for row in previous))
         graph = harness.graph
         checkpoint = graph.checkpoint() if graph is not None else None
@@ -157,7 +191,9 @@ def repair(harness, state):
                             if trials:
                                 state.setdefault("scene_trials", []).extend(trials)
                 remaining = allowance - (harness.calls - initial_call)
-                patch = harness.stage("repair", _role_context(state, focus), remaining, allow_incomplete=True)
+                batch = (_trial_candidate(audit, state, journal)
+                         if revision == 0 and policy.protect_local_trials and harness.review else None)
+                patch = batch or harness.stage("repair", _role_context(state, focus), remaining, allow_incomplete=True)
             finally:
                 harness.write_journal = None
             after = harness.check(specs)
@@ -174,6 +210,12 @@ def repair(harness, state):
                 route = Route("restore_affected_instances", restore=True, defer_review=True)
             elif missing and not route.restore:
                 route = Route("retain_measured_candidate", missing, restore=True, defer_review=True)
+            elif (not route.restore and journal.can_restore and supported.intersection(changed)
+                  and not any(a["matched"] is not True and b["matched"] is True
+                              for a, b in zip(previous, after, strict=True))):
+                # Compare whole transactions. A hybrid of the two revisions has
+                # never been checked. A tied review alone cannot displace a trial.
+                route = Route("retain_replayed_edits", restore=True, defer_review=True)
             elif not changed and selected is None:
                 route = Route("persist_repair")
             elif policy.choose and route.name == "review_candidate":
@@ -196,6 +238,8 @@ def repair(harness, state):
                 harness.guards = previous_guards
                 harness.guard_results = previous_guard_results
                 harness.reflection_usage["rollbacks"] += 1
+            if policy.protect_local_trials:
+                supported = _live_trials(state, journal)
 
         if not restored and changed:
             selected = revision
@@ -237,6 +281,8 @@ def repair(harness, state):
         if graph is not None:
             attempt.update(tested_evidence_revision=tested_version, retained_evidence_revision=graph.revision,
                            measured_changes=changes)
+        if batch or supported:
+            attempt.update(trial_batch=bool(batch), replayed_paths=sorted(supported))
         if guard_results:
             attempt["derived_regressions"] = _guard_summary(guard_results)
         attempts.append(attempt)

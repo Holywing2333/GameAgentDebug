@@ -1,5 +1,6 @@
 """Review distinct progression leads in isolation, inside the ordinary repair journal."""
 
+import hashlib
 import json
 import math
 from pathlib import Path, PurePosixPath
@@ -72,11 +73,14 @@ def _trial(harness, lead, change, probe, control):
         if not effect:
             return {"status": "unconfirmed"}
         _assert_footprint(harness.workspace, branch, lead["path"])
+        with branch.path(lead["path"]).open("rb") as stream:
+            tested_digest = hashlib.file_digest(stream, "sha256").hexdigest()
         # Reapply through the original version-bound editor so rollback and graph invalidation stay intact.
         ok, result = harness.observe(change, writable=True)
         if not ok:
             return {"status": "rejected", "reason": result[:300]}
-        return {"status": "retained", "local_effect": effect, "write_event": harness.observation_id}
+        return {"status": "retained", "local_effect": effect, "write_event": harness.observation_id,
+                "tested_sha256": tested_digest}
 
 
 def _requirements(harness):

@@ -1,16 +1,19 @@
 """Compare the repair paths under the same check and model-call allowances."""
 
 from contextlib import redirect_stdout
+from dataclasses import replace
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 
 from gameplay_agent import evidence, replay_review
-from gameplay_agent.reflection import route_by_evidence
+from gameplay_agent.reflection import POLICIES, repair, route_by_evidence
 from gameplay_agent.workspace import Workspace, WorkspaceError, WriteJournal
 from run_gameplay_agent import main
 from test_gameplay_godot import FIXTURE
@@ -29,6 +32,71 @@ def run_case(project, prompt, run, policy, turns, *options):
 
 
 class ReflectionTests(unittest.TestCase):
+    def _compete(self, *, improves=False, enabled=True, unrelated=False, partial=False):
+        """Exercise real rollback files without an engine, gateway or grading service."""
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            paths = ["ferry.scene", "lift.scene", "clock.scene"]
+            for name in paths:
+                (root / name).write_bytes(b"original")
+
+            def write(name, data):
+                h.write_journal.record(name, single_destination=True)
+                (root / name).write_bytes(data)
+
+            def trial(*args):
+                for path in paths[:2]:
+                    write(path, b"measured")
+                return [dict(path=p, status="retained", local_effect={"moved": True},
+                             tested_sha256=hashlib.sha256(b"measured").hexdigest()) for p in paths[:2]]
+
+            stages = []
+            def stage(name, *args, **kwargs):
+                stages.append(name)
+                if name == "review":
+                    return {"revise": True}
+                if "review" in stages:
+                    write(paths[2 if unrelated else 0], b"alternative")
+                return {"summary": "ordinary repair"}
+
+            def check(specs):
+                ok = improves and (root / paths[0]).read_bytes() == b"alternative"
+                return [{"check": specs[0], "matched": True if ok else None, "observation": ok}]
+
+            h = SimpleNamespace(
+                reflection_policy=replace(POLICIES["interaction-review"], protect_local_trials=enabled),
+                limits=SimpleNamespace(calls=16, revisions=1, output_tokens=None), calls=0, review=True,
+                guards={}, guard_results=[], graph=None, run=root, workspace=Workspace(root),
+                modules=SimpleNamespace(tools={"verify_owner_edit"}, disabled=set()),
+                interactions={"replay": SimpleNamespace(trial_contrasts=trial)},
+                stage=stage, check=check, log=lambda *a, **kw: None, compare_unbound_inputs=lambda d: None,
+                reflection_usage={"rollbacks": 0, "deferred_reviews": 0})
+            leads = [{"path": p} for p in (paths if partial else paths[:2])]
+            plan = {"checks": [{"purpose": "target"}],
+                    "progression_audit": {"scene_contrasts": {"replay": {"leads": leads}}}}
+            result = repair(h, {"diagnosis": plan, "before": check(plan["checks"])})
+            return result, stages, [(root / p).read_bytes() for p in paths]
+
+    def test_replayed_batch_survives_an_unmeasured_rewrite(self):
+        result, stages, contents = self._compete()
+        self.assertEqual(stages, ["review", "repair", "review"])
+        self.assertEqual(result["reflection"]["selected_revision"], 0)
+        self.assertEqual(result["reflection"]["attempts"][1]["route"], "retain_replayed_edits")
+        self.assertEqual(contents, [b"measured", b"measured", b"original"])
+        self.assertIsNone(result["after"][0]["matched"])
+
+    def test_new_evidence_supersedes_only_the_replaced_trial(self):
+        result, _, contents = self._compete(improves=True)
+        self.assertEqual(contents[0], b"alternative")
+        self.assertEqual([t["status"] for t in result["scene_trials"]], ["superseded", "retained"])
+        self.assertEqual(result["reflection"]["selected_revision"], 1)
+
+    def test_trial_selection_allows_unrelated_writes_partial_repairs_and_ablation(self):
+        self.assertEqual(self._compete(unrelated=True)[2][-1], b"alternative")
+        self.assertEqual(self._compete(partial=True)[1][0], "repair")
+        _, stages, contents = self._compete(enabled=False)
+        self.assertEqual((stages[0], contents[0]), ("repair", b"alternative"))
+
     def test_replay_review_binds_checks_to_measured_rows_after_the_trigger(self):
         spec = action("godot_replay", scene="res://world.tscn", steps=[
             {"observe": "is_open"}, {"wait": 1}, {"observe": "is_open"},

@@ -4,6 +4,7 @@ from collections import Counter, defaultdict
 import json
 import math
 
+from .contact_margin import margin_option
 from .replay import samples, scene_path
 
 
@@ -212,6 +213,11 @@ def _peer_outliers(motions):
                             controls.append(calibrated)
                             match["rate_match"] = {"control_id": calibrated["control_id"],
                                 "basis": "same-scene clock preserves the comparable mechanism's travel per second"}
+                        if wider := margin_option(motion, value, peers, len(controls)):
+                            controls.append(wider)
+                            match["margin_option"] = {"control_id": wider["control_id"],
+                                "basis": "One inferred step beyond the observed grid to tolerate arrival jitter. "
+                                         "A longer wait may violate deadlines. Not an observed authoring value."}
                 yield {"path": motion["path"], "object": motion["node"], "property": key, "script": motion["script"],
                        "measured": value, "peer_values": peers, "observation_id": motion["observation_id"],
                        "supported_controls": controls, **match,

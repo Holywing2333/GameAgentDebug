@@ -27,6 +27,28 @@ TRACE = {"scene": "res://world.tscn", "steps": [
 
 
 class GodotTests(unittest.TestCase):
+    def test_contact_margin_requires_a_regular_observed_grid_and_visible_outbound_trip(self):
+        from gameplay_agent.contact_margin import margin_option, measured_margin
+
+        points = [0, 1, 4, 7, 8, 7, 4, 1, 0]
+        original = {"axis": "global_position.x", "ticks_per_second": 40,
+                    "deck": {"half": [2, 1]}, "tick_value": [[i*20, v] for i,v in enumerate(points)]}
+        option = margin_option(original, 4, [5, 6, 7], 3)
+        self.assertEqual(option["value"], 8)
+        self.assertIsNone(margin_option(original, 4, [5, 6.2, 7], 3))
+        self.assertIsNone(margin_option(original, 4, [6, 7, 8], 3))
+        self.assertIsNone(margin_option(original, 4, [5, 5, 6], 3))
+        self.assertIsNone(margin_option({**original, "axis": "global_position.y"}, 4, [5, 6, 7], 3))
+        self.assertIsNone(margin_option({**original, "ticks_per_second": 0}, 4, [5, 6, 7], 3))
+        model = option["margin_model"]
+        def sweep(scale):
+            return {"tick_value": [[i*20, i*scale] for i in range(9)]}
+        self.assertIsNone(measured_margin(original, sweep(0), model))
+        self.assertIsNone(measured_margin(original, sweep(0.25), model))
+        self.assertIsNone(measured_margin(original, original, model))
+        a,b = measured_margin(original, sweep(1), model)
+        self.assertGreater(b, a)
+
     def test_current_mechanic_retrieves_the_public_rule_and_keeps_line_numbers(self):
         task = SimpleNamespace(benchmark="project", progression=[{"document": "play.md", "line": 1}],
                                prompt="# Progression\nBoard a raft.\nUse a wind switch to raise the bridge.\n"

@@ -7,6 +7,7 @@ from pathlib import Path, PurePosixPath
 import re
 from tempfile import TemporaryDirectory
 
+from .contact_margin import measured_margin
 from .owner_trial import _assert_footprint
 from .public_context import mechanic_passages
 from .replay import samples, scene_path
@@ -49,6 +50,11 @@ def _effect(lead, spec, baseline, output, control=None):
             if "value" not in left or left["value"] != right.get("value"):
                 return None
     result = {"changed_trajectory": new}
+    if control and "margin_model" in control:
+        gain = measured_margin(old, new, control["margin_model"])
+        if not gain:
+            return None
+        result["arrival_margin_ticks"] = gain
     if control and "reference_span_per_second" in control:
         rate = control["reference_span_per_second"]
         before_error = abs(_span(old) / lead["measured"] / rate - 1)
@@ -110,7 +116,7 @@ def _single_hypothesis(lead, motions, source):
     Keep the raw discovery intact so later review can still see all alternatives.
     """
     controls = lead["supported_controls"]
-    if "rate_match" in lead:
+    if "rate_match" in lead or "margin_option" in lead:
         # A clock from an unrelated actor can fit the excursion perfectly.
         # Expose competing priors; never turn a kinematic fit into a requirement.
         defaults = lead.get("declaration", {}).get("defaults", [])
@@ -126,7 +132,7 @@ def _single_hypothesis(lead, motions, source):
             if len(paths) >= 2 and row.get("peer_count", 0) > 0:
                 corroborated.append({"control_id": row["control_id"], "sources": sorted(paths)})
         return {**lead, "trial_basis": {"corroborated_defaults": corroborated,
-                "prediction": "Compare a peer-backed default, shared timing and scaled speed. "
+                "prediction": "Compare tolerance to arrival jitter, inherited timing and travel speed. "
                               "No sampled rate establishes a required arrival time. Choose one ID or abstain."}}
     windows = lead.get("windows", {})
     before = [row for row in controls if "before_takeoff" in row]
@@ -230,7 +236,7 @@ def _candidate(lead, decision, control=None):
         if not math.isfinite(number):
             return None
         if not min(lead["peer_values"]) <= number <= max(lead["peer_values"]):
-            if (not control or "reference_span_per_second" not in control
+            if (not control or not ({"reference_span_per_second", "margin_model"} & control.keys())
                     or control != _selected_control(lead, decision)):
                 return None
     return {"tool": "set_observed_value", "args": {"path": lead["path"], "value": value,
@@ -257,7 +263,7 @@ def trial_contrasts(harness, contrast, allowance):
         if probe is None or not harness.task.writable(path):
             continue
         report = {key: lead[key] for key in ("path", "object", "property", "observation_id")}
-        for key in ("motion_match", "rate_match"):
+        for key in ("motion_match", "rate_match", "margin_option"):
             if key in lead:
                 report[key] = lead[key]
         try:

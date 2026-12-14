@@ -32,7 +32,7 @@ def run_case(project, prompt, run, policy, turns, *options):
 
 
 class ReflectionTests(unittest.TestCase):
-    def _compete(self, *, improves=False, enabled=True, unrelated=False, partial=False):
+    def _compete(self, *, improves=False, enabled=True, unrelated=False, partial=False, revisions=1):
         """Exercise real rollback files without an engine, gateway or grading service."""
         with TemporaryDirectory() as folder:
             root = Path(folder)
@@ -55,7 +55,7 @@ class ReflectionTests(unittest.TestCase):
                 stages.append(name)
                 if name == "review":
                     return {"revise": True}
-                if "review" in stages:
+                if "review" in stages or name == "repair" and partial:
                     write(paths[2 if unrelated else 0], b"alternative")
                 return {"summary": "ordinary repair"}
 
@@ -65,7 +65,7 @@ class ReflectionTests(unittest.TestCase):
 
             h = SimpleNamespace(
                 reflection_policy=replace(POLICIES["interaction-review"], protect_local_trials=enabled),
-                limits=SimpleNamespace(calls=16, revisions=1, output_tokens=None), calls=0, review=True,
+                limits=SimpleNamespace(calls=16, revisions=revisions, output_tokens=None), calls=0, review=True,
                 guards={}, guard_results=[], graph=None, run=root, workspace=Workspace(root),
                 modules=SimpleNamespace(tools={"verify_owner_edit"}, disabled=set()),
                 interactions={"replay": SimpleNamespace(trial_contrasts=trial)},
@@ -93,7 +93,11 @@ class ReflectionTests(unittest.TestCase):
 
     def test_trial_selection_allows_unrelated_writes_partial_repairs_and_ablation(self):
         self.assertEqual(self._compete(unrelated=True)[2][-1], b"alternative")
-        self.assertEqual(self._compete(partial=True)[1][0], "repair")
+        state, stages, files = self._compete(partial=True)
+        self.assertEqual(stages, ["repair", "review"])
+        self.assertEqual(state["reflection"]["attempts"][0]["route"], "complete_partial_repair")
+        self.assertEqual(files[0], b"measured")
+        self.assertEqual(self._compete(partial=True, revisions=0)[1][0], "repair")
         _, stages, contents = self._compete(enabled=False)
         self.assertEqual((stages[0], contents[0]), ("repair", b"alternative"))
 

@@ -138,17 +138,22 @@ def _live_trials(state, journal):
     return live
 
 
-def _trial_candidate(audit, state, journal):
-    # Only close a complete independent batch. Leave partial, ambiguous or
-    # failing diagnoses to the ordinary repair role, with its remaining budget.
+def _trial_candidate(audit, state, journal, *, can_continue=False):
+    # Snapshot a partial batch only if the normal repair turn can still run.
+    # A missing decision elsewhere should not invalidate two observed assets.
     leads = [lead["path"] for group in audit.get("scene_contrasts", {}).values()
              for lead in group.get("leads", [])]
-    if (len(leads) < 2 or len(set(leads)) != len(leads) or not journal.can_restore
-            or any(row["matched"] is False for row in state["before"])
-            or set(leads) != set(journal.changed_paths) or set(leads) != _live_trials(state, journal)):
+    if len(leads) < 2 or len(set(leads)) != len(leads) or not journal.can_restore:
+        return None
+    live = _live_trials(state, journal)
+    if len(live) < 2 or not live.issubset(leads) or live != set(journal.changed_paths):
+        return None
+    pending = bool(set(leads) - live) or any(row["matched"] is False for row in state["before"])
+    if pending and not can_continue:
         return None
     return {"summary": "Saved the independently replayed edits together for checks and review.",
-            "changed_paths": sorted(leads),
+            "changed_paths": sorted(live), "pending_repair": pending,
+            "unresolved_paths": sorted(set(leads) - live),
             "observed_results": [str(row["local_effect"]) for row in state["scene_trials"]
                                  if row["status"] == "retained"],
             "outstanding_limitations": ["Local effects do not establish end-to-end progression."]}
@@ -191,7 +196,7 @@ def repair(harness, state):
                             if trials:
                                 state.setdefault("scene_trials", []).extend(trials)
                 remaining = allowance - (harness.calls - initial_call)
-                batch = (_trial_candidate(audit, state, journal)
+                batch = (_trial_candidate(audit, state, journal, can_continue=_can_revise(harness, revision))
                          if revision == 0 and policy.protect_local_trials and harness.review else None)
                 patch = batch or harness.stage("repair", _role_context(state, focus), remaining, allow_incomplete=True)
             finally:
@@ -210,6 +215,8 @@ def repair(harness, state):
                 route = Route("restore_affected_instances", restore=True, defer_review=True)
             elif missing and not route.restore:
                 route = Route("retain_measured_candidate", missing, restore=True, defer_review=True)
+            elif batch and batch["pending_repair"] and not route.restore:
+                route = Route("complete_partial_repair", route.focus, defer_review=True)
             elif (not route.restore and journal.can_restore and supported.intersection(changed)
                   and not any(a["matched"] is not True and b["matched"] is True
                               for a, b in zip(previous, after, strict=True))):
@@ -261,6 +268,10 @@ def repair(harness, state):
         # Give the next role the observed failure and concrete write set, while
         # the ordinary handoff describes the candidate currently on disk.
         focus = {"reflection_subgoal": _handoff(route, after, changed, restored, selected)}
+        if route.name == "complete_partial_repair":
+            focus["reflection_subgoal"]["instruction"] = (
+                "Inspect unresolved paths and measured failures. Do not change unrelated properties of "
+                "already replayed assets without a discriminating check. Abstain if no further edit is justified.")
         if route.name == "persist_repair":
             focus["reflection_subgoal"]["instruction"] = (
                 "The workspace still has its initial gameplay files. Use the strongest measured cause to make "
@@ -288,6 +299,7 @@ def repair(harness, state):
         attempts.append(attempt)
         harness.log("reflection_decision", **attempt)
         issues = (restored or selected is None or patch is None or bool(guard_failures)
+                  or route.name == "complete_partial_repair"
                   or any(row["matched"] is False for row in after))
         if harness.interactions:
             issues |= any(row["matched"] is None and row["check"]["purpose"] == "target" for row in after)

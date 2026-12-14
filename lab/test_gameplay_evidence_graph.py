@@ -242,7 +242,15 @@ PrefabInstance:
                        {**typed, "expect": "true"}]
             self.assertEqual([err["index"] for err in harness._preflight_checks(invalid)],
                              list(range(len(invalid))))
-            self.assertEqual(harness._preflight_checks([typed, page, checks[-1]]), [])
+            self.assertIn("already passes", harness._preflight_checks([typed, page])[0]["reason"])
+            absent = {**typed, "expect": False}
+            self.assertEqual(harness._preflight_checks([absent, page, checks[-1]]), [])
+            self.assertIn("already fails", harness._preflight_checks([
+                {**absent, "purpose": "regression"}])[0]["reason"])
+            self.assertTrue(typed["expect"])  # Feedback must not silently invert a target.
+            asset.write_bytes(b"changed")
+            self.assertEqual(harness._preflight_checks([typed]), [])
+            asset.write_bytes(b"")
             self.assertEqual((harness.native_calls, harness.observation_id), (0, 0))
             self.assertEqual([r["matched"] for r in harness.check(checks)], [None, True, True])
             self.assertTrue(any(row.get("pin") == "resume"

@@ -124,8 +124,10 @@ class Blueprint:
             value = evidence._read_pointer(output, pointer)
         except (KeyError, IndexError, ValueError, TypeError) as exc:
             raise ValueError("No such value on the current page. " + hint) from exc
-        if evidence.replay_match(value, spec["expect"]) is None:
+        matched = evidence.replay_match(value, spec["expect"])
+        if matched is None:
             raise ValueError("Select a comparable scalar from the current page. " + hint)
+        return matched
 
     def invoke(self, workspace, args, timeout, *, edit=False):
         asset = workspace.path(args["path"], writing=edit)

@@ -62,7 +62,7 @@ class Tool:
     # A substring there cannot establish a model-proposed repair target.
     require_target_selector: bool = False
     # Optional pure preflight on model-authored checks, never on developer input.
-    # May inspect current cached reads but must neither start the engine nor edit.
+    # May return a cached baseline match (bool) or None. Never start the engine or edit.
     validate_check: Callable | None = None
 
 
@@ -205,8 +205,11 @@ class Harness:
     def _preflight_checks(self, checks):
         """Explain impossible selectors while the author still has a turn to fix them."""
         issues = []
+        target_matches = {}
         for index, spec in enumerate(checks):
             tool = self.modules.tools.get(spec["tool"])
+            if spec["purpose"] == "target":
+                target_matches[index] = None
             try:
                 if tool is None:
                     if spec["tool"] == "read" and "select" in spec:
@@ -216,9 +219,23 @@ class Harness:
                     if tool.require_target_selector and spec["purpose"] == "target" and "select" not in spec:
                         raise ValueError("This target needs a scalar select pointer. " + tool.description)
                     if tool.validate_check:
-                        tool.validate_check(self.workspace, deepcopy(spec))
+                        matched = tool.validate_check(self.workspace, deepcopy(spec))
+                        if spec["purpose"] == "target":
+                            target_matches[index] = matched
+                        elif matched is False:
+                            raise ValueError("The cached baseline already fails this regression. Check whether "
+                                             "it describes a desired repair instead of a preserved behavior.")
             except (ValueError, KeyError, TypeError, OSError, OverflowError) as exc:
                 issues.append({"index": index, "tool": spec["tool"], "reason": str(exc)[:450]})
+        if target_matches and all(match is True for match in target_matches.values()):
+            # Diagnosing the current symptom is not the same as specifying the
+            # desired postcondition. Do not invert it automatically, as some
+            # positive observations may actually be invariants to preserve.
+            index = next(iter(target_matches))
+            issues.append({"index": index, "tool": checks[index]["tool"],
+                           "reason": "Every proposed target already passes on the untouched asset. "
+                                     "Provide a failing postcondition for the desired behavior. Keep genuine "
+                                     "invariants as regressions. Do not turn the observed fault into a guard."})
         return issues
 
     def stage(self, name, handoff, allowance, *, allow_incomplete=False, start_with_replay=(), reserve_replay=()):

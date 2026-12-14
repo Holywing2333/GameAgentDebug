@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import Mock
 
 from gameplay_agent.objectives import Option, adjudicate, choose
+from gameplay_agent.cycle_origin import changed_origin, start_control
 from gameplay_agent.scene_trials import _interaction_options, _proposal
 
 
@@ -55,3 +56,27 @@ class ObjectiveTests(unittest.TestCase):
         self.h.modules.roles.clear()
         _proposal(self.h, self.lead, {"motion":[]}, ({"args":{}}, ""), self.source)
         self.assertEqual(self.h.stage.call_args.args[0], "scene_decision")
+
+    def test_phase_requires_a_full_return_and_consistent_inheritance(self):
+        lead = {"property": "start_phase", "path": "pier", "object": "lift", "measured": 0,
+                "declaration": {"defaults": [{"value":"0.5"}]},
+                "supported_controls": [{"value": 0.5, "peer_count":2, "control_id":8}]}
+        track = {"path":"pier", "node":"lift", "axis":"y", "values":{"cycle_duration":2},
+                 "ticks_per_second":20, "tick_value":[[0,2],[10,5],[20,8],[30,5],[40,2]]}
+        option = start_control(lead, [track])
+        self.assertEqual(option["origin_test"]["cycle_ticks"], 40)
+        self.assertEqual(choose(_interaction_options({"supported_controls":[option]}), "start_alignment"), 8)
+        for other in ({"ticks_per_second": 30}, {"node":"other"}, {"values":{"speed":2}}):
+            self.assertIsNone(start_control(lead, [{**track, **other}]))
+        self.assertIsNone(start_control({**lead,"declaration":{"defaults":[{"value":0.25}]}}, [track]))
+        self.assertIsNone(start_control({**lead,"property":"delay"}, [track]))
+
+    def test_shift_cannot_pass_by_moving_the_track_or_changing_the_window(self):
+        def track(values):
+            return {"tick_value":list(enumerate(values)), "axis":"z"}
+        original = track([3, 5, 7, 5, 3])
+        shifted = track([7, 5, 3, 5, 7])
+        self.assertEqual(changed_origin(original, shifted)["starts"], [3,7])
+        for other in [original, track([7, 5, 4, 5, 7]), track([7, 5, 3, 6, 6]),
+                      track([7, 5, 3, 4, 6, 7]), {**shifted, "axis":"x"}]:
+            self.assertIsNone(changed_origin(original, other))

@@ -8,6 +8,7 @@ import re
 from tempfile import TemporaryDirectory
 
 from .contact_margin import measured_margin
+from .cycle_origin import changed_origin, start_control
 from .evidence_graph import request_key
 from .objectives import Option, adjudicate
 from .owner_trial import _assert_footprint
@@ -52,6 +53,11 @@ def _effect(lead, spec, baseline, output, control=None):
             if "value" not in left or left["value"] != right.get("value"):
                 return None
     result = {"changed_trajectory": new}
+    if control and "origin_test" in control:
+        shift = changed_origin(old, new)
+        if not shift:
+            return None
+        result["origin_shift"] = shift
     if control and "margin_model" in control:
         gain = measured_margin(old, new, control["margin_model"])
         if not gain:
@@ -167,6 +173,9 @@ def _single_hypothesis(lead, motions, source):
 def _interaction_options(lead):
     """Map engine measurements to competing objectives, without exposing choices to the reader."""
     controls = lead["supported_controls"]
+    if len(controls) == 1 and "origin_test" in controls[0]:
+        return [Option(controls[0]["control_id"], {"start_alignment": 1.0},
+                       controls[0]["origin_test"]["cycle_seconds"])]
     if "margin_option" in lead:
         model = next((c["margin_model"] for c in controls if "margin_model" in c), None)
         if not model or lead["measured"] <= 0:
@@ -200,6 +209,10 @@ def _proposal(harness, lead, contrast, probe, requirement):
         return lead, None
     read_id = harness.observation_id
     lead = _single_hypothesis(lead, contrast["motion"], source)
+    if (requirement and "interaction_objective" in harness.modules.roles
+            and (origin := start_control(lead, contrast["motion"]))):
+        lead = {**lead, "supported_controls": [origin],
+                "trial_basis": {"prediction": "Change the starting end only. Preserve travel limits and return time."}}
     # The carrier that links a trigger to its owner may use a different script.
     # Match its scene as well as its node path to avoid cross-scene collisions.
     carriers = {row["before_takeoff"]["approach_to"] for row in lead["supported_controls"]
@@ -215,7 +228,10 @@ def _proposal(harness, lead, contrast, probe, requirement):
             # model, owns parameter values and the mapping from intents to edits.
             facts = {k:lead[k] for k in ("path", "object", "property", "observation_id", "sensor")
                      if k in lead}
-            if "sensor" in lead:
+            if "origin_test" in lead["supported_controls"][0]:
+                facts.update(distinct_start_phase=True, common_peer_and_inherited_phase=True,
+                             complete_cycle_observed=True, preserve_tempo_and_travel=True)
+            elif "sensor" in lead:
                 facts.update(sensor_supported=False, supported_approach=True,
                              cycle_fits_window=True)
             else:

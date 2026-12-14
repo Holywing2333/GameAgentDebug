@@ -25,6 +25,8 @@ ROLES = {
         '{"purpose":"regression","tool":"read","args":{"path":"scene.tscn"},"expect":"door_b_locked = true"}]}}. '
         "Keep hypotheses as 1-6 short IDs alone and explain them in summary. A probe uses exactly the same IDs. "
         "Choose discriminating positive observations. Omit a probe if any prediction is unavailable. "
+        "A current suspect value belongs in a probe. Do not freeze the suspected cause as a regression. "
+        "For a regression identify a distinct unaffected owner or observed behavior. "
         "Give each check a target or regression purpose and "
         "use exact, observable values from the same public observation before and after repair. Presence of an "
         "asset, node, or class is evidence of a gameplay fault only when missing structure is the reported symptom. "

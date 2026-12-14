@@ -109,6 +109,11 @@ class ProtocolTest(unittest.TestCase):
             spec = {**action("read", path="ship.txt"), "purpose": "regression",
                     "select": "/ready", "expect": True}
             self.assertIn("numbered text", h._preflight_checks([spec])[0]["reason"])
+            rule = {**action("read", path="ship.txt"), "purpose":"regression", "expect":"delay = 1.25"}
+            self.assertIn("delay", h._preflight_checks([rule], "H1: delay is wrong")[0]["reason"])
+            self.assertFalse(h._preflight_checks([rule], "H1: boarding_delay is wrong"))
+            self.assertFalse(h._preflight_checks([{**rule, "purpose":"target"}], "delay is wrong"))
+            self.assertEqual(rule["expect"], "delay = 1.25")
             modules.tools["read"] = Tool("structured plugin", False, self.fail,
                                          validate_check=lambda w, s: s["args"].clear())
             self.assertEqual(h._preflight_checks([spec]), [])

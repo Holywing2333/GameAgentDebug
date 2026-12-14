@@ -5,6 +5,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from functools import partial
 import json
+import re
 import time
 from typing import Callable
 
@@ -202,7 +203,7 @@ class Harness:
             self.graph.capture(self.workspace, spec, output, self.observation_id)
         return ok, output
 
-    def _preflight_checks(self, checks):
+    def _preflight_checks(self, checks, summary=""):
         """Explain impossible selectors while the author still has a turn to fix them."""
         issues = []
         target_matches = {}
@@ -215,6 +216,17 @@ class Harness:
                     if spec["tool"] == "read" and "select" in spec:
                         raise ValueError("read returns numbered text. Omit select and use an exact excerpt "
                                          "for a source regression, or choose a structured tool.")
+                    if (spec["tool"] == "read" and spec["purpose"] == "regression"
+                            and isinstance(summary, str) and isinstance(spec["expect"], str)):
+                        # The diagnosis can accidentally turn its own suspect
+                        # parameter into an invariant. Flag the overlap only;
+                        # never silently suppress a proposed preservation check.
+                        field = re.fullmatch(r"\s*([A-Za-z_]\w*)\s*=(?!=)\s*[^\n]+", spec["expect"])
+                        if field and re.search(r"\b" + re.escape(field[1]) + r"\b", summary):
+                            raise ValueError(f"The regression fixes {field[1]} to its original value, and "
+                                             "the same field occurs in your diagnosis. Check the owner. "
+                                             "Preserve an unaffected instance or behavior. Use a probe for "
+                                             "a suspected cause. Retain this check if it is a true invariant.")
                 elif not tool.writable and spec["tool"] not in self.modules.disabled:
                     if tool.require_target_selector and spec["purpose"] == "target" and "select" not in spec:
                         raise ValueError("This target needs a scalar select pointer. " + tool.description)
@@ -422,6 +434,7 @@ class Harness:
             report_turns = 2
         elif writable and allowance < 2:
             report_turns = 0  # A tight repair budget still allows one persistent action.
+        warned_checks = set()
         for i in range(allowance):
             seconds = self.remaining()
             if self.calls >= self.limits.calls:
@@ -500,13 +513,16 @@ class Harness:
                 if isinstance(report, dict):
                     if name == "diagnose":
                         report, rejected = evidence.prepare_diagnosis(report, last_report_turn=turns_left == 1)
-                        issues = self._preflight_checks(report["checks"])
+                        issues = self._preflight_checks(report["checks"], report.get("summary", ""))
                         if issues:
-                            self.log("check_preflight", issues=issues, call=self.calls, can_retry=turns_left > 1)
+                            fresh = [issue for issue in issues if issue["reason"] not in warned_checks]
+                            retry_checks = bool(fresh and turns_left > 1)
+                            self.log("check_preflight", issues=issues, call=self.calls, can_retry=retry_checks)
                             # Retain the original specifications on the last turn. Dropping
                             # an unresolved target here could turn a partial repair green.
-                            if turns_left > 1:
-                                raise ValueError("Correct the check specifications in your report: " + encode(issues[:3]))
+                            if retry_checks:
+                                warned_checks.update(issue["reason"] for issue in fresh[:3])
+                                raise ValueError("Review these check specifications: " + encode(fresh[:3]))
                         for category, skipped in rejected.items():
                             if skipped:
                                 counter = f"discarded_{category}"

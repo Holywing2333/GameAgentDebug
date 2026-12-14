@@ -24,6 +24,8 @@ class InteractionReplay:
     trial_contrasts: Callable | None = None
     # Select a coherent comparison set without discarding other observations.
     contrast_scope: Callable | None = None
+    # Optional count of eligible native trials, evaluated before localization.
+    trial_slots: Callable | None = None
 
 
 @dataclass(frozen=True)

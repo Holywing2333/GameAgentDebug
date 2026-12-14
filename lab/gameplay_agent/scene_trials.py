@@ -8,6 +8,7 @@ import re
 from tempfile import TemporaryDirectory
 
 from .contact_margin import measured_margin
+from .evidence_graph import request_key
 from .owner_trial import _assert_footprint
 from .public_context import mechanic_passages
 from .replay import samples, scene_path
@@ -243,30 +244,46 @@ def _candidate(lead, decision, control=None):
                                                      "anchor": lead["declaration"]["anchor"]}}
 
 
-def trial_contrasts(harness, contrast, allowance):
-    """At most one judgment per asset. A later edit invalidates its earlier anchor."""
+def _eligible_leads(harness, contrast):
     tools = harness.modules.tools
     editor = tools.get("set_observed_value")
     if (not editor or not editor.writable or editor.contextual or not editor.single_destination
             or "set_observed_value" in harness.modules.disabled or "scene_decision" not in harness.modules.roles
-            or not harness.write_journal or not harness.modules.roles["repair"].writable):
+            or not harness.modules.roles["repair"].writable):
+        return {}
+    return {row["path"]: row for row in contrast["leads"] if row.get("declaration", {}).get("anchor")
+            and row["observation_id"] in harness.contrast_probes and harness.task.writable(row["path"])}
+
+
+def trial_slots(harness, contrast):
+    count = len(_eligible_leads(harness, contrast))
+    return min(count, 3) if count >= 2 else 0
+
+
+def trial_contrasts(harness, contrast, allowance):
+    """At most one judgment per asset. A later edit invalidates its earlier anchor."""
+    leads = _eligible_leads(harness, contrast)
+    if len(leads) < 2 or not harness.write_journal:
         return []
-    leads = {row["path"]: row for row in contrast["leads"] if row.get("declaration", {}).get("anchor")}
-    if len(leads) < 2:
-        return []
-    reserve = sum(row["tool"] in harness.modules.replay_tools for row in harness.frozen_checks)
+    checks = [request_key(row) for row in harness.frozen_checks if row["tool"] in harness.modules.replay_tools]
+    reserve = len(set(checks)) if harness.reflection_policy.share_observations else len(checks)
     results = []
     document, lines = _requirements(harness) if allowance > 0 else ({}, [])
     for path in sorted(leads)[:min(3, allowance)]:
         lead = leads[path]
         probe = harness.contrast_probes.get(lead["observation_id"])
-        if probe is None or not harness.task.writable(path):
-            continue
         report = {key: lead[key] for key in ("path", "object", "property", "observation_id")}
         for key in ("motion_match", "rate_match", "margin_option"):
             if key in lead:
                 report[key] = lead[key]
         try:
+            limit = harness.limits.native_calls
+            if limit is not None and limit - harness.native_calls <= reserve:
+                # Do not pay for a model decision whose trial cannot execute.
+                report.update(status="deferred", reason="remaining engine calls reserved for frozen checks")
+                harness.log("scene_trial", **report)
+                results.append(report)
+                continue
             identities = [PurePosixPath(lead.get("script") or "").stem, lead["object"].rsplit("/", 1)[-1],
                           lead["property"], lead.get("sensor", "").rsplit("/", 1)[-1]]
             excerpts = mechanic_passages(lines, identities)
@@ -280,7 +297,6 @@ def trial_contrasts(harness, contrast, allowance):
             change = _candidate(lead, decision, control)
             if control is not None:
                 report["selected_control"] = control
-            limit = harness.limits.native_calls
             if change and (limit is None or limit - harness.native_calls > reserve):
                 report.update(_trial(harness, lead, change, probe, control))
             elif change:

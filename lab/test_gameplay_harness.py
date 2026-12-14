@@ -75,6 +75,33 @@ def scripted_gateway(turns):
 
 
 class ProtocolTest(unittest.TestCase):
+    def test_localization_preserves_trial_slots_and_reuses_only_exact_baselines(self):
+        with TemporaryDirectory() as folder:
+            modules = Modules()
+            modules.replay_tools.add("engine")
+            task = SimpleNamespace(writable=lambda p: True)
+            h = Harness(task, Workspace(Path(folder)), None, modules, Limits(native_calls=6), Path(folder))
+            h.interactions = {"engine": SimpleNamespace(trial_contrasts=self.fail,
+                                                         trial_slots=lambda h, c: len(c["leads"]))}
+            h.native_calls = 3
+            h.contrast_probes = {1: {}, 2: {}}
+            h.observe = self.fail
+            probe = {**action("engine", scene="lift"), "predictions": {"a":"moving", "b":"stalled"}}
+            leads = [{"path": path, "observation_id": idx, "declaration": {"anchor":"live"}}
+                     for idx, path in enumerate(["a.scene", "b.scene"], 1)]
+            plan = {"hypotheses": ["a", "b"], "probes": [probe],
+                    "progression_audit":{"scene_contrasts":{"engine":{"leads":leads}}}}
+            h.frozen_checks = (action("engine", scene="other"),)
+            h.baseline_readbacks = {4:SimpleNamespace(event=4, spec=probe, calibration=True, output="moving")}
+            self.assertEqual(h._localize(plan)["remaining"], ["a", "b"])
+            h.baseline_readbacks[4].calibration = False
+            self.assertEqual(h._localize(plan)["remaining"], ["a"])
+            h.baseline_readbacks[4].spec = action("engine", scene="other")
+            self.assertEqual(h._localize(plan)["remaining"], ["a", "b"])
+            h.observe = lambda spec: (True, "stalled")
+            h.native_calls -= 1
+            self.assertEqual(h._localize(plan)["remaining"], ["b"])
+
     def test_preflight_respects_tool_overrides_and_does_not_mutate_checks(self):
         with TemporaryDirectory() as folder:
             modules = Modules()

@@ -134,7 +134,7 @@ def assemble(args, run):
         from gameplay_agent.godot import (DESCRIPTION, GodotReplay, calibrate_interaction,
                                         interaction_samples, planned_interaction)
         from gameplay_agent.scene_contrast import contrast_scenes
-        from gameplay_agent.scene_trials import trial_contrasts
+        from gameplay_agent.scene_trials import trial_contrasts, trial_slots
         replay = GodotReplay(args.godot_image, binary=args.godot_bin)
         modules.tools["godot_replay"] = Tool(
             DESCRIPTION, False, replay.run, native=True, requires_engine=replay.requires_engine,
@@ -143,6 +143,7 @@ def assemble(args, run):
                                           engine="godot", calibrate=calibrate_interaction,
                                           related_scenes=replay.related_scenes, discover_scene=replay.discover_scene,
                                           contrast_scope=replay.contrast_scope,
+                                          trial_slots=trial_slots,
                                           contrast_scenes=None if args.no_scene_contrast else contrast_scenes,
                                           trial_contrasts=None if args.no_scene_trials else trial_contrasts))
         modules.replay_tools.add("godot_replay")

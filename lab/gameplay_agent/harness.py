@@ -972,6 +972,36 @@ class Harness:
         self.log("progression_audit", **audit)
         return audit
 
+    def _localize(self, plan):
+        """Reserve native calls before choosing optional discrimination probes."""
+        policy = self.modules.policies[self.policy]
+        contrasts = plan.get("progression_audit", {}).get("scene_contrasts", {})
+        pending = 0
+        for name, contrast in contrasts.items():
+            adapter = self.interactions.get(name)
+            if adapter and adapter.trial_contrasts and adapter.trial_slots:
+                pending += max(0, adapter.trial_slots(self, contrast))
+        limit = self.limits.native_calls
+        if not pending or limit is None:
+            return policy(plan, limit=self.limits.probes, observe=self.observe)
+        checks = [request_key(s) for s in self.frozen_checks if s["tool"] in self.modules.replay_tools]
+        reserve = pending + (len(set(checks)) if self.reflection_policy.share_observations else len(checks))
+        # Never reuse these baseline reads for a candidate after a write.
+        reads = {request_key(r.spec): r for r in self.baseline_readbacks.values() if not r.calibration}
+
+        def observe(spec):
+            if spec["tool"] in self.modules.replay_tools:
+                saved = reads.get(request_key(spec))
+                if saved:
+                    self.log("localization_reused", observation_id=saved.event)
+                    return True, saved.output
+                if limit - self.native_calls <= reserve:
+                    self.log("localization_deferred", tool=spec["tool"], reserve=reserve)
+                    return False, "Reserved for isolated trials and frozen checks."
+            return self.observe(spec)
+
+        return policy(plan, limit=self.limits.probes, observe=observe)
+
     def execute(self):
         """Measure the initial candidate, repair it, then verify with the same checks."""
         constraints = {}
@@ -1001,7 +1031,7 @@ class Harness:
         if (progression := self._audit_progression(plan)) is not None:
             plan["progression_audit"] = progression
         self.frozen_checks = tuple(plan["checks"])
-        measured = self.modules.policies[self.policy](plan, limit=self.limits.probes, observe=self.observe)
+        measured = self._localize(plan)
         state = {"diagnosis": plan, "localization": measured, "before": before}
         self.log("baseline", localization=measured, checks=before)
         state = reflection.repair(self, state)

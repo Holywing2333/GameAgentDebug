@@ -111,16 +111,23 @@ def _single_hypothesis(lead, motions, source):
     """
     controls = lead["supported_controls"]
     if "rate_match" in lead:
-        fitted = [row for row in controls if row["control_id"] == lead["rate_match"]["control_id"]
-                  and "reference_span_per_second" in row]
-        if len(fitted) == 1:
-            context = {**lead, "supported_controls": fitted,
-                       "trial_basis": "Test the unique rate-preserving clock or keep the original."}
-            # Keep the reference measurements but avoid advertising a second
-            # ID that cannot be exercised in this single-intervention branch.
-            if "motion_match" in context:
-                context["motion_match"] = {k: v for k, v in lead["motion_match"].items() if k != "control_id"}
-            return context
+        # A clock from an unrelated actor can fit the excursion perfectly.
+        # Expose competing priors; never turn a kinematic fit into a requirement.
+        defaults = lead.get("declaration", {}).get("defaults", [])
+        corroborated = []
+        for row in controls:
+            paths = set()
+            for item in defaults:
+                try:
+                    if item.get("path") and float(item["value"]) == row["value"]:
+                        paths.add(item["path"])
+                except (ValueError, TypeError, KeyError, OverflowError):
+                    continue
+            if len(paths) >= 2 and row.get("peer_count", 0) > 0:
+                corroborated.append({"control_id": row["control_id"], "sources": sorted(paths)})
+        return {**lead, "trial_basis": {"corroborated_defaults": corroborated,
+                "prediction": "Compare a peer-backed default, shared timing and scaled speed. "
+                              "No sampled rate establishes a required arrival time. Choose one ID or abstain."}}
     windows = lead.get("windows", {})
     before = [row for row in controls if "before_takeoff" in row]
     if len(windows) != 1 or len(before) != 1:

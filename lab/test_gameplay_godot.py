@@ -82,7 +82,14 @@ class GodotTests(unittest.TestCase):
         control = _selected_control(lead, trial)
         self.assertEqual(control["scene_sources"], ["Ferry"])
         planned = _single_hypothesis(lead, rows, "")
-        self.assertEqual(planned["supported_controls"], [control])
+        self.assertEqual(planned["supported_controls"], lead["supported_controls"])
+        self.assertEqual(planned["trial_basis"]["corroborated_defaults"], [])
+        first = {"path": "cart.gd", "value": "5.0"}
+        lead["declaration"]["defaults"] = [first, first, {"path": "x", "value": "not numeric"}]
+        self.assertEqual(_single_hypothesis(lead, rows, "")["trial_basis"]["corroborated_defaults"], [])
+        lead["declaration"]["defaults"].append({"path": "cart.tscn", "value": "5"})
+        supported, = _single_hypothesis(lead, rows, "")["trial_basis"]["corroborated_defaults"]
+        self.assertEqual(supported["control_id"], lead["motion_match"]["control_id"])
         self.assertGreater(len(lead["supported_controls"]), 1)
         self.assertIsNone(_candidate(planned, {"decision": "trial", "value": 5, "reason": "other"}))
         self.assertEqual(_candidate(lead, trial, control)["args"]["value"], "3")

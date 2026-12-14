@@ -228,6 +228,29 @@ class Harness:
             self.graph.capture(self.workspace, spec, output, self.observation_id)
         return ok, output
 
+    def _sample_structural_target(self, checks):
+        """Move one cacheable baseline read forward while a diagnosis can still change."""
+        limit = self.limits.native_calls
+        if self.interactions or (limit is not None and limit - self.native_calls < 3):
+            return
+        for spec in checks:
+            tool = self.modules.tools.get(spec["tool"])
+            if (spec["purpose"] != "target" or "select" not in spec
+                    or spec["tool"] in self.modules.disabled or tool is None
+                    or tool.writable or tool.contextual or not tool.require_target_selector
+                    or not tool.validate_check or not tool.requires_engine):
+                continue
+            try:
+                if tool.validate_check(self.workspace, deepcopy(spec)) is not None:
+                    return
+                if not tool.requires_engine(self.workspace, deepcopy(spec["args"])):
+                    continue
+            except (ValueError, KeyError, TypeError, OSError, OverflowError):
+                continue  # Pure preflight will explain invalid selectors to the author.
+            ok, _ = self.observe(spec)
+            self.log("structural_baseline", tool=spec["tool"], observation_id=self.observation_id, ok=ok)
+            return
+
     def _preflight_checks(self, checks, summary=""):
         """Explain impossible selectors while the author still has a turn to fix them."""
         issues = []
@@ -237,6 +260,16 @@ class Harness:
             if spec["purpose"] == "target":
                 target_matches[index] = None
             try:
+                if self.guided_repair:
+                    if (spec["tool"] in self.modules.disabled or (tool is not None and tool.writable)
+                            or (tool is None and spec["tool"] not in STATIC_READS)):
+                        raise ValueError("Choose an enabled read-only tool for this check.")
+                    if tool is None and spec["tool"] in {"read", "inspect", "check"}:
+                        path = spec["args"]["path"]
+                        if not self.workspace.path(path).is_file() and (
+                                spec["purpose"] == "regression" or not self.task.writable(path)):
+                            raise ValueError("This file is absent from the visible baseline. Verify the path "
+                                             "or use a structural observation of an existing asset.")
                 if tool is None:
                     if spec["tool"] == "read" and "select" in spec:
                         raise ValueError("read returns numbered text. Omit select and use an exact excerpt "
@@ -497,6 +530,7 @@ class Harness:
         elif writable and allowance < 2:
             report_turns = 0  # A tight repair budget still allows one persistent action.
         warned_checks = set()
+        sampled_structure = False
         for i in range(allowance):
             seconds = self.remaining()
             if self.calls >= self.limits.calls:
@@ -589,6 +623,9 @@ class Harness:
                 if isinstance(report, dict):
                     if name == "diagnose":
                         report, rejected = evidence.prepare_diagnosis(report, last_report_turn=turns_left == 1)
+                        if self.guided_repair and turns_left > 1 and not sampled_structure:
+                            self._sample_structural_target(report["checks"])
+                            sampled_structure = True
                         issues = self._preflight_checks(report["checks"], report.get("summary", ""))
                         if issues:
                             fresh = [issue for issue in issues if issue["reason"] not in warned_checks]

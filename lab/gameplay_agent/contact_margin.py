@@ -5,6 +5,7 @@ the center of a platform. It is not a collision test or a speed limit.
 """
 
 import math
+from statistics import median
 
 
 def margin_ticks(trace, half_width):
@@ -68,7 +69,67 @@ def measured_margin(old, new, model):
     before, after = margin_ticks(left, width), margin_ticks(right, width)
     if not before or not after or after < before + 1:
         return None
+    if "target_ticks" in model and after < model["target_ticks"]:
+        return None
     for endpoint in (min, max):
         if abs(endpoint(p[1] for p in left) - endpoint(p[1] for p in right)) > width:
             return None
     return [before, after]
+
+
+def peer_timing(actor, peers, model, period):
+    """Minimize wait subject to typical contact tolerance, on the observed timing grid.
+
+    Horizontal axes are interchangeable only for equally wide supports using
+    the same motion script. Count each external scene once. A predicted gain
+    must still be checked against the replay of the edited instance.
+    """
+    grid = model["grid"]
+    hz = actor["ticks_per_second"]
+    width = model["half_width"]
+    if (not actor.get("script") or len(grid) < 3 or not 0 < period < grid[0]
+            or not 0 < hz < math.inf or not 0 < width < math.inf
+            or not all(math.isfinite(t * hz) and math.isclose(t * hz, round(t * hz), abs_tol=1e-5)
+                       for t in grid)):
+        return None
+    step = grid[1] - grid[0]
+    if step <= 0 or not all(math.isclose(b - a, step, abs_tol=1e-6) for a, b in zip(grid, grid[1:])):
+        return None
+    scenes = {}
+    for peer in peers:
+        axis = peer.get("axis")
+        if (not peer.get("path") or axis not in ("global_position.x", "global_position.z")
+                or peer["path"] == actor["path"]
+                or peer.get("script") != actor["script"] or peer.get("ticks_per_second") != hz):
+            continue
+        dims = peer.get("deck", {}).get("half", [])
+        i = "xyz".index(axis[-1])
+        if len(dims) <= i or not math.isclose(dims[i], width, rel_tol=1e-5):
+            continue
+        trace = peer.get("tick_value", [])
+        if len(trace) < 5 or not all(math.isfinite(t) and math.isfinite(x) for t, x in trace):
+            continue
+        positions = [p[1] for p in trace]
+        # Need a turn and a full-width trip, not a static or partial approach.
+        if (max(positions) - min(positions) <= 2 * width or not (
+                min(positions) < min(positions[0], positions[-1])
+                or max(positions) > max(positions[0], positions[-1]))):
+            continue
+        ticks = margin_ticks(trace, width)
+        if ticks:
+            scenes.setdefault(peer["path"], []).append(ticks)
+    if len(scenes) < 2:
+        return None
+    reference = [median(values) for values in scenes.values()]
+    original = model["original_ticks"]
+    if not 0 < original < min(reference):
+        return None
+    target = median(reference)
+    minimum = period * max(target, original + 1) / original
+    candidate = round(grid[0] + math.ceil((minimum - grid[0]) / step - 1e-8) * step, 6)
+    if (not period < candidate <= grid[-1] or not math.isfinite(candidate * hz)
+            or not math.isclose(candidate * hz, round(candidate * hz), abs_tol=1e-5)):
+        return None
+    return {"value": candidate, "margin_model": {
+        **model, "target_ticks": target, "reference_ticks": reference,
+        "predicted_ticks": original * candidate / period, "extra_wait_bound_seconds": candidate - period}}

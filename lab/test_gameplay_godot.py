@@ -131,6 +131,13 @@ class GodotTests(unittest.TestCase):
         script = "for item in pad.get_overlapping_bodies():\n    remaining = hold_seconds"
         pick = _single_hypothesis(lead, [motion], script)
         self.assertEqual(pick["supported_controls"], [pre])
+        edge = {"control_id": 8, "point": [17, 4], "hit_node": "PadFloor"}
+        approach = {**pre, "before_takeoff": {"approach_to": "Elevator", "takeoff": [17, 4]}}
+        trial = {**lead, "supported_controls": [approach, edge]}
+        pick = _single_hypothesis(trial, [motion], script, guided=True)
+        self.assertEqual(pick["supported_controls"][0]["control_id"], 8)
+        self.assertEqual(_single_hypothesis(trial, [motion], script)["supported_controls"], [approach])
+        self.assertIs(_single_hypothesis(trial, [motion], "# " + script, guided=True), trial)
         self.assertEqual(len(lead["supported_controls"]), 2)
         for change in ({"path": "other.tscn"}, {"values": {"period": 9}},
                        {"tick_value": [(i*15,i) for i in range(9)]}):

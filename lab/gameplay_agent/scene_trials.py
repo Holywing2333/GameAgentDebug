@@ -7,7 +7,7 @@ from pathlib import Path, PurePosixPath
 import re
 from tempfile import TemporaryDirectory
 
-from .contact_margin import measured_margin
+from .contact_margin import measured_margin, peer_timing
 from .cycle_origin import changed_origin, start_control
 from .evidence_graph import request_key
 from .objectives import Option, adjudicate
@@ -118,7 +118,7 @@ def _requirements(harness):
     return {}, []
 
 
-def _single_hypothesis(lead, motions, source):
+def _single_hypothesis(lead, motions, source, *, guided=False):
     """A physical contrast gets one intervention. The reviewer can always abstain.
 
     Keep the raw discovery intact so later review can still see all alternatives.
@@ -164,10 +164,44 @@ def _single_hypothesis(lead, motions, source):
         if (len(cycles) != 1 or not 0 < elapsed <= duration or abs(elapsed - cycles[0]) > 1 / hz
                 or abs(values[-1][1] - values[0][1]) > 0.05 * _span(row)):
             continue
-        return {**lead, "supported_controls": before, "trial_basis": {
-            "prediction": "Contact before takeoff can survive one measured carrier cycle. Check the script or abstain.",
-            "observed_cycle_seconds": elapsed, "window_seconds": duration, "carrier": carrier}}
+        basis = {"prediction": "Contact before takeoff can survive one measured carrier cycle. Check the script or abstain.",
+                 "observed_cycle_seconds": elapsed, "window_seconds": duration, "carrier": carrier}
+        if guided:
+            # A continuously refreshed timer starts counting down when the rider
+            # leaves the trigger. Prefer the last verified stationary support on
+            # the connected approach to minimize the unprotected walk.
+            approach = before[0]["before_takeoff"]
+            edge = [c for c in controls if "before_takeoff" not in c
+                    and same_point(c.get("point"), approach.get("takeoff"))]
+            if len(edge) == 1 and edge[0].get("hit_node"):
+                before = [{**edge[0], "before_takeoff": {**approach, "point": edge[0]["point"]}}]
+                basis.update(prediction="Minimize time from last supported contact to boarding. "
+                                        "Confirm that contact refreshes the window or abstain.",
+                             placement="supported_takeoff")
+        return {**lead, "supported_controls": before, "trial_basis": basis}
     return lead
+
+
+def _bounded_wait(lead, motions):
+    """Replace unbounded tolerance maximization when independent peers agree."""
+    if "margin_option" not in lead:
+        return lead
+    controls = lead["supported_controls"]
+    model = next((c["margin_model"] for c in controls if "margin_model" in c), None)
+    actor = next((m for m in motions if m["path"] == lead["path"] and m["node"] == lead["object"]), None)
+    if not actor or not model:
+        return lead
+    proposal = peer_timing(actor, motions, model, lead["measured"])
+    if not proposal:
+        return lead
+    existing = next((c for c in controls if c["value"] == proposal["value"]), None)
+    if existing:
+        key = existing["control_id"]
+        controls = [{**c, **proposal} if c is existing else c for c in controls]
+    else:
+        key = max(c["control_id"] for c in controls) + 1
+        controls = [*controls, {**proposal, "control_id": key, "peer_count": 0}]
+    return {**lead, "supported_controls": controls, "bounded_wait": key}
 
 
 def _interaction_options(lead):
@@ -186,10 +220,13 @@ def _interaction_options(lead):
             if period <= lead["measured"]:
                 continue
             gains = {"landing_tolerance": model["original_ticks"] * (period / lead["measured"] - 1)}
+            if "bounded_wait" in lead and key != lead["bounded_wait"]:
+                gains = {}
             for match, objective in (("rate_match", "travel_speed"), ("motion_match", "synchrony")):
                 if lead.get(match, {}).get("control_id") == key:
                     gains[objective] = 1.0
-            options.append(Option(key, gains, period))
+            if gains:
+                options.append(Option(key, gains, period))
         return options
     basis = lead.get("trial_basis", {})
     if "sensor" in lead and isinstance(basis, dict) and "observed_cycle_seconds" in basis:
@@ -208,7 +245,9 @@ def _proposal(harness, lead, contrast, probe, requirement):
     if not ok:
         return lead, None
     read_id = harness.observation_id
-    lead = _single_hypothesis(lead, contrast["motion"], source)
+    guided = (getattr(harness, "guided_repair", False) and bool(requirement)
+              and "interaction_objective" in harness.modules.roles)
+    lead = _single_hypothesis(lead, contrast["motion"], source, guided=guided)
     if (requirement and "interaction_objective" in harness.modules.roles
             and (origin := start_control(lead, contrast["motion"]))):
         lead = {**lead, "supported_controls": [origin],
@@ -222,6 +261,8 @@ def _proposal(harness, lead, contrast, probe, requirement):
                                    or (row["path"] == lead["path"] and row["node"] in carriers)]}
     if requirement:
         context["public_mechanic"] = requirement
+        if guided:
+            lead = _bounded_wait(lead, contrast["motion"])
         options = _interaction_options(lead)
         if options:
             # Keep only observed facts. The constructor above, not the language

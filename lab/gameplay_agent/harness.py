@@ -61,6 +61,9 @@ class Tool:
     # Some serialized views include the names of every possible state or pin.
     # A substring there cannot establish a model-proposed repair target.
     require_target_selector: bool = False
+    # Optional pure preflight on model-authored checks, never on developer input.
+    # May inspect current cached reads but must neither start the engine nor edit.
+    validate_check: Callable | None = None
 
 
 class Modules:
@@ -199,6 +202,25 @@ class Harness:
             self.graph.capture(self.workspace, spec, output, self.observation_id)
         return ok, output
 
+    def _preflight_checks(self, checks):
+        """Explain impossible selectors while the author still has a turn to fix them."""
+        issues = []
+        for index, spec in enumerate(checks):
+            tool = self.modules.tools.get(spec["tool"])
+            try:
+                if tool is None:
+                    if spec["tool"] == "read" and "select" in spec:
+                        raise ValueError("read returns numbered text. Omit select and use an exact excerpt "
+                                         "for a source regression, or choose a structured tool.")
+                elif not tool.writable and spec["tool"] not in self.modules.disabled:
+                    if tool.require_target_selector and spec["purpose"] == "target" and "select" not in spec:
+                        raise ValueError("This target needs a scalar select pointer. " + tool.description)
+                    if tool.validate_check:
+                        tool.validate_check(self.workspace, deepcopy(spec))
+            except (ValueError, KeyError, TypeError, OSError, OverflowError) as exc:
+                issues.append({"index": index, "tool": spec["tool"], "reason": str(exc)[:450]})
+        return issues
+
     def stage(self, name, handoff, allowance, *, allow_incomplete=False, start_with_replay=(), reserve_replay=()):
         """Exchange one action or a final report per model turn until the stage ends."""
         role = self.modules.roles[name]
@@ -317,7 +339,7 @@ class Harness:
         if name == "diagnose":
             report_system += (' Include summary, hypotheses, probes, and checks inside report. '
                               'Use [] for probes or checks without a grounded observation. '
-                              'Use a select pointer only on JSON output, with syntax /observations/0/value.')
+                              'Use select only for JSON outputs. Match the actual result shape of that tool.')
             for key, tool in self.modules.tools.items():
                 if tool.require_target_selector and not tool.writable and key not in self.modules.disabled:
                     report_system += f" Targets using {key} require a select pointer. {tool.description}"
@@ -461,6 +483,13 @@ class Harness:
                 if isinstance(report, dict):
                     if name == "diagnose":
                         report, rejected = evidence.prepare_diagnosis(report, last_report_turn=turns_left == 1)
+                        issues = self._preflight_checks(report["checks"])
+                        if issues:
+                            self.log("check_preflight", issues=issues, call=self.calls, can_retry=turns_left > 1)
+                            # Retain the original specifications on the last turn. Dropping
+                            # an unresolved target here could turn a partial repair green.
+                            if turns_left > 1:
+                                raise ValueError("Correct the check specifications in your report: " + encode(issues[:3]))
                         for category, skipped in rejected.items():
                             if skipped:
                                 counter = f"discarded_{category}"

@@ -163,6 +163,12 @@ Godot 重放可用 `until` 在有界帧数内检测着地、越过阈值或机�
 
 设计参考了 [Agentless 的回归与复现测试排序](https://github.com/OpenAutoCoder/Agentless/blob/main/agentless/repair/rerank.py)和 [SWE-Search 的分支探索与回溯](https://arxiv.org/abs/2410.20285)。这里在一次修复预算内比较父候选和当前候选，采用可复查的文件版本与检查变化作出选择。
 
+### 3.9 在冻结前检查读数格式
+
+诊断角色在提交检查时容易混淆源码、节点列表和单条连接。内置 `read` 输出带行号的文本，只接受文本匹配。蓝图的 `bp_graph` 分页返回数组，节点标题可以用 `/0/title` 读取。核对引脚连接时，要提供两端的节点及引脚，再读取布尔量 `/connected`。工具只在资产摘要仍相符时使用缓存校验路径和数值类型，校验本身不会启动编辑器。
+
+插件可用 `Tool.validate_check(workspace, spec)` 校验模型报告。校验器收到检查副本，发现错误时抛出 `ValueError`，并说明如何改正。Harness 记录 `check_preflight` 事件；若诊断还有余量，角色可在原预算内重新报告。最后一轮仍未修正的选择器保留原检查，按实际读数判定。开发者指定的检查原样保留。这个步骤只能发现格式错误，读到有效字段也可能验证了错误的玩法假设。
+
 ## 4. 插件接口
 
 通过 `--plugin /path/to/local_extension.py` 为一次运行注册扩展。插件由实验者维护，在宿主 Python 中加载。模块在每次运行开始时组装，每个插件文件的摘要写入凭据。

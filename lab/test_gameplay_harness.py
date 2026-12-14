@@ -75,6 +75,19 @@ def scripted_gateway(turns):
 
 
 class ProtocolTest(unittest.TestCase):
+    def test_preflight_respects_tool_overrides_and_does_not_mutate_checks(self):
+        with TemporaryDirectory() as folder:
+            modules = Modules()
+            h = Harness(None, Workspace(Path(folder)), None, modules, Limits(), Path(folder))
+            spec = {**action("read", path="ship.txt"), "purpose": "regression",
+                    "select": "/ready", "expect": True}
+            self.assertIn("numbered text", h._preflight_checks([spec])[0]["reason"])
+            modules.tools["read"] = Tool("structured plugin", False, self.fail,
+                                         validate_check=lambda w, s: s["args"].clear())
+            self.assertEqual(h._preflight_checks([spec]), [])
+            self.assertEqual(spec["args"], {"path": "ship.txt"})
+            self.assertEqual(h.native_calls, 0)
+
     def test_shared_scene_decision_keeps_history_before_current_instance(self):
         prompts = []
 

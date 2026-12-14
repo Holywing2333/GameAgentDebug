@@ -236,6 +236,14 @@ PrefabInstance:
             typed = {**action("bp_graph", **args), "purpose": "target", "select": "/connected", "expect": True}
             harness = Harness(None, Workspace(root), None, modules, Limits(native_calls=0), root)
             checks = [literal, typed, {**literal, "purpose": "regression"}]
+            page = {**literal, "select": "/0/title", "expect": "Sensor"}
+            invalid = [literal, {**literal, "select": "/connected", "expect": True},
+                       {**page, "select": "/0/pins"}, {**page, "select": "/92/title"},
+                       {**typed, "expect": "true"}]
+            self.assertEqual([err["index"] for err in harness._preflight_checks(invalid)],
+                             list(range(len(invalid))))
+            self.assertEqual(harness._preflight_checks([typed, page, checks[-1]]), [])
+            self.assertEqual((harness.native_calls, harness.observation_id), (0, 0))
             self.assertEqual([r["matched"] for r in harness.check(checks)], [None, True, True])
             self.assertTrue(any(row.get("pin") == "resume"
                                 for row in modules.graph.locate(check_index=1)["locations"]))

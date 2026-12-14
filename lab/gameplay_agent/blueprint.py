@@ -12,6 +12,7 @@ import time
 from uuid import uuid4
 
 from craftbench_blueprint import check_readback
+from . import evidence
 from .harness import Tool
 
 
@@ -100,6 +101,32 @@ class Blueprint:
             [p["name"], p["direction"], p["value"], p["links"]] for p in n["pins"]]}
             for n in nodes[offset:offset+6]], ensure_ascii=False)
 
+    def validate_check(self, workspace, spec):
+        """Distinguish paged arrays from edge queries without another editor launch."""
+        if "select" not in spec:
+            return
+        args, pointer = spec["args"], spec["select"]
+        hint = ("A graph page is an array, e.g. /0/title or /0/pins/0/0. For wiring use graph and "
+                "edge:{from_node,from_pin,to_node,to_pin} without node or offset, select /connected, boolean expect.")
+        if "edge" in args:
+            if (pointer != "/connected" or type(spec["expect"]) is not bool or not args.get("graph")
+                    or "node" in args or "offset" in args or not isinstance(args["edge"], dict)
+                    or args["edge"].keys() != PATCH_FIELDS["add_links"]):
+                raise ValueError(hint)
+        elif not pointer.split("/")[1].isdecimal():
+            raise ValueError(hint)
+        asset = workspace.path(args["path"])
+        cached = self.graphs.get(asset)
+        if not cached or cached[0] != self._signature(asset):
+            return
+        output = self.page(cached[1], args)
+        try:
+            value = evidence._read_pointer(output, pointer)
+        except (KeyError, IndexError, ValueError, TypeError) as exc:
+            raise ValueError("No such value on the current page. " + hint) from exc
+        if evidence.replay_match(value, spec["expect"]) is None:
+            raise ValueError("Select a comparable scalar from the current page. " + hint)
+
     def invoke(self, workspace, args, timeout, *, edit=False):
         asset = workspace.path(args["path"], writing=edit)
         relative = asset.relative_to(workspace.root)
@@ -173,12 +200,13 @@ class Blueprint:
 
     def register(self, modules):
         modules.tools["bp_graph"] = Tool(
-            "args {path, graph?, node?, offset?}. List graphs or six nodes with pins and links. "
+            "args {path, graph?, node?, offset?}. Returns an array, up to six nodes with graph. "
+            "Node title /0/title, first pin name /0/pins/0/0. "
             "For an exact directed connection use {path,graph,edge:{from_node,from_pin,to_node,to_pin}}. "
             'Check the desired connection with select "/connected" and boolean expect. '
             "Pin names alone cannot distinguish a wired input from an unused one.",
             False, self.invoke, native=True, requires_engine=self._graph_requires_engine,
-            require_target_selector=True)
+            require_target_selector=True, validate_check=self.validate_check)
         modules.tools["bp_edit"] = Tool(
             "args {path, patch:{graph,add_nodes?,remove_links?,add_links?}}. Omitted operation lists are empty. "
             "Optional add_nodes uses [{id,function}]. Only add nodes that the actual gameplay fix needs. "

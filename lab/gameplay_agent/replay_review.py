@@ -9,6 +9,35 @@ from .evidence_graph import request_key
 from .replay import coordinate, samples, scene_path
 
 
+def index_baseline(handoff):
+    """Expose bulky scene surveys and source excerpts on demand, without changing the audit."""
+    plan = handoff.get("diagnosis", {})
+    audit = plan.get("progression_audit")
+    if not audit:
+        return handoff, {}
+    archive = {}
+    compact = audit.copy()
+    for field in ("scene_discovery", "observations"):
+        if field not in audit:
+            continue
+        rows = []
+        for row in audit[field]:
+            reading = row.get("discovery", row)
+            event = reading["observation_id"]
+            if len(json.dumps(row, ensure_ascii=False)) < 480:
+                rows.append(row)
+                continue
+            archive[event] = row
+            summary = {"observation_id": event, "tool": reading["tool"], "archived": True}
+            if field == "scene_discovery":
+                summary["scene"] = row["request"]["args"].get("scene")
+            else:
+                summary.update(location=row["location"], excerpt=row["excerpt"][:120])
+            rows.append(summary)
+        compact[field] = rows
+    return {**handoff, "diagnosis": {**plan, "progression_audit": compact}}, archive
+
+
 @dataclass(frozen=True)
 class InteractionReplay:
     """Adapter hooks for planning and proving a native gameplay input."""
@@ -26,6 +55,7 @@ class InteractionReplay:
     contrast_scope: Callable | None = None
     # Optional count of eligible native trials, evaluated before localization.
     trial_slots: Callable | None = None
+    input_example: str = ""
 
 
 @dataclass(frozen=True)

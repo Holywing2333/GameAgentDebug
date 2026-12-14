@@ -19,6 +19,14 @@ from . import evidence
 from .replay import normalize_steps, observation_members, samples
 
 
+INPUT_EXAMPLE = (
+    'Minimal input contract, replace placeholders with declared names and the relevant actor: '
+    '{"steps":[{"input":["ACTION"],"frames":12},{"node":"ACTOR","observe":"PROPERTY"}]}. '
+    'Put project, scene and allow_partial on args, outside steps. For multiple nodes use Node:property, '
+    'not Node.property. A setup call resets the input sequence. Send input after the last setup call.'
+)
+
+
 DESCRIPTION = (
     'Args {project,scene,steps}. Replay in a fresh Godot 4 instance. Use a res:// scene path and '
     'set project to the workspace-relative Godot folder when needed. Use exact scene-relative node '

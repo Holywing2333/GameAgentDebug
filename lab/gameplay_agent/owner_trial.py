@@ -105,8 +105,9 @@ def verify_owner_edit(harness, args, _timeout):
             or spec["purpose"] != "target" or target_index is None):
         raise ValueError("The target must select a scalar from an enabled native replay")
     limit = harness.limits.native_calls
-    if limit is not None and limit - harness.native_calls < 2 * int(replay_tool.native) + int(editor.native):
-        raise ValueError("The native budget cannot cover both sides of this trial")
+    cost = 2 * int(replay_tool.native) + int(editor.native)
+    if limit is not None and limit - harness.native_calls < cost + harness.verification_reserve():
+        raise ValueError("The native budget cannot cover both sides of this trial and reserved checks")
     workspace = harness.workspace
     asset = workspace.path(args["path"], writing=True)
     if asset != workspace.path(change["args"]["path"]):

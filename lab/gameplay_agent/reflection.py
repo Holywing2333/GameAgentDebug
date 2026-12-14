@@ -138,6 +138,19 @@ def _live_trials(state, journal):
     return live
 
 
+def _retry_context(attempts):
+    """Remember unsuccessful approaches even when the workspace has been restored."""
+    history = [{"revision": a["revision"], "parent": a["parent_revision"],
+                "paths": a["persisted_write_paths"][:6], "rolled_back": a["rolled_back"],
+                "failed": [i for i, v in enumerate(a["check_matches"]) if v is False],
+                "unmeasured": [i for i, v in enumerate(a["check_matches"]) if v is None],
+                "route": a["route"], "proposal": a["proposal"]} for a in attempts[-3:]]
+    return {"prior_attempts": history, "instruction": (
+        "Proposals are unverified reports. Compare their outcomes against the live candidate. "
+        "For repeated failures, test a different plausible owner or causal mechanism before editing. "
+        "Do not repeat a rolled-back edit without new discriminating evidence. Preserve passing behaviors.")}
+
+
 def _trial_candidate(audit, state, journal, *, can_continue=False):
     # Snapshot a partial batch only if the normal repair turn can still run.
     # A missing decision elsewhere should not invalidate two observed assets.
@@ -168,7 +181,10 @@ def repair(harness, state):
     focus = {}
     attempts = []
     supported = set()
+    guided = getattr(harness, "guided_repair", False)
     for revision in range(harness.limits.revisions + 1):
+        harness.log("attempt_start", revision=revision, parent_revision=selected)
+        harness.verification_pending = True
         previous, parent = state["after"], selected
         previous_guards = harness.guards.copy()
         previous_guard_results = harness.guard_results
@@ -198,10 +214,19 @@ def repair(harness, state):
                 remaining = allowance - (harness.calls - initial_call)
                 batch = (_trial_candidate(audit, state, journal, can_continue=_can_revise(harness, revision))
                          if revision == 0 and policy.protect_local_trials and harness.review else None)
-                patch = batch or harness.stage("repair", _role_context(state, focus), remaining, allow_incomplete=True)
+                context = _role_context(state, focus)
+                if attempts and guided:
+                    context["retry_guidance"] = _retry_context(attempts)
+                    if supported and all(row["matched"] is True for row in previous):
+                        context["protected_paths"] = sorted(supported)
+                        context["retry_guidance"]["instruction"] += (
+                            " All frozen checks already pass. Rewriting protected_paths cannot improve "
+                            "a frozen check and will cause rollback. Investigate independent failures elsewhere.")
+                patch = batch or harness.stage("repair", context, remaining, allow_incomplete=True)
             finally:
                 harness.write_journal = None
             after = harness.check(specs)
+            harness.verification_pending = False
             guard_results = harness.guard_results
             guard_failures = [row for row in guard_results if row["matched"] is False]
             changed = journal.changed_paths
@@ -296,6 +321,8 @@ def repair(harness, state):
             attempt.update(trial_batch=bool(batch), replayed_paths=sorted(supported))
         if guard_results:
             attempt["derived_regressions"] = _guard_summary(guard_results)
+        if guided:
+            attempt["proposal"] = str((patch or {}).get("summary", ""))[:260]
         attempts.append(attempt)
         harness.log("reflection_decision", **attempt)
         issues = (restored or selected is None or patch is None or bool(guard_failures)
@@ -312,6 +339,10 @@ def repair(harness, state):
             if feedback and feedback["revise"] and route.name != "persist_repair":
                 focus["reflection_subgoal"]["subgoal"] = "address_review_findings"
         if not issues or not _can_revise(harness, revision):
+            break
+        reserve = harness.verification_reserve() if guided else 0
+        if reserve and harness.limits.native_calls - harness.native_calls < reserve:
+            harness.log("retry_deferred", reserve=reserve, reason="insufficient native calls to verify another revision")
             break
 
     state["reflection"] = {"selected_revision": selected, "attempts": attempts}

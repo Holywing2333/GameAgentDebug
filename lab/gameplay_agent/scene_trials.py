@@ -330,6 +330,8 @@ def trial_contrasts(harness, contrast, allowance):
         return []
     checks = [request_key(row) for row in harness.frozen_checks if row["tool"] in harness.modules.replay_tools]
     reserve = len(set(checks)) if harness.reflection_policy.share_observations else len(checks)
+    if getattr(harness, "guided_repair", False):
+        reserve = max(reserve, harness.verification_reserve())
     results = []
     document, lines = _requirements(harness) if allowance > 0 else ({}, [])
     for path in sorted(leads)[:min(3, allowance)]:

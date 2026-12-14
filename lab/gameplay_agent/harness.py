@@ -16,6 +16,7 @@ from .owner_trial import measure_guards
 from .protocol import MAX_READ_BATCH, decode_action, report_body
 from .replay import observation_index
 from .roles import ROLES
+from .trace import Trace, phase
 
 
 def encode(value):
@@ -91,7 +92,7 @@ class Modules:
 class Harness:
     def __init__(self, task, workspace, provider, modules, limits, run, *, single=False,
                  review=True, policy="adaptive", reflection_policy="evidence", developer_checks=(),
-                 concise_provider=None):
+                 concise_provider=None, trace_prompts=False, guided_repair=False):
         self.task = task
         self.workspace = workspace
         self.provider = provider
@@ -129,6 +130,9 @@ class Harness:
         self.stage_error = None
         self.shared = []
         self.started = time.monotonic()
+        self.trace = Trace(run, self.started, trace_prompts)
+        self.guided_repair = guided_repair
+        self.verification_pending = False
 
     def remaining(self):
         if self.limits.seconds is None:
@@ -139,8 +143,7 @@ class Harness:
         return seconds
 
     def log(self, kind, **data):
-        with (self.run / "events.jsonl").open("a", encoding="utf-8") as stream:
-            stream.write(encode({"kind": kind, "t": round(time.monotonic()-self.started, 3), **data}) + "\n")
+        return self.trace.emit(kind, **data)
 
     def record_write(self, path, *, single_destination):
         if self.write_journal is not None:
@@ -148,7 +151,23 @@ class Harness:
         if self.graph is not None:
             self.graph.invalidate(relative(self.workspace, path) if single_destination else None)
 
-    def observe(self, spec, writable=False, *, trial_workspace=None, operation_timeout=None):
+    def verification_reserve(self):
+        """Conservatively price one fresh check pass, including any new peer reads."""
+        if not self.guided_repair or self.limits.native_calls is None:
+            return 0
+        keys = []
+        for spec in self.frozen_checks:
+            tool = self.modules.tools.get(spec["tool"])
+            if tool and tool.native and spec["tool"] not in self.modules.disabled:
+                keys.append(request_key(spec))
+        extra = {key for key, _ in self.guards if self.modules.tools[key[0]].native} - set(keys)
+        return len(extra) + (len(set(keys)) if self.reflection_policy.share_observations else len(keys))
+
+    def observe(self, spec, writable=False, *, trial_workspace=None, operation_timeout=None, verification=False):
+        with self.trace.span("tool", tool=spec["tool"], args=spec["args"], isolated=trial_workspace is not None):
+            return self._observe(spec, writable, trial_workspace, operation_timeout, verification)
+
+    def _observe(self, spec, writable, trial_workspace, operation_timeout, verification):
         # Frozen checks and hypothesis probes use the default read-only permission.
         # Model-selected writes additionally pass through the task's file policy.
         name, args = spec["tool"], spec["args"]
@@ -171,6 +190,12 @@ class Harness:
             if native and self.limits.native_calls is not None:
                 if self.native_calls >= self.limits.native_calls:
                     raise ValueError("Native tool-call budget exhausted")
+                if not writing and self.verification_pending and not verification:
+                    reserve = self.verification_reserve()
+                    if self.limits.native_calls - self.native_calls <= reserve:
+                        self.log("probe_deferred", tool=name, reserve=reserve)
+                        raise ValueError(f"Reserved {reserve} engine calls for saved candidate checks. "
+                                         "Use existing evidence or a static read.")
             if writing and trial_workspace is None and not (extra and extra.contextual):
                 self.record_write(args["path"], single_destination=extra is None or extra.single_destination)
             if extra:
@@ -251,6 +276,29 @@ class Harness:
         return issues
 
     def stage(self, name, handoff, allowance, *, allow_incomplete=False, start_with_replay=(), reserve_replay=()):
+        with self.trace.span("stage", stage=name, allowance=allowance):
+            archive = {}
+            if (self.guided_repair and name in ("repair", "review") and "read_baseline" not in self.modules.tools
+                    and "read_baseline" not in self.modules.disabled):
+                handoff, archive = replay_review.index_baseline(handoff)
+            if archive:
+                def retrieve(_harness, args, _timeout):
+                    event = args.get("observation_id")
+                    if type(event) is not int or event not in archive:
+                        raise ValueError("Choose an archived pre-edit observation_id from progression_audit.")
+                    return encode({"pre_edit_only": True, "record": archive[event]})
+
+                self.modules.tools["read_baseline"] = Tool(
+                    "args {observation_id}. Expand archived progression_audit evidence from BEFORE edits. "
+                    "Use a fresh read for current state.", False, retrieve, contextual=True)
+                self.log("handoff_index", observation_ids=list(archive))
+            try:
+                return self._stage(name, handoff, allowance, allow_incomplete, start_with_replay, reserve_replay)
+            finally:
+                if archive:
+                    self.modules.tools.pop("read_baseline")
+
+    def _stage(self, name, handoff, allowance, allow_incomplete, start_with_replay, reserve_replay):
         """Exchange one action or a final report per model turn until the stage ends."""
         role = self.modules.roles[name]
         writable = name == "repair" and role.writable
@@ -387,11 +435,16 @@ class Harness:
                               "Choose a configured action from input_context. Put setup calls before the input. "
                               "Use returned scene_landmarks and setup_signatures to start near the reported interaction "
                               "when possible. Then send normal player input and measure the outcome.")
+            if self.guided_repair:
+                for key in sorted(self.interactions.keys() & (pending_replay | reserved_replay)):
+                    if example := self.interactions[key].input_example:
+                        replay_system += f"\n{key}: {example}"
         context = {"engine": self.task.engine, "task_prompt": self.task.prompt, "handoff": handoff}
         prefix = [{"role": "system", "content": system}, {"role": "user", "content": encode(context)}]
 
         def result(spec, permitted_write, *, calibration=False):
             if self._reserve_scene_probe(name, spec):
+                self.log("probe_deferred", tool=spec["tool"], reason="related scenes and candidate checks")
                 return {"ok": False, "output": "Engine calls reserved for related scenes and candidate checks. "
                                                "Use an existing measurement or inspect the relevant declaration."}
             ok, output = self.observe(spec, writable=permitted_write)
@@ -436,6 +489,9 @@ class Harness:
         calibration_used = False
         report_turns = 1
         replay_turns = 3 if self.interactions.keys() & reserved_replay else 2
+        if self.guided_repair and name == "reproduce" and self.interactions.keys() & reserved_replay:
+            # Keep a source lookup, then allow one extra correction before the report.
+            replay_turns = max(replay_turns, allowance - report_turns - 1)
         if name == "diagnose" and allowance >= 5:
             report_turns = 2
         elif writable and allowance < 2:
@@ -468,10 +524,23 @@ class Harness:
             next_action = "Choose your next action."
             if report_only:
                 next_action = 'Return the final JSON object with "report" now.'
+            elif self.guided_repair and replay_gate:
+                next_action = ("Return a replay tool action now. Include gameplay input and observe its outcome. "
+                               "Setup, waits and passive reads alone cannot establish an input target."
+                               if self.interactions.keys() & replay_gate else "Return a replay tool action now.")
             elif editors and self.write_journal is not None and not self.write_journal.paths and turns_left <= 4:
                 next_action = ("The candidate has no recorded write. Apply the smallest justified edit now. "
                                "Use a replay or readback to measure it. If blocked, state the specific blocker. " + edit_help)
             reminder = f"\nStage calls remaining including this turn: {turns_left}. {next_action}"
+            if (self.guided_repair and name in ("repair", "review") and not report_only
+                    and self.limits.native_calls is not None):
+                reserve = self.verification_reserve() if self.verification_pending else 0
+                free = max(0, self.limits.native_calls - self.native_calls - reserve)
+                reminder += f" Engine calls available for exploration: {free}. {reserve} reserved for checks."
+                if not free:
+                    reminder += " Use static reads or prior measurements only. State unmeasured outcomes explicitly."
+                elif writable and free < 2:
+                    reminder += " Insufficient spare calls for a two-replay owner trial."
             # Keep alternating roles for gateways whose chat template enforces turn order.
             messages[-1] = {"role": "user", "content": messages[-1]["content"] + reminder}
             max_tokens = self.limits.reply_tokens
@@ -482,7 +551,7 @@ class Harness:
             self.calls += 1
             concise = self.concise_provider is not None and (report_only or recover_output)
             provider = self.concise_provider if concise else self.provider
-            self.log("model_request", stage=name, call=self.calls, max_tokens=max_tokens,
+            self.trace.request(messages, stage=name, call=self.calls, max_tokens=max_tokens,
                      report_only=report_only, concise=concise, replay_required=bool(replay_gate and not report_only))
             reply = provider.complete(messages, timeout=seconds, max_tokens=max_tokens)
             recover_output = not reply.text.strip() or reply.finish_reason in ("length", "max_output_tokens")
@@ -491,7 +560,8 @@ class Harness:
             self.turns.append({"stage": name, "model": reply.model, "usage": reply.usage,
                                "route": reply.route, "finish": reply.finish_reason})
             self.log("model_reply", stage=name, call=self.calls, model=reply.model,
-                     usage=reply.usage, content=reply.text, finish_reason=reply.finish_reason)
+                     usage=reply.usage, content=reply.text, finish_reason=reply.finish_reason,
+                     charged_output=self.output_charged, route=reply.route)
             self.remaining()
             assistant_text = reply.text
             try:
@@ -646,6 +716,8 @@ class Harness:
                 assistant_text = encode({"invalid_response": True})
                 retry = ('Return a compact JSON object with a "report" field.' if report_only
                          else "Return one short JSON action or report.")
+                if self.guided_repair and replay_gate and not report_only and turns_left > report_turns + 1:
+                    retry = next_action
                 feedback = {"protocol_error": last_error, "instruction": retry}
             history.extend([{"role": "assistant", "content": assistant_text},
                             {"role": "user", "content": encode(feedback)}])
@@ -688,10 +760,12 @@ class Harness:
         self.log("exploratory_input_comparison", **result)
         return result
 
+    @phase("checks")
     def check(self, specs, *, baseline_readbacks=None):
         reads = 0
         event_ids = {}
         outputs = {}
+        readings = []
 
         def observe(spec):
             nonlocal reads
@@ -699,20 +773,22 @@ class Harness:
             saved = baseline_readbacks.get(key) if baseline_readbacks else None
             if saved is None:
                 reads += 1
-                result = self.observe(spec)
+                result = self.observe(spec, verification=True)
                 event = self.observation_id
             else:
                 result = True, saved.output
                 event = saved.event
                 self.log("baseline_replay_reused", observation_id=event)
             outputs[key] = result
-            if self.graph is not None:
-                event_ids[key] = event
+            readings.append(event)
+            event_ids[key] = event
             return result
 
         replay_tools = self.modules.replay_tools if self.reflection_policy.independent_reproduction else ()
         rows = evidence.check(specs, observe, share_observations=self.reflection_policy.share_observations,
                               typed_replays=replay_tools)
+        if self.reflection_policy.share_observations:
+            readings = [event_ids[request_key(row["check"])] for row in rows]
         for row in rows:
             spec = row["check"]
             reader = self.modules.tools.get(spec["tool"])
@@ -729,6 +805,9 @@ class Harness:
             self.graph.bind_checks(rows, event_ids)
         self.reflection_usage["shared_check_reads"] += len(specs) - reads
         self.guard_results = measure_guards(self.guards.values(), outputs, observe)
+        self.log("check_results", observation_ids=readings[:len(rows)],
+                 matches=[row["matched"] for row in rows],
+                 peer_matches=[row["matched"] for row in self.guard_results])
         return rows
 
     def _discover_scene(self, tool, adapter, context, references):
@@ -810,6 +889,7 @@ class Harness:
             self.scene_reservations[tool] = min(2, len(siblings)) * 2 + 4
         return limit - self.native_calls <= min(self.scene_reservations[tool], limit - 3)
 
+    @phase("reproduction")
     def _reproduce(self, plan, before):
         """Offer a bounded pre-write retry when the baseline lacks a failing replay target."""
         replay = (self.modules.replay_tools & self.modules.tools.keys()) - self.modules.disabled
@@ -906,6 +986,7 @@ class Harness:
                     break
         return ({**plan, "runtime_observations": observations} if observations else plan), before
 
+    @phase("progression")
     def _audit_progression(self, plan):
         """Give a separate read-only role the acceptance stages beyond the local symptom."""
         references = getattr(self.task, "progression", ())
@@ -994,6 +1075,7 @@ class Harness:
         self.log("progression_audit", **audit)
         return audit
 
+    @phase("localization")
     def _localize(self, plan):
         """Reserve native calls before choosing optional discrimination probes."""
         policy = self.modules.policies[self.policy]
@@ -1050,13 +1132,15 @@ class Harness:
         # Capture observations on the untouched copy before granting any write permission.
         before = self.check(plan["checks"])
         plan, before = self._reproduce(plan, before)
+        self.frozen_checks = tuple(plan["checks"])
+        self.verification_pending = True
         if (progression := self._audit_progression(plan)) is not None:
             plan["progression_audit"] = progression
-        self.frozen_checks = tuple(plan["checks"])
         measured = self._localize(plan)
         state = {"diagnosis": plan, "localization": measured, "before": before}
         self.log("baseline", localization=measured, checks=before)
-        state = reflection.repair(self, state)
+        with self.trace.span("phase", phase="repair_loop"):
+            state = reflection.repair(self, state)
         self.remaining()
         return state
 
@@ -1064,7 +1148,7 @@ class Harness:
         totals = {}
         for source, target in [("prompt_tokens", "input_tokens"), ("completion_tokens", "output_tokens")]:
             counts = [t["usage"].get(source) for t in self.turns]
-            if counts and len(counts) == self.calls and all(type(n) is int for n in counts):
+            if counts and len(counts) == self.calls and all(type(n) is int and n >= 0 for n in counts):
                 totals[target] = sum(counts)
         usage = {"backend": "gameplay-agent", "budget_s": self.limits.seconds, "calls": self.calls,
                 "native_calls": self.native_calls, "output_tokens_charged": self.output_charged,

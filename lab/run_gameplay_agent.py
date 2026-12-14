@@ -90,6 +90,10 @@ def parser(*, project_only=False):
     p.add_argument("--api-options", type=Path, help="JSON file of sampling, reasoning and response format options")
     p.add_argument("--single", action="store_true", help="One role with shared conversation across stages")
     p.add_argument("--no-review", action="store_true")
+    p.add_argument("--guided-repair", action="store_true",
+                   help="Reserve verification calls and carry failed approaches into later repairs")
+    p.add_argument("--trace-prompts", action="store_true",
+                   help="Include exact model input messages in local logs and reports (may contain private source)")
     p.add_argument("--no-scene-contrast", action="store_true", help="Disable cross-scene motion and support probes")
     p.add_argument("--no-scene-trials", action="store_true", help="Keep the contrasts but skip isolated proposal trials")
     p.add_argument("--no-interaction-objectives", action="store_true",
@@ -135,7 +139,7 @@ def assemble(args, run):
         from gameplay_agent.unreal import UnrealReplay
         UnrealReplay(args.ue_root.resolve(), run).register(modules)
     if args.godot_image or args.godot_bin:
-        from gameplay_agent.godot import (DESCRIPTION, GodotReplay, calibrate_interaction,
+        from gameplay_agent.godot import (DESCRIPTION, INPUT_EXAMPLE, GodotReplay, calibrate_interaction,
                                         interaction_samples, planned_interaction)
         from gameplay_agent.scene_contrast import contrast_scenes
         from gameplay_agent.scene_trials import trial_contrasts, trial_slots
@@ -145,6 +149,7 @@ def assemble(args, run):
             replay_observed=observed_after_step,
             interaction=InteractionReplay(planned_interaction, interaction_samples, replay.input_context,
                                           engine="godot", calibrate=calibrate_interaction,
+                                          input_example=INPUT_EXAMPLE,
                                           related_scenes=replay.related_scenes, discover_scene=replay.discover_scene,
                                           contrast_scope=replay.contrast_scope,
                                           trial_slots=trial_slots,
@@ -215,6 +220,7 @@ def run_cell(args):
                "source": str(args.source.resolve()), "started_utc": stamp, "repeat": args.repeat,
                "dry_run": args.dry_run, **provider.metadata, "single": args.single,
                "review": not args.no_review, "probe_policy": args.probe_policy,
+               "guided_repair": args.guided_repair, "trace_prompts": args.trace_prompts, "trace_version": 1,
                "reflection_policy": args.reflection_policy,
                "evidence_graph": not args.no_evidence_graph, "graph_excluded_sources": args.graph_exclude_source,
                "ownership": not args.no_ownership, "disabled_tools": args.disable_tool,
@@ -287,7 +293,7 @@ def run_cell(args):
         harness = Harness(task, workspace, provider, modules, limits, run, single=args.single,
                           review=not args.no_review, policy=args.probe_policy,
                           reflection_policy=args.reflection_policy, developer_checks=developer_checks,
-                          concise_provider=concise)
+                          concise_provider=concise, trace_prompts=args.trace_prompts, guided_repair=args.guided_repair)
         receipt["status"] = "generating"
         save_json(record, receipt)
         state = harness.execute()
@@ -341,6 +347,14 @@ def run_cell(args):
             receipt["returned_models"] = sorted({turn["model"] for turn in harness.turns})
         receipt["finished_utc"] = datetime.now(timezone.utc).isoformat()
         save_json(record, receipt)
+        if harness:
+            try:
+                from gameplay_agent.trajectory import export
+                export(run)
+                print(f"Trajectory: {run / 'trajectory.html'}")
+            except Exception as exc:
+                # A derived view must never change the experimental outcome.
+                print(f"Trajectory export failed: {exc}", file=sys.stderr)
 
 
 def main(argv=None, *, project_only=False):

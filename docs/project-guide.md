@@ -100,6 +100,30 @@ UE 回放使用 `ue_replay`，`scene` 指向工程内的关卡文件，例如 `C
 
 声明试改的独立对照使用 `--disable-tool verify_owner_edit`。若一个插件回放可提供相对帧且能读到持久化属性，可加入同一机制。
 
+## 即时复盘
+
+执行 `gameagentdebug.py` 或 `lab/run_gameplay_agent.py` 时，先记下终端打印的 `Output` 目录。进入生成阶段后，即使模型请求失败或预算耗尽，正常退出流程也会尝试生成 `trajectory.html` 和 `trajectory.json`。双击 HTML 离线查看，JSON 可供批量汇总。准备失败、仅做 dry-run 或进程被强制终止时可能没有报告。
+
+在另一个 PowerShell 窗口进入仓库的 `lab` 目录，使用 Python 3.11 或更高版本。将 `$run` 换成包含 `events.jsonl` 的输出目录。
+
+```powershell
+$run = 'E:\Unreal Projects\IK\outputs\gameagentdebug\你的运行目录'
+python -m gameplay_agent.trajectory "$run" --watch
+```
+
+打开打印的本机地址，页面每两秒拉取一次结果。Ctrl+C 停止查看，不会中断实验。要复盘历史实验或强制终止后的日志，可在同一目录执行下面的命令。指定 `--out` 可避免写入原实验目录。
+
+```powershell
+python -m gameplay_agent.trajectory "$run" --out ..\outputs\review
+```
+
+1. 先看顶部的提交状态、验证状态和 Token 缺报次数。点击角色列可筛选该角色，时间轴按实际耗时显示。标星的用量只覆盖部分请求。角色栏的条长按输入 Token 比例计算。
+2. 点击「问题」或「下个问题」检查首次协议错误、目标缺失、复测失败、回滚和复核异议。点击事件查看参数、返回和 JSONL 行号。检查结果里的读数按钮会跳到原始观测。新日志支持沿请求和嵌套工具上下跳转，旧日志没有记录的调用关系保留为空。
+3. 对照 `reflection_decision` 的 `retained_revision` 确认保留了哪个候选。回滚后的失败读数描述已放弃的版本。回归检查通过且没有测到目标从失败变为通过时，修复仍缺少证据。
+4. 需要逐条检查送入模型的消息时，运行实验前加 `--trace-prompts`。默认只记录输入字符数、模型回复、交接和工具事件。完整消息可能包含任务文本和项目源码。报告和问题清单都应按项目资料保管。
+
+新策略可在原实验命令中追加 `--guided-repair`，保留相同的模型、反思策略和调用上限作对照。输入驱动的 Godot 任务配合 `--reflection-policy interaction-review` 与原生重放。详见[策略与验证设计](gameplay-agent-architecture.md#复盘与引导复修)。
+
 ## 审阅交付
 
 启用原生重放后，当修复前的检查没有测到目标失败且没有开发者检查时，Harness 可在首次写入前追加一次短诊断。对含有调用、输入或等待的序列，重放工具会检查是否有相应步骤之后的有效读数。缺少此类读数时，Harness 会把取样缺口交给当前角色。只有实际测到失败的重放目标才会被纳入新的冻结检查。配置了复修时，Harness 为复核后的修改与报告留出调用额度。

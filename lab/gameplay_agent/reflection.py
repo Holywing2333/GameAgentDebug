@@ -146,7 +146,7 @@ def _trial_candidate(audit, state, journal, *, can_continue=False):
     if len(leads) < 2 or len(set(leads)) != len(leads) or not journal.can_restore:
         return None
     live = _live_trials(state, journal)
-    if len(live) < 2 or not live.issubset(leads) or live != set(journal.changed_paths):
+    if not live or not live.issubset(leads) or live != set(journal.changed_paths):
         return None
     pending = bool(set(leads) - live) or any(row["matched"] is False for row in state["before"])
     if pending and not can_continue:

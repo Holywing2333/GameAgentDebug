@@ -41,6 +41,8 @@ class ObjectiveTests(unittest.TestCase):
         role, handoff, turns = self.h.stage.call_args.args
         self.assertEqual((role, turns), ("interaction_objective", 1))
         self.assertEqual(handoff["script_excerpt"], "2: travel(cycle)")
+        self.assertEqual(set(handoff["objectives"]), {"landing_tolerance", "travel_speed", "synchrony", "keep"})
+        self.assertNotIn("start_alignment", str(handoff))
         for field in ("control_id", "supported_controls", "declaration", "margin_model"):
             self.assertNotIn(field, str(handoff))
         self.assertEqual(response["control_id"], 4)
@@ -52,6 +54,8 @@ class ObjectiveTests(unittest.TestCase):
             decision = adjudicate(self.h, {"public_mechanic":self.source}, self.options)
             self.assertEqual(decision["decision"], "keep")
             self.assertNotIn("control_id", decision)
+            if changes.get("objective") == "unknown":
+                self.assertIn("unsupported", decision["rejection"])
 
     def test_disabled_or_unbound_uses_original_decision_path(self):
         self.assertIsNone(adjudicate(self.h, {}, self.options))

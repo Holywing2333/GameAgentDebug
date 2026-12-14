@@ -366,6 +366,8 @@ def trial_contrasts(harness, contrast, allowance):
                 report["reason"] = "remaining engine calls reserved for frozen checks"
             elif not decision:
                 report["reason"] = "no decision received"
+            elif decision.get("rejection"):
+                report["reason"] = decision["rejection"]
             elif decision.get("decision") == "keep":
                 report["reason"] = "reviewer retained the original declaration"
             else:

@@ -369,6 +369,8 @@ class Harness:
         report_system = (f"{identity} {role.instruction}\nThis turn is reserved for the final report. "
                          'Return a single JSON object with a "report" field. Use observations already gathered. '
                          "Keep the report short, explicitly state uncertainty, and omit tool actions.")
+        if name == "interaction_objective" and isinstance(handoff.get("objectives"), dict):
+            report_system += " Allowed objective values for this call: " + encode(list(handoff["objectives"]))
         if name == "diagnose":
             report_system += (' Include summary, hypotheses, probes, and checks inside report. '
                               'Use [] for probes or checks without a grounded observation. '

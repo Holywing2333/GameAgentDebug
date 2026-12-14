@@ -32,7 +32,7 @@ def run_case(project, prompt, run, policy, turns, *options):
 
 
 class ReflectionTests(unittest.TestCase):
-    def _compete(self, *, improves=False, enabled=True, unrelated=False, partial=False, revisions=1):
+    def _compete(self, *, improves=False, enabled=True, unrelated=False, partial=False, revisions=1, live=2):
         """Exercise real rollback files without an engine, gateway or grading service."""
         with TemporaryDirectory() as folder:
             root = Path(folder)
@@ -45,10 +45,10 @@ class ReflectionTests(unittest.TestCase):
                 (root / name).write_bytes(data)
 
             def trial(*args):
-                for path in paths[:2]:
+                for path in paths[:live]:
                     write(path, b"measured")
                 return [dict(path=p, status="retained", local_effect={"moved": True},
-                             tested_sha256=hashlib.sha256(b"measured").hexdigest()) for p in paths[:2]]
+                             tested_sha256=hashlib.sha256(b"measured").hexdigest()) for p in paths[:live]]
 
             stages = []
             def stage(name, *args, **kwargs):
@@ -90,6 +90,12 @@ class ReflectionTests(unittest.TestCase):
         self.assertEqual(contents[0], b"alternative")
         self.assertEqual([t["status"] for t in result["scene_trials"]], ["superseded", "retained"])
         self.assertEqual(result["reflection"]["selected_revision"], 1)
+
+    def test_one_live_asset_is_preserved_when_other_owners_are_unresolved(self):
+        state, stages, files = self._compete(partial=True, live=1)
+        self.assertEqual(stages, ["repair", "review"])
+        self.assertEqual(state["reflection"]["attempts"][0]["replayed_paths"], ["ferry.scene"])
+        self.assertEqual(files, [b"measured", b"original", b"original"])
 
     def test_trial_selection_allows_unrelated_writes_partial_repairs_and_ablation(self):
         self.assertEqual(self._compete(unrelated=True)[2][-1], b"alternative")

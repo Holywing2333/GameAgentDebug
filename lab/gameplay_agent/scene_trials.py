@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 
 from .contact_margin import measured_margin
 from .evidence_graph import request_key
+from .objectives import Option, adjudicate
 from .owner_trial import _assert_footprint
 from .public_context import mechanic_passages
 from .replay import samples, scene_path
@@ -163,6 +164,31 @@ def _single_hypothesis(lead, motions, source):
     return lead
 
 
+def _interaction_options(lead):
+    """Map engine measurements to competing objectives, without exposing choices to the reader."""
+    controls = lead["supported_controls"]
+    if "margin_option" in lead:
+        model = next((c["margin_model"] for c in controls if "margin_model" in c), None)
+        if not model or lead["measured"] <= 0:
+            return []
+        options = []
+        for control in controls:
+            period, key = control["value"], control["control_id"]
+            if period <= lead["measured"]:
+                continue
+            gains = {"landing_tolerance": model["original_ticks"] * (period / lead["measured"] - 1)}
+            for match, objective in (("rate_match", "travel_speed"), ("motion_match", "synchrony")):
+                if lead.get(match, {}).get("control_id") == key:
+                    gains[objective] = 1.0
+            options.append(Option(key, gains, period))
+        return options
+    basis = lead.get("trial_basis", {})
+    if "sensor" in lead and isinstance(basis, dict) and "observed_cycle_seconds" in basis:
+        return [Option(c["control_id"], {"ground_contact": 1.0}, basis["observed_cycle_seconds"])
+                for c in controls if "before_takeoff" in c]
+    return []
+
+
 def _proposal(harness, lead, contrast, probe, requirement):
     script = lead.get("script")
     if not isinstance(script, str) or not script.startswith("res://") or not script.endswith(".gd"):
@@ -183,6 +209,22 @@ def _proposal(harness, lead, contrast, probe, requirement):
                                    or (row["path"] == lead["path"] and row["node"] in carriers)]}
     if requirement:
         context["public_mechanic"] = requirement
+        options = _interaction_options(lead)
+        if options:
+            # Keep only observed facts. The constructor above, not the language
+            # model, owns parameter values and the mapping from intents to edits.
+            facts = {k:lead[k] for k in ("path", "object", "property", "observation_id", "sensor")
+                     if k in lead}
+            if "sensor" in lead:
+                facts.update(sensor_supported=False, supported_approach=True,
+                             cycle_fits_window=True)
+            else:
+                facts.update(shorter_cycle_than_peers=True, measured_reversal=True)
+            question = {"mechanism": facts, "script_excerpt": source[:5200], "script_read": read_id,
+                        "public_mechanic": requirement}
+            selected = adjudicate(harness, question, options)
+            if selected is not None:
+                return lead, selected
     return lead, harness.stage("scene_decision", context, 1, allow_incomplete=True)
 
 

@@ -445,7 +445,7 @@ class Harness:
             while sum(len(m["content"]) for m in history) > 48000 and len(history) >= 2:
                 del history[:2]
             messages = prefix + history
-            if name == "scene_decision" and history:
+            if name in ("scene_decision", "interaction_objective") and history:
                 # In a shared dialogue the preceding decision can otherwise
                 # appear more recent than the new instance and its valid IDs.
                 messages = [prefix[0], {"role": "user", "content": encode({

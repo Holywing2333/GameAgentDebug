@@ -92,6 +92,8 @@ def parser(*, project_only=False):
     p.add_argument("--no-review", action="store_true")
     p.add_argument("--no-scene-contrast", action="store_true", help="Disable cross-scene motion and support probes")
     p.add_argument("--no-scene-trials", action="store_true", help="Keep the contrasts but skip isolated proposal trials")
+    p.add_argument("--no-interaction-objectives", action="store_true",
+                   help="Let scene reviewers select controls directly without a separate objective")
     p.add_argument("--probe-policy", default="adaptive", help="adaptive, fixed, off or a registered plugin policy")
     p.add_argument("--reflection-policy", default="evidence",
                    help="evidence, replay-review, interaction-review, linear or a registered reflection policy")
@@ -120,6 +122,8 @@ def parser(*, project_only=False):
 
 def assemble(args, run):
     modules = Modules()
+    if getattr(args, "no_interaction_objectives", False):
+        modules.roles.pop("interaction_objective", None)
     if not args.no_ownership:
         Ownership().register(modules)
     if args.ue_root:

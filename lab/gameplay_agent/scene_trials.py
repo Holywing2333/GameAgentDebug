@@ -236,7 +236,12 @@ def _proposal(harness, lead, contrast, probe, requirement):
                              cycle_fits_window=True)
             else:
                 facts.update(shorter_cycle_than_peers=True, measured_reversal=True)
-            question = {"mechanism": facts, "script_excerpt": source[:5200], "script_read": read_id,
+            # The script is a numbered read. Keep the behavior but omit exposed
+            # authoring defaults from this role's context. Original reads remain
+            # available to the editor and to the post-trial review.
+            logic = "\n".join(line for line in source.splitlines()
+                              if not re.search(r"@export\w*\b", line))
+            question = {"mechanism": facts, "script_excerpt": logic[:5200], "script_read": read_id,
                         "public_mechanic": requirement}
             selected = adjudicate(harness, question, options)
             if selected is not None:

@@ -36,9 +36,11 @@ class ObjectiveTests(unittest.TestCase):
         self.assertIsNone(choose([*self.options, equal], "synchrony"))
 
     def test_reader_does_not_receive_alternatives_or_default_votes(self):
+        self.h.observe.return_value = (True, "1: @export_range(1,9) var cycle = 7.0\n2: travel(cycle)")
         _, response = _proposal(self.h, self.lead, {"motion":[]}, ({"args":{}}, ""), self.source)
         role, handoff, turns = self.h.stage.call_args.args
         self.assertEqual((role, turns), ("interaction_objective", 1))
+        self.assertEqual(handoff["script_excerpt"], "2: travel(cycle)")
         for field in ("control_id", "supported_controls", "declaration", "margin_model"):
             self.assertNotIn(field, str(handoff))
         self.assertEqual(response["control_id"], 4)

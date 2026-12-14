@@ -318,7 +318,11 @@ class Harness:
                             "check and one scoped edit. Promote only by that tool when possible. Inconclusive "
                             "trials need additional observations. For an observed serialized value without an anchor, "
                             "use an exact bounded edit and replay it. Derived peer checks stay frozen after acceptance.")
-        graph_queries = self.graph is not None and "query_evidence" not in self.modules.disabled
+        # The intent reader gets a restricted handoff, not the editor's latest
+        # candidate readings. Request matching by path would reinsert the same
+        # parameter values that the objective adapter deliberately withheld.
+        include_graph = self.graph is not None and name != "interaction_objective"
+        graph_queries = include_graph and "query_evidence" not in self.modules.disabled
         if name == "diagnose" and self.reflection_policy.share_observations:
             instruction += (" When multiple checks can observe the same input sequence, use identical tool "
                             "arguments and a distinct select pointer for each observation. Keep independent "
@@ -326,7 +330,7 @@ class Harness:
         if name in ("diagnose", "reproduce") and self.reflection_policy.independent_reproduction:
             instruction += (" Use expectations compatible with the measured native value. For a numeric state, "
                             'an inclusive bound can use expect:{"min":1.5,"max":2.0} with either limit optional.')
-        if self.graph is not None:
+        if include_graph:
             handoff, saved = compact_arguments(handoff)
             self.graph.counts["shared_argument_chars"] += saved
             if saved:

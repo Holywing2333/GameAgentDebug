@@ -139,6 +139,22 @@ class ProtocolTest(unittest.TestCase):
         self.assertIn("new ferry", prompts[0][-1]["content"])
         self.assertNotIn("new ferry", h.shared[1]["content"])
 
+    def test_objective_reader_omits_implicit_graph_context(self):
+        requests = []
+        def complete(messages, **_):
+            requests.append(messages)
+            return Reply(json.dumps(report(objective="keep", reason="unknown")), "fixture", {})
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            task = SimpleNamespace(engine="custom", prompt="Keep the other lifts working")
+            modules = Modules()
+            modules.graph = SimpleNamespace(focus=self.fail, recent_reads=self.fail, compact_history=self.fail)
+            h = Harness(task, Workspace(root), SimpleNamespace(complete=complete), modules, Limits(), root)
+            h.stage("interaction_objective", {"mechanism": {"path": "lift.scene"}}, 1)
+            self.assertIn("Keep the other lifts working", requests[0][1]["content"])
+            self.assertIn("lift.scene", requests[0][1]["content"])
+
     def test_editor_in_reads_must_be_resubmitted_explicitly(self):
         calls, prompts = [], []
         edit = action("save_graph", path="local.asset")

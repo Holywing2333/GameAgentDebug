@@ -42,7 +42,7 @@
 <text x="541" y="361.8" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="20">候选</text>
 <polyline fill="none" stroke="#000" stroke-width="2" points="42.00,540.00 758.00,540.00 758.00,627.00 42.00,627.00 42.00,540.00"/>
 <text x="400" y="592.68" text-anchor="middle" font-family="SimHei, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="27">140  共享证据图与版本记录</text>
-<polyline fill="none" stroke="#000" stroke-width="2" points="758.00,585.00 784.00,585.00 784.00,197.00 758.00,197.00"/>
+<polyline fill="none" stroke="#000" stroke-width="2" points="758.00,585.00 795.00,585.00 795.00,197.00 758.00,197.00"/>
 <polygon fill="#000" points="758.00,197.00 769.92,191.82 769.92,202.18"/>
 <polyline fill="none" stroke="#000" stroke-width="2" points="42.00,713.00 360.00,713.00 360.00,831.00 42.00,831.00 42.00,713.00"/>
 <text x="201" y="764.52" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="22">150  复测与回退模块</text>
@@ -58,6 +58,6 @@
 <polygon fill="#000" points="440.00,772.00 428.08,777.18 428.08,766.82"/>
 <text x="262" y="676.8" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="20">检查依据</text>
 <text x="661" y="676.8" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="20">事件标识</text>
-<polyline fill="none" stroke="#000" stroke-width="2" points="42.00,772.00 8.00,772.00 8.00,197.00 42.00,197.00"/>
+<polyline fill="none" stroke="#000" stroke-width="2" points="42.00,772.00 5.00,772.00 5.00,197.00 42.00,197.00"/>
 <polygon fill="#000" points="42.00,197.00 30.08,202.18 30.08,191.82"/>
 </svg>

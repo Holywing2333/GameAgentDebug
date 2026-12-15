@@ -63,6 +63,26 @@ class ObjectiveTests(unittest.TestCase):
         _proposal(self.h, self.lead, {"motion":[]}, ({"args":{}}, ""), self.source)
         self.assertEqual(self.h.stage.call_args.args[0], "scene_decision")
 
+    def test_action_reader_does_not_infer_a_parameter_or_bypass_a_deadline(self):
+        self.h.guided_repair = True
+        context = {"public_mechanic": self.source}
+        self.h.stage.return_value = {**self.answer, "objective": "ride"}
+        chosen = adjudicate(self.h, context, self.options)
+        self.assertEqual((chosen["player_action"], chosen["objective"], chosen["control_id"]),
+                         ("ride", "landing_tolerance", 4))
+        vocabulary = self.h.stage.call_args.args[1]["objectives"]
+        self.assertNotIn("landing_tolerance", vocabulary)
+        self.assertIn("travel_speed", vocabulary)
+        phase = [Option(99, {"start_alignment": 1}, 5)]
+        self.assertEqual(adjudicate(self.h, context, phase)["control_id"], 99)
+        self.assertEqual(adjudicate(self.h, context, self.options + phase)["decision"], "keep")
+        self.h.stage.return_value = {**self.answer, "objective": "ride", "max_seconds": 2}
+        self.assertEqual(adjudicate(self.h, context, phase)["decision"], "keep")
+        self.h.stage.return_value = self.answer
+        self.assertEqual(adjudicate(self.h, context, self.options)["decision"], "keep")
+        self.h.stage.return_value = {**self.answer, "objective": "keep"}
+        self.assertEqual(adjudicate(self.h, context, self.options)["decision"], "keep")
+
     def test_phase_requires_a_full_return_and_consistent_inheritance(self):
         lead = {"property": "start_phase", "path": "pier", "object": "lift", "measured": 0,
                 "declaration": {"defaults": [{"value":"0.5"}]},

@@ -465,6 +465,16 @@ class Harness:
             for key, tool in self.modules.tools.items():
                 if tool.require_target_selector and not tool.writable and key not in self.modules.disabled:
                     report_system += f" Targets using {key} require a select pointer. {tool.description}"
+                    if self.guided_repair:
+                        report_system += (" Check a desired postcondition that the original graph violates, "
+                                          "plus a separate unchanged relationship if supported. After a warning, "
+                                          "recheck the endpoints before dropping a check. If there is no grounded "
+                                          "target, return checks: [] and explain the gap.")
+        if self.guided_repair and name == "reproduce" and self.interactions:
+            report_system += (" Bind expect to the type of the actual sampled value. Use a boolean only for "
+                              "a boolean property, a number or {min,max} bounds for a numeric measurement. "
+                              "Arrays are invalid. If a location was sampled without the required outcome, "
+                              "do not label the location as proof of that outcome.")
         replay_system = (f"{identity} Reproduce the symptom on the original candidate with a small native replay. "
                          'Return one JSON action as {"tool":"name","args":{}}. Use one of these replay tools.\n'
                          + "\n".join(f"{key}: {self.modules.tools[key].description}"

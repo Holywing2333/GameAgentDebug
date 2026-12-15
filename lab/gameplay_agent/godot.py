@@ -16,6 +16,7 @@ from itertools import islice
 from pathlib import Path, PurePosixPath
 
 from . import evidence
+from .startup_flow import godot_comparisons
 from .replay import normalize_steps, observation_members, samples
 
 
@@ -266,6 +267,21 @@ def interaction_samples(args, output):
     return frozenset(measured)
 
 
+def survey_on_read(args):
+    """Attach startup data to a passive observation without altering any step."""
+    if not isinstance(args, dict) or args.get("sample_bodies", True) is not True:
+        return None
+    steps = args.get("steps")
+    if not isinstance(steps, list) or not steps or len(steps) > 8:
+        return None
+    if not all(isinstance(s, dict) and (set(s) == {"wait"} or
+               "observe" in s and set(s) <= {"observe", "node"}) for s in steps):
+        return None
+    if not any("observe" in s for s in steps):
+        return None
+    return {**args, "sample_bodies": True}
+
+
 def calibrate_interaction(args, context, symptom):
     """Exercise one input explicitly named in the public report, near the scene start."""
     _, wire = _spec(args)
@@ -377,10 +393,30 @@ class GodotReplay:
                 match = re.fullmatch(r'("[^"]+"|[^=\s]+)\s*=\s*\{', line)
                 if match:
                     actions.append(match[1].strip('"'))
-        scenes = ("res://" + path.relative_to(project).as_posix() for path in workspace._files(project)
-                  if path.suffix in {".tscn", ".scn"})
-        return {"project": relative, "main_scene": main_scene, "scenes": list(islice(scenes, 32)),
-                "declared_input_actions": actions[:32]}
+        files = (path for path in workspace._files(project) if path.suffix in {".tscn", ".scn"})
+        resources, scenes, room = {}, [], 4096
+        for path in islice(files, 32):
+            uri = "res://" + path.relative_to(project).as_posix()
+            scenes.append(uri)
+            if path.suffix != ".tscn" or room <= 0:
+                continue
+            try:
+                with path.open(encoding="utf-8-sig") as stream:
+                    text = stream.read(64000)
+            except (OSError, UnicodeError):
+                continue
+            refs = re.findall(r'"res://([^"\\\r\n]{1,150}\.(?:json|cfg|csv|tres|res|gd))"', text)
+            if refs:
+                names = list(dict.fromkeys(str(PurePosixPath(relative) / p) for p in refs))[:8]
+                size = len(json.dumps({uri: names}))
+                if size <= room:
+                    resources[uri] = names
+                    room -= size
+        context = {"project": relative, "main_scene": main_scene, "scenes": scenes,
+                   "declared_input_actions": actions[:32]}
+        if resources:
+            context["scene_resources"] = resources
+        return context
 
     @staticmethod
     def _family(uri):
@@ -464,8 +500,17 @@ class GodotReplay:
         paths = [scenes.get(path, path) for path in references]
         ranking = Counter(path for path in paths if path in known).most_common(2)
         if not ranking or (len(ranking) == 2 and ranking[0][1] == ranking[1][1]):
-            return None
-        return {"project": project, "scene": ranking[0][0], "sample_bodies": True,
+            # Resolve a tie only through references in actual scene resources.
+            admissible = known.intersection(paths) if ranking else known
+            support = {uri: len(set(refs).intersection(paths))
+                       for uri, refs in context.get("scene_resources", {}).items() if uri in admissible}
+            winners = [uri for uri, count in support.items() if count and count == max(support.values())]
+            if len(winners) != 1:
+                return None
+            selected = winners[0]
+        else:
+            selected = ranking[0][0]
+        return {"project": project, "scene": selected, "sample_bodies": True,
                 "allow_partial": True, "steps": [{"wait": 2}, {"observe": "name"}]}
 
     def run(self, workspace, args: dict, timeout: float) -> str:
@@ -541,10 +586,18 @@ class GodotReplay:
                     if not args.get("sample_bodies") or not result.get("scene_landmarks"):
                         raise ValueError("Godot replay produced no observations." + (f" {first}" if first else ""))
                     result["discovery_only"] = True
+                actors = result.pop("_startup_state", None)
+                if actors and args.get("sample_bodies"):
+                    comparisons = godot_comparisons(workspace, project, actors)
+                    if comparisons:
+                        result["startup_comparisons"] = comparisons
                 encoded = json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
                 if len(encoded) > 20000 and "scene_properties" in result:
                     # Optional discovery must not truncate the observation payload.
                     result.pop("scene_properties")
+                    encoded = json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                if len(encoded) > 20000 and "startup_comparisons" in result:
+                    result.pop("startup_comparisons")
                     encoded = json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
                 return encoded
         raise ValueError("Godot exited without a replay result.")

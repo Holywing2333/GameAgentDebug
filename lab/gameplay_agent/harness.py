@@ -403,8 +403,7 @@ class Harness:
                 tools += f"\n{key}: {tool.description}"
         identity = "Continue as the same gameplay engineer." if self.single else f"You are the {name} agent."
         instruction = role.instruction
-        graph_assignment = (self.guided_repair and not self.single and self.graph is not None
-                            and role_handoff.graph_only(self.task, self.modules))
+        graph_assignment = self.guided_repair and role_handoff.graph_only(self.task, self.modules)
         if graph_assignment:
             instruction += role_handoff.graph_assignment(name)
         if name == "reproduce" and self.interactions:
@@ -413,6 +412,13 @@ class Harness:
                             "When a calibration started elsewhere in the scene, locate the reported interaction "
                             "and use a verified local setup or play the approach. For longer routes, sample the "
                             "important transitions as well as the final result.")
+        if name in ("repair", "review") and handoff.get("diagnosis", {}).get("startup_comparisons"):
+            instruction += (" The initial scene has measured differences between configuration inputs and "
+                            "component state. The paired call sites are hypotheses. Inspect each related receiver, "
+                            "its lifecycle order, initialization and consumers, including earlier prerequisites. "
+                            "If a binding is missing, preserve the incoming arguments on the owning component. "
+                            "Do not copy sample constants. Reopen the scene and check each difference after editing. "
+                            "A startup check alone does not demonstrate the player-facing outcome.")
         if name in ("repair", "review") and self.guided_repair and handoff.get("diagnosis", {}).get("unconfirmed_guards"):
             instruction += (" The zero-based unconfirmed_guards already failed or lacked readings before any edit. "
                             "Do not change the project solely to satisfy a guessed source excerpt. "
@@ -571,6 +577,13 @@ class Harness:
                 self.log("probe_deferred", tool=spec["tool"], reason="related scenes and candidate checks")
                 return {"ok": False, "output": "Engine calls reserved for related scenes and candidate checks. "
                                                "Use an existing measurement or inspect the relevant declaration."}
+            adapter = self.interactions.get(spec["tool"])
+            if (name == "diagnose" and self.guided_repair and adapter and adapter.survey_on_read
+                    and self.reflection_policy.independent_reproduction):
+                combined = adapter.survey_on_read(deepcopy(spec["args"]))
+                if combined is not None:
+                    spec = {**spec, "args": combined}
+                    calibration = True
             guard_write = edit_guard and permitted_write and spec["tool"] in editors
             if guard_write:
                 prior = edit_guard.check(spec)
@@ -995,11 +1008,25 @@ class Harness:
 
     def _discover_scene(self, tool, adapter, context, references):
         limit = self.limits.native_calls
-        # Reserve calls for a failing interaction, a control, and the saved candidate.
-        if adapter.discover_scene is None or (limit is not None and limit - self.native_calls <= 3):
+        if adapter.discover_scene is None:
             return None
         args = adapter.discover_scene(context, references)
         if args is None:
+            return None
+        if adapter.survey_on_read and args.get("scene") and self.write_journal is None:
+            for row in reversed(self.baseline_readbacks.values()):
+                previous = row.spec["args"]
+                if (row.spec["tool"] != tool or not row.calibration or row.input_samples
+                        or not previous.get("sample_bodies") or previous.get("scene") != args["scene"]
+                        or previous.get("project", ".") != args.get("project", ".")):
+                    continue
+                result = json.loads(row.output)
+                if result.get("resolved_scene") or not result.get("scene_landmarks"):
+                    continue
+                self.log("scene_discovery_reused", observation_id=row.event, tool=tool, scene=args["scene"])
+                return {"request": row.spec, "discovery": row.summary()}
+        # Reserve calls for a failing interaction, a control, and the saved candidate.
+        if limit is not None and limit - self.native_calls <= 3:
             return None
         spec = {"tool": tool, "args": args}
         ok, output = self.observe(spec, operation_timeout=self.remaining() / 2)
@@ -1294,6 +1321,42 @@ class Harness:
 
         return policy(plan, limit=self.limits.probes, observe=observe)
 
+    def _startup_evidence(self, plan):
+        """Keep pre-input observations separate from the player's interaction checks."""
+        examples = {}
+        for row in self.baseline_readbacks.values():
+            args = row.spec["args"]
+            scene = args.get("scene")
+            if not isinstance(scene, str) or not args.get("sample_bodies"):
+                continue
+            payload = json.loads(row.output)
+            if not isinstance(payload, dict) or not isinstance(payload.get("startup_comparisons"), list):
+                continue
+            for pair in payload["startup_comparisons"][:6]:
+                if not isinstance(pair, dict) or not isinstance(pair.get("script"), str):
+                    continue
+                key = (row.spec["tool"], str(args.get("project", ".")), scene, pair["script"], str(pair.get("node")))
+                examples.setdefault(key, dict(pair, scene=scene, observation_id=row.event))
+        if not examples:
+            return
+        matches = list(examples.values())[:6]
+        if self.graph is not None and "read" not in self.modules.disabled:
+            reads = {}
+            for pair in matches:
+                location = pair.get("receiver_method")
+                if not isinstance(location, list) or not location or type(location[0]) != int:
+                    continue
+                key = pair["script"], location[0]
+                if key not in reads and len(reads) < 4:
+                    ok, _ = self.observe({"tool": "read", "args": {
+                        "path": key[0], "start": max(1, key[1]-8), "limit": 28}})
+                    if ok:
+                        reads[key] = self.observation_id
+                if key in reads:
+                    pair["source_observation_id"] = reads[key]
+        plan["startup_comparisons"] = matches
+        self.log("startup_comparisons", matches=matches)
+
     def execute(self):
         """Measure the initial candidate, repair it, then verify with the same checks."""
         constraints = {}
@@ -1312,6 +1375,7 @@ class Harness:
         # Only the harness may bind a progression audit or mark unsupported guards.
         plan.pop("progression_audit", None)
         plan.pop("unconfirmed_guards", None)
+        plan.pop("startup_comparisons", None)
         if self.interactions:
             plan["checks"] = [spec for spec in plan["checks"] if spec["purpose"] == "regression"]
             plan["reproduction"] = {"status": "unmeasured"}
@@ -1332,6 +1396,8 @@ class Harness:
         self.verification_pending = True
         if (progression := self._audit_progression(plan)) is not None:
             plan["progression_audit"] = progression
+        if self.guided_repair:
+            self._startup_evidence(plan)
         measured = self._localize(plan)
         state = {"diagnosis": plan, "localization": measured, "before": before}
         self.log("baseline", localization=measured, checks=before)

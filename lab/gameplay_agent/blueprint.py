@@ -101,7 +101,7 @@ class Blueprint:
         return connected
 
     @staticmethod
-    def page(graph, args):
+    def page(graph, args, catalog=None):
         selected = args.get("graph")
         if "edge" in args and (not selected or "node" in args or "offset" in args):
             raise ValueError("Supply path, graph and edge without node or offset for a connection check.")
@@ -128,7 +128,14 @@ class Blueprint:
             result.append(row)
         if result and offset+len(result) < len(nodes):
             result[0]["next_offset"] = offset+len(result)
+        if result and not offset and "node" not in args and catalog is not None:
+            planning = blueprint_plan.flow_hints(graph["graphs"], selected, catalog)
+            if planning:
+                result[0]["planning"] = planning
         payload = json.dumps(result, ensure_ascii=False)
+        if len(payload) > 20000 and result and "planning" in result[0]:
+            result[0].pop("planning")
+            payload = json.dumps(result, ensure_ascii=False)
         if len(payload) > 20000:
             for row in result:
                 row.pop("pin_types", None)
@@ -140,6 +147,8 @@ class Blueprint:
         if "select" not in spec:
             return
         args, pointer = spec["args"], spec["select"]
+        if "planning" in pointer.split("/"):
+            raise ValueError("Planning hints are not verification. Check a saved edge or an observed pin.")
         hint = ("A graph page is an array, e.g. /0/title or /0/pins/0/0. For wiring use graph and "
                 "edge:{from_node,from_pin,to_node,to_pin} without node or offset, select /connected, boolean expect.")
         if "edge" in args:
@@ -177,7 +186,7 @@ class Blueprint:
         signature = edit_key[1] if edit else self._signature(asset)
         cached = self.graphs.get(asset)
         if not edit and cached and cached[0] == signature:
-            return self.page(cached[1], args)
+            return self.page(cached[1], args, self.catalog)
         deadline = time.monotonic() + timeout
         scratch = self.run / "native" / uuid4().hex[:12]
         scratch.mkdir(parents=True)
@@ -250,17 +259,19 @@ class Blueprint:
                 self.graphs[asset] = (saved_signature, graph)
                 return json.dumps(receipt)
             self.graphs[asset] = (signature, graph)
-            return self.page(graph, args)
+            return self.page(graph, args, self.catalog)
 
     def register(self, modules):
         if self.catalog.directory.is_dir():
             modules.tools["bp_functions"] = Tool(
                 "args {query}. Search installed engine SDK declarations by name or category before adding "
-                "a function. Results are possible API paths. Verify actual pins in the editor.",
+                "a function. likely_in and likely_out are SDK hints. Verify actual pins in the editor.",
                 False, self.catalog.invoke, validate_check=self.catalog.reject_check)
         modules.tools["bp_graph"] = Tool(
             "args {path, graph?, node?, offset?}. Returns an array, up to six nodes with graph. "
             "Follow next_offset in row 0 for further pages. pin_types uses the same index as pins when available. "
+            "Row 0 planning may show converging execution outputs and SDK paths inferred from existing "
+            "node titles and pins across this asset. Check these hypotheses against the task. "
             "Node title /0/title, first pin name /0/pins/0/0. "
             "For an exact directed connection use {path,graph,edge:{from_node,from_pin,to_node,to_pin}}. "
             'Check the desired connection with select "/connected" and boolean expect. '

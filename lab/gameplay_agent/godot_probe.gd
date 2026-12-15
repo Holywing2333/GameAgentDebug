@@ -297,11 +297,67 @@ func _observable_properties(actor: Node) -> PackedStringArray:
 		var key := str(field.name)
 		if key.begins_with("_") or key.length() > 48 or not key.is_valid_identifier():
 			continue
-		if field.type in [TYPE_BOOL, TYPE_INT, TYPE_FLOAT, TYPE_STRING, TYPE_VECTOR2, TYPE_VECTOR3]:
+		if field.type in [TYPE_BOOL, TYPE_INT, TYPE_FLOAT, TYPE_STRING, TYPE_VECTOR2, TYPE_VECTOR3, TYPE_VECTOR2I, TYPE_VECTOR3I]:
 			names.append(key)
 			if names.size() >= 16:
 				break
 	return names
+
+
+func _numeric_snapshot(value: Variant, depth: int) -> Variant:
+	if typeof(value) in [TYPE_INT, TYPE_FLOAT] and is_finite(value):
+		return value
+	if value is Vector2 or value is Vector2i:
+		return [value.x, value.y]
+	if value is Vector3 or value is Vector3i:
+		return [value.x, value.y, value.z]
+	if value is Dictionary and depth > 0 and value.size() <= 64:
+		var record := {}
+		for k in value:
+			if k is String and k.is_valid_identifier() and not k.begins_with("_") and k.length() <= 48:
+				var child: Variant = _numeric_snapshot(value[k], depth - 1)
+				if child != null:
+					record[k] = child
+		if not record.is_empty():
+			return record
+	return null
+
+
+func _startup_state(nodes: Array[Node]) -> Dictionary:
+	# Sample only plain script fields. Avoid computed properties and never call setup methods.
+	var result := {}
+	var room := 12288
+	var declarations := RegEx.new()
+	declarations.compile("(?m)^(?:@[A-Za-z_]+(?:\\([^\\n]*?\\))?[ \\t]+)*var[ \\t]+(\\w+)\\b([^\\n]*)")
+	for actor in nodes:
+		if result.size() >= 48 or room < 128:
+			break
+		var script: Script = actor.get_script()
+		if not (script is GDScript) or not script.resource_path.ends_with(".gd") or script.source_code.length() > 100000:
+			continue
+		var refs := {}
+		var values := {}
+		for field in declarations.search_all(script.source_code):
+			var key := field.get_string(1)
+			var tail := field.get_string(2).get_slice("#", 0).strip_edges()
+			if key.begins_with("_") or key.length() > 48 or tail.ends_with(":") or "get =" in tail or "set =" in tail:
+				continue
+			var v: Variant = actor.get(key)
+			if v is Node and is_instance_valid(v) and current_scene.is_ancestor_of(v):
+				refs[key] = str(current_scene.get_path_to(v))
+			else:
+				var observed: Variant = _numeric_snapshot(v, 2)
+				if observed != null:
+					values[key] = observed
+		if values.is_empty():
+			continue
+		var path := str(current_scene.get_path_to(actor))
+		var snapshot := {"script": script.resource_path, "refs": refs, "values": values}
+		var size := JSON.stringify(snapshot).to_utf8_buffer().size() + path.to_utf8_buffer().size() + 8
+		if size <= room:
+			result[path] = snapshot
+			room -= size
+	return result
 
 
 func _scene_context() -> Dictionary:
@@ -326,7 +382,7 @@ func _scene_context() -> Dictionary:
 		var point: Variant = node.get("global_position")
 		landmarks.append({"node": str(current_scene.get_path_to(node)), "class": node.get_class(), "world_position": _components(point)})
 	return {"scene_landmarks": landmarks, "setup_signatures": signatures, "scene_properties": properties,
-		"survey_targets": _survey_targets(nodes)}
+		"survey_targets": _survey_targets(nodes), "_startup_state": _startup_state(nodes)}
 
 
 func _name_key(value: String) -> String:

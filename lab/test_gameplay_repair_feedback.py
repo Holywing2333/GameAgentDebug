@@ -92,6 +92,31 @@ class RepairFeedbackTests(unittest.TestCase):
         self.graph.invalidate("motor.cs")
         self.assertNotIn("possible_calls", role_handoff.collect(self.graph, {}))
 
+    def test_handoff_links_a_guarded_result_to_a_separate_writer(self):
+        source = self.game / "meter.cs"
+        source.write_text("""public int Value() {
+    if (generation != seen) {
+        reading = Compute();
+    }
+    return reading;
+}
+public void Publish() {
+    seen = generation;
+}
+""")
+        self.h.observe({"tool": "read", "args": {"path": source.name}})
+        packet = role_handoff.collect(self.graph, {})
+        flow, = packet["guard_dependencies"]
+        self.assertEqual((flow["condition_field"], flow["returned_field"]), ("seen", "reading"))
+        self.assertEqual((flow["reader"], flow["other_writer"]), ("Value", "Publish"))
+        self.assertIn(self.h.observation_id, role_handoff.provenance(packet)["observation_ids"])
+        self.assertLessEqual(role_handoff.provenance(packet)["chars"], role_handoff.MAX_CHARS)
+        self.graph.invalidate(source.name)
+        self.assertNotIn("guard_dependencies", role_handoff.collect(self.graph, {}))
+        self.h.observe({"tool": "read", "args": {"path": source.name, "limit": 2}})
+        self.h.observe({"tool": "read", "args": {"path": source.name, "start": 4}})
+        self.assertNotIn("guard_dependencies", role_handoff.collect(self.graph, {}))
+
     def test_guard_that_never_passed_does_not_define_the_next_edit(self):
         guard = dict(self.read, purpose="regression", expect="automatic movement")
         self.assertTrue(self.h._preflight_checks([guard]))
@@ -214,6 +239,33 @@ class BlueprintPreflightTests(unittest.TestCase):
         self.assertEqual(page[0]["pin_types"], [{"type": "exec"}])
         self.assertEqual(page[0]["pins"][0], ["pressed", "out", "", []])
         self.assertNotIn("next_offset", json.loads(self.bp.page(self.snapshot, {"graph": "Logic", "offset": 6}))[0])
+
+    def test_branch_and_function_hints_cannot_be_used_as_verification(self):
+        folder = self.bp.catalog.directory
+        folder.mkdir(parents=True)
+        header = '''class UPalette : public UBlueprintFunctionLibrary {
+          UFUNCTION(BlueprintPure, CustomThunk, meta=(DisplayName="Sample"))
+          static bool SampleColor(const TArray<float>& Source, UPARAM(ref) int& Cursor, float& Result);
+        };'''
+        (folder/"Palette.h").write_text(header)
+        def pin(name, direction, kind="number", links=()):
+            return dict(name=name, direction=direction, type={"type": kind}, value="", links=list(links))
+        op = dict(id="call", title="Sample", **{"class": "K2Node_CallFunction"},
+                  pins=[pin("Source", "in"), pin("Cursor", "in"), pin("ReturnValue", "out"), pin("Result", "out")])
+        next_pin = [{"node": "display", "pin": "execute"}]
+        branch = dict(id="fork", title="Choice", pins=[pin(key, "out", "exec", next_pin) for key in ("a", "b")])
+        graphs = {"graphs": [dict(name="Drive", nodes=[branch]), dict(name="Read", nodes=[op])]}
+        page = json.loads(self.bp.page(graphs, {"graph": "Drive"}, self.bp.catalog))
+        hints = page[0]["planning"]
+        self.assertEqual(hints["convergent_exec"][0]["outputs"], ["a", "b"])
+        self.assertEqual(hints["sdk_shape_matches"][0]["candidate_function"], "/Script/Engine.Palette:SampleColor")
+        self.assertTrue(self.bp.catalog.search("sample")[0]["specializes_on_connection"])
+        with self.assertRaisesRegex(ValueError, "Planning"):
+            self.bp.validate_check(self.ws, {"args": {"graph": "Drive"}, "select": "/0/planning"})
+        (folder/"Other.h").write_text(header.replace("UPalette", "UOther"))
+        another = blueprint_plan.FunctionCatalog(folder.parents[5])
+        self.assertEqual(len(another.search("sample")), 2)
+        self.assertIsNone(another.match_node(op))
 
 
 if __name__ == "__main__":

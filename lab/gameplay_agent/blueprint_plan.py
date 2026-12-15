@@ -12,6 +12,35 @@ _FUNCTION = re.compile(r"\bUFUNCTION\s*\(([^;{}]{1,1800}?)\)\s*static\s+([^;{}(]
 _FUNCTION_PATH = re.compile(r"/Script/Engine\.\w+:\w+")
 
 
+def _signature(meta, result, parameters):
+    """SDK declaration hints only. Custom thunks may specialize pins after connection."""
+    if not result.strip() or len(parameters) > 1200 or any(ch in parameters for ch in "{};\n#"):
+        return {}
+    flat = re.sub(r"UPARAM\(\s*ref\s*\)", "__input_ref ", parameters)
+    flat = re.sub(r"UPARAM\([^()]*\)", "", flat)
+    for _ in range(3):
+        flat = re.sub(r"<[^<>]*>|\([^()]*\)", "", flat)
+    if any(ch in flat for ch in "<>()"):
+        return {}
+    inputs, outputs = [], []
+    for decl in flat.split(",") if flat.strip() else ():
+        decl = decl.split("=", 1)[0].strip()
+        match = re.search(r"\b(\w+)$", decl)
+        if not match:
+            return {}
+        output = "&" in decl and "const" not in decl and "__input_ref" not in decl
+        (outputs if output else inputs).append(match[1])
+    if result.split()[-1] != "void":
+        outputs.append("ReturnValue")
+    if "BlueprintPure" not in meta:
+        inputs.insert(0, "execute")
+        outputs.insert(0, "then")
+    info = {"likely_in": inputs, "likely_out": outputs}
+    if "CustomThunk" in meta:
+        info["specializes_on_connection"] = True
+    return info
+
+
 class FunctionCatalog:
     def __init__(self, root):
         self.directory = root / "Engine/Source/Runtime/Engine/Classes/Kismet"
@@ -31,17 +60,19 @@ class FunctionCatalog:
             if len(owners) != 1:
                 continue
             for match in _FUNCTION.finditer(text, owners[0].end()):
-                meta, _, name = match.groups()
+                meta, result_type, name = match.groups()
                 if not re.search(r"\bBlueprint(?:Pure|Callable)\b", meta):
                     continue
                 if re.search(r"\b(?:BlueprintInternalUseOnly|DeprecatedFunction)\b", meta):
                     continue
                 path = f"/Script/Engine.{owners[0][1]}:{name}"
                 row = {"function": path}
-                for field in ("DisplayName", "Category"):
+                for field in ("DisplayName", "Category", "Keywords"):
                     value = re.search(r'\b' + field + r'\s*=\s*"([^"\n]{1,90})"', meta)
                     if value:
                         row[field] = value[1]
+                if params := re.match(r"([^;{}]{0,1200}?)\)\s*(;|\{)", text[match.end():match.end()+1205]):
+                    row.update(_signature(meta, result_type, " ".join(params[1].split())))
                 result[path] = row
         return result
 
@@ -56,11 +87,34 @@ class FunctionCatalog:
             name = path.partition(":")[2].casefold()
             owner = path.split(".", 1)[1].partition(":")[0].casefold()
             terms = " ".join((owner.removeprefix("blueprint").removesuffix("library"), name,
-                              row.get("DisplayName", "").casefold(), row.get("Category", "").casefold()))
+                              row.get("DisplayName", "").casefold(), row.get("Category", "").casefold(),
+                              row.get("Keywords", "").casefold()))
             if all(t in terms for t in tokens):
                 exact = query.casefold() in (name, row.get("DisplayName", "").casefold())
                 matches.append(((not exact, len(name), path), row))
         return [row for _, row in sorted(matches)[:limit]]
+
+    @cached_property
+    def by_shape(self):
+        shapes = {}
+        for row in self.entries.values():
+            if "likely_in" not in row:
+                continue
+            shape = (tuple(sorted(row["likely_in"])), tuple(sorted(row["likely_out"])))
+            shapes.setdefault(shape, []).append(row)
+        return shapes
+
+    def match_node(self, node):
+        """Suggest a function only on a unique title AND directed pin match."""
+        title = node.get("title", "").casefold()
+        if not title:
+            return None
+        shape = tuple(tuple(sorted(p["name"] for p in node["pins"] if p["direction"] == side))
+                      for side in ("in", "out"))
+        matches = [row for row in self.by_shape.get(shape, ())
+                   if title in {row.get("DisplayName", "").casefold(),
+                                row["function"].partition(":")[2].casefold()}]
+        return matches[0]["function"] if len(matches) == 1 else None
 
     def invoke(self, workspace, args, timeout):
         if set(args) != {"query"}:
@@ -77,6 +131,33 @@ class FunctionCatalog:
         options = self.search(query, 4) if re.fullmatch(r"\w{1,120}", query) else []
         suffix = " SDK candidates: " + ", ".join(r["function"] for r in options) if options else ""
         return f"Could not add function {function[:180]}. Verify its exact SDK path and signature.{suffix}"
+
+
+def flow_hints(graphs, active, catalog):
+    """Show converging execution paths and reusable operations found inside an asset."""
+    hints = {}
+    branches, shapes = [], []
+    for graph in graphs[:40]:
+        for node in graph.get("nodes", [])[:100]:
+            if graph["name"] == active:
+                endpoints = {}
+                for pin in node["pins"]:
+                    if pin["direction"] == "out" and _kind(pin) == "exec":
+                        for target in pin["links"]:
+                            endpoints.setdefault((target["node"], target["pin"]), []).append(pin["name"])
+                for target, pins in endpoints.items():
+                    if len(set(pins)) > 1:
+                        branches.append({"from": node["id"], "outputs": pins, "same_destination": target})
+            if node.get("class") != "K2Node_CallFunction" or len(shapes) >= 10:
+                continue
+            if path := catalog.match_node(node):
+                shapes.append({"graph": graph["name"], "id": node["id"], "title": node["title"],
+                               "candidate_function": path})
+    if branches:
+        hints["convergent_exec"] = branches[:5]
+    if shapes:
+        hints["sdk_shape_matches"] = shapes
+    return hints
 
 
 def _endpoint(nodes, link, side, direction, new_ids):

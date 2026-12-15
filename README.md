@@ -26,6 +26,13 @@ python -B gameagentdebug.py --source "/path/to/game" --task-prompt "/path/to/bug
 
 ## 多智能体架构
 
+![半中心化多智能体协作框架示意图](docs/figures/agent-roles.svg)
+
+开发人员提交工程和复现要求。调度模块分配预算、核验工具权限并选择候选版本。诊断、修复和复核智能体根据各自收到的观测决定下一项操作，通过共享证据图交接结果。图中的工具连线表示请求和返回信息，写入前仍须经过调度模块校验。
+
+<details>
+<summary>查看角色、复修控制和适配器的实现关系</summary>
+
 ~~~mermaid
 %%{init: {"flowchart": {"nodeSpacing": 20, "rankSpacing": 26}}}%%
 flowchart TB
@@ -61,6 +68,8 @@ flowchart TB
     style TEAM fill:#f1f6fb,stroke:#b7c5d6,color:#25364b
     style ADAPTERS fill:#f4f7fa,stroke:#b7c5d6,color:#25364b
 ~~~
+
+</details>
 
 [查看从复现、复测到复修与回退的完整流程](docs/gameplay-agent-architecture.md#修复流程)
 

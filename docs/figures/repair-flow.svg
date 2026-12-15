@@ -3,56 +3,40 @@
 <rect width="800" height="100%" fill="white"/>
 <polyline fill="none" stroke="#000" stroke-width="2" points="24.00,10.00 776.00,10.00 776.00,98.00 24.00,98.00 24.00,10.00"/>
 <text x="400" y="61.82" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="23"></text>
-<polyline fill="none" stroke="#000" stroke-width="2" points="114.00,10.00 114.00,98.00"/>
-<text x="69" y="62.84" text-anchor="middle" font-family="SimHei, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26">S1</text>
-<text x="445" y="62.84" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="26">建立候选工程，登记可写范围与调用预算</text>
+<text x="400" y="63.18" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="27">建立候选工程，登记可写范围与调用预算</text>
 <polyline fill="none" stroke="#000" stroke-width="2" points="400.00,98.00 400.00,138.00"/>
 <polygon fill="#000" points="400.00,138.00 394.82,126.08 405.18,126.08"/>
 <polyline fill="none" stroke="#000" stroke-width="2" points="24.00,138.00 776.00,138.00 776.00,226.00 24.00,226.00 24.00,138.00"/>
 <text x="400" y="189.82" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="23"></text>
-<polyline fill="none" stroke="#000" stroke-width="2" points="114.00,138.00 114.00,226.00"/>
-<text x="69" y="190.84" text-anchor="middle" font-family="SimHei, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26">S2</text>
-<text x="445" y="190.84" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="26">复现故障，固定重放请求和检查项</text>
+<text x="400" y="191.18" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="27">复现故障，固定重放请求和检查项</text>
 <polyline fill="none" stroke="#000" stroke-width="2" points="400.00,226.00 400.00,266.00"/>
 <polygon fill="#000" points="400.00,266.00 394.82,254.08 405.18,254.08"/>
 <polyline fill="none" stroke="#000" stroke-width="2" points="24.00,266.00 776.00,266.00 776.00,354.00 24.00,354.00 24.00,266.00"/>
 <text x="400" y="317.82" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="23"></text>
-<polyline fill="none" stroke="#000" stroke-width="2" points="114.00,266.00 114.00,354.00"/>
-<text x="69" y="318.84" text-anchor="middle" font-family="SimHei, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26">S3</text>
-<text x="445" y="318.84" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="26">对齐观测读数，定位失败目标及对应声明</text>
+<text x="400" y="319.18" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="27">对齐观测读数，定位失败目标及对应声明</text>
 <polyline fill="none" stroke="#000" stroke-width="2" points="400.00,354.00 400.00,394.00"/>
 <polygon fill="#000" points="400.00,394.00 394.82,382.08 405.18,382.08"/>
 <polyline fill="none" stroke="#000" stroke-width="2" points="24.00,394.00 776.00,394.00 776.00,482.00 24.00,482.00 24.00,394.00"/>
 <text x="400" y="445.82" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="23"></text>
-<polyline fill="none" stroke="#000" stroke-width="2" points="114.00,394.00 114.00,482.00"/>
-<text x="69" y="446.84" text-anchor="middle" font-family="SimHei, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26">S4</text>
-<text x="445" y="446.84" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="26">从同次重放中提取需要保持的读数</text>
+<text x="400" y="447.18" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="27">从同次重放中提取需要保持的读数</text>
 <polyline fill="none" stroke="#000" stroke-width="2" points="400.00,482.00 400.00,522.00"/>
 <polygon fill="#000" points="400.00,522.00 394.82,510.08 405.18,510.08"/>
 <polyline fill="none" stroke="#000" stroke-width="2" points="24.00,522.00 776.00,522.00 776.00,610.00 24.00,610.00 24.00,522.00"/>
 <text x="400" y="573.82" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="23"></text>
-<polyline fill="none" stroke="#000" stroke-width="2" points="114.00,522.00 114.00,610.00"/>
-<text x="69" y="574.84" text-anchor="middle" font-family="SimHei, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26">S5</text>
-<text x="445" y="574.84" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="26">在隔离副本内试改声明并重放</text>
+<text x="400" y="575.18" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="27">在隔离副本内试改声明并重放</text>
 <polyline fill="none" stroke="#000" stroke-width="2" points="400.00,610.00 400.00,650.00"/>
 <polygon fill="#000" points="400.00,650.00 394.82,638.08 405.18,638.08"/>
 <polyline fill="none" stroke="#000" stroke-width="2" points="24.00,650.00 776.00,650.00 776.00,738.00 24.00,738.00 24.00,650.00"/>
 <text x="400" y="701.82" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="23"></text>
-<polyline fill="none" stroke="#000" stroke-width="2" points="114.00,650.00 114.00,738.00"/>
-<text x="69" y="702.84" text-anchor="middle" font-family="SimHei, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26">S6</text>
-<text x="445" y="702.84" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="26">核对目标、保护项、文件范围和资产版本</text>
+<text x="400" y="703.18" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="27">核对目标、保护项、文件范围和资产版本</text>
 <polyline fill="none" stroke="#000" stroke-width="2" points="400.00,738.00 400.00,778.00"/>
 <polygon fill="#000" points="400.00,778.00 394.82,766.08 405.18,766.08"/>
 <polyline fill="none" stroke="#000" stroke-width="2" points="24.00,778.00 776.00,778.00 776.00,866.00 24.00,866.00 24.00,778.00"/>
 <text x="400" y="829.82" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="23"></text>
-<polyline fill="none" stroke="#000" stroke-width="2" points="114.00,778.00 114.00,866.00"/>
-<text x="69" y="830.84" text-anchor="middle" font-family="SimHei, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26">S7</text>
-<text x="445" y="830.84" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="26">保留验证文件或丢弃试改，复测候选工程</text>
+<text x="400" y="831.18" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="27">通过则替换资产，否则舍弃试改，复测候选工程</text>
 <polyline fill="none" stroke="#000" stroke-width="2" points="400.00,866.00 400.00,906.00"/>
 <polygon fill="#000" points="400.00,906.00 394.82,894.08 405.18,894.08"/>
 <polyline fill="none" stroke="#000" stroke-width="2" points="24.00,906.00 776.00,906.00 776.00,994.00 24.00,994.00 24.00,906.00"/>
 <text x="400" y="957.82" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="23"></text>
-<polyline fill="none" stroke="#000" stroke-width="2" points="114.00,906.00 114.00,994.00"/>
-<text x="69" y="958.84" text-anchor="middle" font-family="SimHei, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26">S8</text>
-<text x="445" y="958.84" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="26">记录复核决定，输出候选工程和修复证据</text>
+<text x="400" y="959.18" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="27">记录复核决定，输出候选工程和修复证据</text>
 </svg>

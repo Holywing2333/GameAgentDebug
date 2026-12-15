@@ -9,12 +9,14 @@
 | 环节 | 实现入口 | 可检查的证据 |
 |---|---|---|
 | [方法流程](figures/repair-flow.svg) | [Harness.execute](../lab/gameplay_agent/harness.py) | 原始检查、复现输入、冻结判据、最终状态 |
-| [多智能体协作](figures/agent-roles.svg) | [角色契约](../lab/gameplay_agent/roles.py)与[复修控制](../lab/gameplay_agent/reflection.py) | 各阶段权限、交接内容、保留版本 |
 | [工程工具与引擎交互](figures/engine-io.svg) | [Godot](../lab/gameplay_agent/godot.py) 与 [UE](../lab/gameplay_agent/unreal.py) 适配器 | 调用参数、原生读数和写后复查 |
+| [半中心化多智能体协作](figures/agent-roles.svg) | [角色契约](../lab/gameplay_agent/roles.py)与[复修控制](../lab/gameplay_agent/reflection.py) | 各阶段权限、交接内容、保留版本 |
 | [从检查追到声明](figures/evidence-path.svg) | [重放采样](../lab/gameplay_agent/replay.py)与[证据图](../lab/gameplay_agent/evidence_graph.py) | 观测事件、属性归属、候选声明位置 |
 | [隔离试改与候选回退](figures/trial-replay.svg) | [单声明试改](../lab/gameplay_agent/owner_trial.py)与[写入日志](../lab/gameplay_agent/workspace.py) | 原资产摘要、派生回归、变更范围、恢复原因 |
 
-图中以具备原生重放和单声明编辑能力的路径说明各阶段。对仅有结构证据的任务，框架仍需核查实际文件和外部验收结果。对照条件与指标定义见[三组修复对照](three-arm-study.md)。
+协作图按职能分组，诊断一侧包括缺陷定位（`diagnose`）及按需启用的独立复现（`reproduce`）和后续流程检查（`progression`）。修复（`repair`）可以申请写入，复核（`review`）只读。工具与角色之间的箭头表示调用关系，各次请求都要按阶段权限和预算校验。
+
+流程图以具备原生重放和单声明编辑能力的路径说明各阶段。对仅有结构证据的任务，框架仍需核查实际文件和外部验收结果。对照条件与指标定义见[三组修复对照](three-arm-study.md)。
 
 ### 复盘与引导复修
 

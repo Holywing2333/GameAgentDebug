@@ -58,6 +58,8 @@ class InteractionReplay:
     input_example: str = ""
     # Return a request that also surveys the initial scene, or None for active input.
     survey_on_read: Callable | None = None
+    # Optional passive recheck of the same fields, independent of player inputs.
+    startup_readback: Callable | None = None
 
 
 @dataclass(frozen=True)

@@ -282,6 +282,22 @@ def survey_on_read(args):
     return {**args, "sample_bodies": True}
 
 
+def startup_readback(args, comparisons):
+    """Read saved component state at scene start. Never replay setters or arbitrary methods."""
+    fields = []
+    for item in comparisons:
+        node = item.get("node")
+        if not isinstance(node, str) or not node or ":" in node or node.startswith("/") or ".." in node.split("/"):
+            continue
+        for diff in item["differences"]:
+            field = diff["field"]
+            if isinstance(field, str) and field.isidentifier() and not field.startswith("_"):
+                fields.append(node + ":" + field)
+    if fields:
+        return {"project": args.get("project", "."), "scene": args["scene"], "allow_partial": True,
+                "steps": [{"observe": list(dict.fromkeys(fields))[:12]}]}
+
+
 def calibrate_interaction(args, context, symptom):
     """Exercise one input explicitly named in the public report, near the scene start."""
     _, wire = _spec(args)

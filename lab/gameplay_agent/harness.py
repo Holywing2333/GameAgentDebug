@@ -127,6 +127,8 @@ class Harness:
         self.turns = []
         self.diagnostic_observations = deque(maxlen=8)
         self.baseline_readbacks = {}
+        self.discovery_only = {}
+        self.startup_request = None
         self.repair_failures = deque(maxlen=3)
         self.contrast_probes = {}
         self.scene_reservations = {}
@@ -419,6 +421,10 @@ class Harness:
                             "If a binding is missing, preserve the incoming arguments on the owning component. "
                             "Do not copy sample constants. Reopen the scene and check each difference after editing. "
                             "A startup check alone does not demonstrate the player-facing outcome.")
+            if handoff.get("startup_review"):
+                instruction += (" Compare the saved startup_review fields individually with the original inputs. "
+                                "Check untouched components along the same causal path. Do not treat unmeasured "
+                                "fields or a changed value as proof the symptom has been fixed.")
         if name in ("repair", "review") and self.guided_repair and handoff.get("diagnosis", {}).get("unconfirmed_guards"):
             instruction += (" The zero-based unconfirmed_guards already failed or lacked readings before any edit. "
                             "Do not change the project solely to satisfy a guessed source excerpt. "
@@ -624,6 +630,9 @@ class Harness:
                         except ValueError:
                             decoded = None
                         if isinstance(decoded, dict) and decoded.get("discovery_only") is True:
+                            if decoded.get("startup_comparisons"):
+                                # Unavailable requested properties must never become bindable player samples.
+                                self.discovery_only[self.observation_id] = (spec, decoded)
                             feedback["replay_guidance"] = ("The engine returned scene discovery with unavailable readings. "
                                                            "Use its exact node paths and setup signatures for the next replay.")
                 elif len(encode(spec)) <= 2500:
@@ -1324,22 +1333,35 @@ class Harness:
     def _startup_evidence(self, plan):
         """Keep pre-input observations separate from the player's interaction checks."""
         examples = {}
+        surveys = dict(self.discovery_only)
         for row in self.baseline_readbacks.values():
-            args = row.spec["args"]
+            if row.spec["args"].get("sample_bodies"):
+                surveys[row.event] = (row.spec, json.loads(row.output))
+        for event, (spec, payload) in sorted(surveys.items()):
+            args = spec["args"]
             scene = args.get("scene")
             if not isinstance(scene, str) or not args.get("sample_bodies"):
                 continue
-            payload = json.loads(row.output)
             if not isinstance(payload, dict) or not isinstance(payload.get("startup_comparisons"), list):
                 continue
             for pair in payload["startup_comparisons"][:6]:
-                if not isinstance(pair, dict) or not isinstance(pair.get("script"), str):
+                if (not isinstance(pair, dict) or not isinstance(pair.get("script"), str)
+                        or not isinstance(pair.get("differences"), list)):
                     continue
-                key = (row.spec["tool"], str(args.get("project", ".")), scene, pair["script"], str(pair.get("node")))
-                examples.setdefault(key, dict(pair, scene=scene, observation_id=row.event))
+                key = (spec["tool"], str(args.get("project", ".")), scene, pair["script"], str(pair.get("node")))
+                examples.setdefault(key, dict(pair, scene=scene, observation_id=event))
         if not examples:
             return
         matches = list(examples.values())[:6]
+        # One passive call can recheck several interacting components. Never merge distinct scenes.
+        counts = [m["observation_id"] for m in matches]
+        selected = max(counts, key=counts.count)
+        original, _ = surveys[selected]
+        adapter = self.interactions.get(original["tool"])
+        if adapter and adapter.startup_readback:
+            args = adapter.startup_readback(original["args"], [m for m in matches if m["observation_id"] == selected])
+            if args:
+                self.startup_request = {"tool": original["tool"], "args": args}
         if self.graph is not None and "read" not in self.modules.disabled:
             reads = {}
             for pair in matches:
@@ -1356,6 +1378,22 @@ class Harness:
                     pair["source_observation_id"] = reads[key]
         plan["startup_comparisons"] = matches
         self.log("startup_comparisons", matches=matches)
+
+    def recheck_startup(self):
+        spec = self.startup_request
+        limit = self.limits.native_calls
+        if (not spec or (limit is not None and limit - self.native_calls <= self.verification_reserve())
+                or self.remaining() < 5):
+            return None
+        ok, output = self.observe(spec, operation_timeout=self.remaining() / 3)
+        result = {"scene": spec["args"]["scene"], "observation_id": self.observation_id}
+        if ok:
+            payload = json.loads(output)
+            result["observations"] = payload["observations"][:12]
+        else:
+            result["unmeasured"] = output[:280]
+        self.log("startup_review", **result)
+        return result
 
     def execute(self):
         """Measure the initial candidate, repair it, then verify with the same checks."""

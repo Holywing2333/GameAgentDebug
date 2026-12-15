@@ -287,6 +287,10 @@ def repair(harness, state):
                 comparison = harness.compare_unbound_inputs(state["diagnosis"])
                 if comparison is not None:
                     state["exploratory_comparison"] = {**comparison, "candidate_revision": selected}
+            state.pop("startup_review", None)
+            if guided and getattr(harness, "startup_request", None):
+                if observed := harness.recheck_startup():
+                    state["startup_review"] = {**observed, "candidate_revision": selected}
         if not restored:
             state["after"] = after
             if changed or selected is None:

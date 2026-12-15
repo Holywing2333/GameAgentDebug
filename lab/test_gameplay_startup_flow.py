@@ -6,10 +6,10 @@ import tempfile
 import unittest
 
 from gameplay_agent.evidence_graph import EvidenceGraph
-from gameplay_agent.godot import GodotReplay, survey_on_read
+from gameplay_agent.godot import GodotReplay, startup_readback, survey_on_read
 from gameplay_agent.graph_sources import EXTRACTORS
 from gameplay_agent.role_handoff import collect
-from gameplay_agent.harness import Harness, Limits, Modules
+from gameplay_agent.harness import Harness, Limits, Modules, Tool
 from gameplay_agent.replay_review import InteractionReplay, Readback
 from gameplay_agent.startup_flow import differences, godot_comparisons, startup_comparisons
 from gameplay_agent.workspace import Workspace
@@ -121,6 +121,34 @@ class StartupTests(unittest.TestCase):
             self.assertIsNone(h._discover_scene("survey", adapter, dict(args, scene="res://other.tscn"), []))
             self.assertEqual(h.native_calls, 0)
 
+    def test_discovery_without_a_scalar_can_guide_but_not_prove_a_fix(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            m = Modules()
+            adapter = InteractionReplay(lambda x: False, lambda *a: (), startup_readback=startup_readback)
+            out = {"observations": [{"node": "Season", "property": "duration", "value": 7}]}
+            m.tools["survey"] = Tool("weather", False, lambda *a: json.dumps(out),
+                                     native=True, interaction=adapter)
+            m.replay_tools.add("survey")
+            h = Harness(SimpleNamespace(engine="other"), Workspace(root), None, m, Limits(native_calls=1),
+                        root, guided_repair=True, reflection_policy="interaction-review")
+            spec = {"tool": "survey", "args": {"scene": "res://view.tscn", "sample_bodies": True,
+                                                "steps": [{"call": "prepare"}]}}
+            data = {"discovery_only": True, "startup_comparisons": [
+                {"script": "weather.gd", "node": "Season", "differences": [{"field": "duration"}]}]}
+            h.discovery_only[10] = (spec, data)
+            plan = {}
+            h._startup_evidence(plan)
+            self.assertEqual(plan["startup_comparisons"][0]["observation_id"], 10)
+            self.assertEqual(h.baseline_readbacks, {})
+            self.assertEqual(h.startup_request["args"]["steps"], [{"observe": ["Season:duration"]}])
+            h.frozen_checks = (spec,)
+            self.assertIsNone(h.recheck_startup())
+            h.frozen_checks = ()
+            self.assertEqual(h.recheck_startup()["observations"], out["observations"])
+            self.assertEqual(h.native_calls, 1)
+            self.assertIsNone(h.recheck_startup())
+
     @unittest.skipUnless(os.getenv("GAMEPLAY_TEST_LINUX_GODOT"), "needs Linux Godot")
     def test_native_startup_reports_disagreement_then_clears(self):
         with tempfile.TemporaryDirectory() as td:
@@ -141,5 +169,8 @@ script = ExtResource("2")
             data = json.loads(replay.run(Workspace(root), args, 90))
             self.assertNotIn("_startup_state", data)
             self.assertEqual(len(data["startup_comparisons"][0]["differences"]), 2)
+            check = startup_readback(args, data["startup_comparisons"])
             (root/"season.gd").write_text(RECEIVER.replace("pass", "speed = Vector2i(e,u)\n    duration = seconds"))
             self.assertNotIn("startup_comparisons", json.loads(replay.run(Workspace(root), args, 90)))
+            measured = json.loads(replay.run(Workspace(root), check, 90))
+            self.assertEqual([r["value"] for r in measured["observations"]], ["(11, 2)", 7])

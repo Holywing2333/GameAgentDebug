@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="928" viewBox="0 0 800 928" role="img" aria-label="运行证据与资产溯源">
+<title>运行证据与资产溯源</title>
+<rect width="800" height="100%" fill="white"/>
+<polyline fill="none" stroke="#000" stroke-width="2" points="143.00,12.00 657.00,12.00 657.00,88.00 143.00,88.00 143.00,12.00"/>
+<text x="400" y="58.84" text-anchor="middle" font-family="SimHei, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="26">310  目标检查与重放请求</text>
+<polyline fill="none" stroke="#000" stroke-width="2" points="400.00,88.00 400.00,147.00"/>
+<polygon fill="#000" points="400.00,147.00 394.82,135.08 405.18,135.08"/>
+<polyline fill="none" stroke="#000" stroke-width="2" points="68.00,147.00 732.00,147.00 732.00,241.00 68.00,241.00 68.00,147.00"/>
+<text x="400" y="185.84" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="24">320  观测事件</text>
+<text x="400" y="218.48" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="24">步骤、相位、相对物理步号、读数</text>
+<polyline fill="none" stroke="#000" stroke-width="2" points="400.00,241.00 400.00,283.00"/>
+<polyline fill="none" stroke="#000" stroke-width="2" points="197.00,283.00 603.00,283.00"/>
+<polyline fill="none" stroke="#000" stroke-width="2" points="197.00,283.00 197.00,330.00"/>
+<polygon fill="#000" points="197.00,330.00 191.82,318.08 202.18,318.08"/>
+<polyline fill="none" stroke="#000" stroke-width="2" points="603.00,283.00 603.00,330.00"/>
+<polygon fill="#000" points="603.00,330.00 597.82,318.08 608.18,318.08"/>
+<polyline fill="none" stroke="#000" stroke-width="2" points="30.00,330.00 364.00,330.00 364.00,442.00 30.00,442.00 30.00,330.00"/>
+<text x="197" y="377.5" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="25">331  目标对象</text>
+<text x="197" y="411.5" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="25">属性与失败读数</text>
+<polyline fill="none" stroke="#000" stroke-width="2" points="436.00,330.00 770.00,330.00 770.00,442.00 436.00,442.00 436.00,330.00"/>
+<text x="603" y="377.5" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="25">332  同次观测对象</text>
+<text x="603" y="411.5" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="25">同属性的可比读数</text>
+<polyline fill="none" stroke="#000" stroke-width="2" points="197.00,442.00 197.00,515.00"/>
+<polygon fill="#000" points="197.00,515.00 191.82,503.08 202.18,503.08"/>
+<polyline fill="none" stroke="#000" stroke-width="2" points="603.00,442.00 603.00,515.00"/>
+<polygon fill="#000" points="603.00,515.00 597.82,503.08 608.18,503.08"/>
+<polyline fill="none" stroke="#000" stroke-width="2" points="30.00,515.00 364.00,515.00 364.00,625.00 30.00,625.00 30.00,515.00"/>
+<text x="197" y="562.18" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="23">341  声明查找</text>
+<text x="197" y="593.46" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="23">实例、模板或脚本</text>
+<polyline fill="none" stroke="#000" stroke-width="2" points="436.00,515.00 770.00,515.00 770.00,625.00 436.00,625.00 436.00,515.00"/>
+<text x="603" y="562.18" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="23">342  保护项提取</text>
+<text x="603" y="593.46" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="23">已有检查与派生检查</text>
+<polyline fill="none" stroke="#000" stroke-width="2" points="197.00,625.00 197.00,700.00"/>
+<polygon fill="#000" points="197.00,700.00 191.82,688.08 202.18,688.08"/>
+<polyline fill="none" stroke="#000" stroke-width="2" points="603.00,625.00 603.00,700.00"/>
+<polygon fill="#000" points="603.00,700.00 597.82,688.08 608.18,688.08"/>
+<polyline fill="none" stroke="#000" stroke-width="2" points="30.00,700.00 364.00,700.00 364.00,788.00 30.00,788.00 30.00,700.00"/>
+<text x="197" y="751.82" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="23">351  声明位置与版本</text>
+<polyline fill="none" stroke="#000" stroke-width="2" points="436.00,700.00 770.00,700.00 770.00,788.00 436.00,788.00 436.00,700.00"/>
+<text x="603" y="751.82" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="23">352  读数位置与期望值</text>
+<polyline fill="none" stroke="#000" stroke-width="2" points="197.00,788.00 197.00,852.00"/>
+<polygon fill="#000" points="197.00,852.00 191.82,840.08 202.18,840.08"/>
+<polyline fill="none" stroke="#000" stroke-width="2" points="603.00,788.00 603.00,852.00"/>
+<polygon fill="#000" points="603.00,852.00 597.82,840.08 608.18,840.08"/>
+<polyline fill="none" stroke="#000" stroke-width="2" points="30.00,852.00 770.00,852.00 770.00,920.00 30.00,920.00 30.00,852.00"/>
+<text x="400" y="894.16" text-anchor="middle" font-family="SimHei, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24">360  关联试改位置、检查项及观测事件</text>
+</svg>

@@ -1,0 +1,67 @@
+{
+  "protocol": "gameplay-rsr-v1",
+  "state": "review_only",
+  "rounds": 5,
+  "order": [
+    "Env1",
+    "Env4",
+    "Env2",
+    "Env5",
+    "Env3",
+    "Env6"
+  ],
+  "priority": [
+    "Env1",
+    "Env4"
+  ],
+  "environments": {
+    "Env1": "swe-game",
+    "Env2": "swe-game",
+    "Env3": "swe-game",
+    "Env4": "craftbench-ue",
+    "Env5": "craftbench-ue",
+    "Env6": "craftbench-ue"
+  },
+  "groups": {
+    "A": {
+      "mode": "gameplay",
+      "single": false,
+      "model_calls": 36,
+      "native_calls": 12
+    },
+    "B": {
+      "mode": "single",
+      "single": true,
+      "model_calls": 36,
+      "native_calls": 12
+    },
+    "C": {
+      "mode": "api",
+      "single": null,
+      "model_calls": 1,
+      "native_calls": 0
+    }
+  },
+  "model": "deepseek-flash",
+  "provider": "deepseek",
+  "api_options": {
+    "thinking": {
+      "type": "disabled"
+    },
+    "response_format": {
+      "type": "json_object"
+    }
+  },
+  "generation_seconds": 1200,
+  "completion_tokens": 16384,
+  "agents": {
+    "reflection_policy": "interaction-review",
+    "guided_repair": true,
+    "review": true
+  },
+  "primary": "RSR",
+  "secondary": [
+    "AE",
+    "AS"
+  ]
+}

@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="1072" viewBox="0 0 800 1072" role="img" aria-label="隔离试改与候选回退">
+<title>隔离试改与候选回退</title>
+<rect width="800" height="100%" fill="white"/>
+<polyline fill="none" stroke="#000" stroke-width="2" points="45.00,10.00 545.00,10.00 545.00,76.00 45.00,76.00 45.00,10.00"/>
+<text x="295" y="51.16" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="24">410  保存版本并复制候选工程</text>
+<polyline fill="none" stroke="#000" stroke-width="2" points="295.00,76.00 295.00,118.00"/>
+<polygon fill="#000" points="295.00,118.00 289.82,106.08 300.18,106.08"/>
+<polyline fill="none" stroke="#000" stroke-width="2" points="45.00,118.00 545.00,118.00 545.00,198.00 45.00,198.00 45.00,118.00"/>
+<text x="295" y="150.52" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="22">420  在副本上复现失败目标</text>
+<text x="295" y="180.44" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="22">并确定保护项</text>
+<polyline fill="none" stroke="#000" stroke-width="2" points="295.00,198.00 295.00,232.00"/>
+<polygon fill="#000" points="295.00,232.00 289.82,220.08 300.18,220.08"/>
+<polyline fill="none" stroke="#000" stroke-width="2" points="26.00,304.00 295.00,232.00 564.00,304.00 295.00,376.00 26.00,304.00"/>
+<text x="295" y="311.82" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="23">复现条件成立？</text>
+<polyline fill="none" stroke="#000" stroke-width="2" points="295.00,376.00 295.00,422.00"/>
+<polygon fill="#000" points="295.00,422.00 289.82,410.08 300.18,410.08"/>
+<text x="325" y="404.14" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="21">是</text>
+<polyline fill="none" stroke="#000" stroke-width="2" points="45.00,422.00 545.00,422.00 545.00,490.00 45.00,490.00 45.00,422.00"/>
+<text x="295" y="463.82" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="23">430  试改单项声明并再次重放</text>
+<polyline fill="none" stroke="#000" stroke-width="2" points="295.00,490.00 295.00,535.00"/>
+<polygon fill="#000" points="295.00,535.00 289.82,523.08 300.18,523.08"/>
+<polyline fill="none" stroke="#000" stroke-width="2" points="26.00,620.00 295.00,535.00 564.00,620.00 295.00,705.00 26.00,620.00"/>
+<text x="295" y="612.52" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="22">目标、保护项及</text>
+<text x="295" y="642.44" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="22">文件校验均通过？</text>
+<text x="324" y="735.14" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="21">是</text>
+<polyline fill="none" stroke="#000" stroke-width="2" points="295.00,705.00 295.00,753.00"/>
+<polygon fill="#000" points="295.00,753.00 289.82,741.08 300.18,741.08"/>
+<polyline fill="none" stroke="#000" stroke-width="2" points="45.00,753.00 545.00,753.00 545.00,823.00 45.00,823.00 45.00,753.00"/>
+<text x="295" y="795.82" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="23">440  替换候选工程中的验证文件</text>
+<polyline fill="none" stroke="#000" stroke-width="2" points="564.00,304.00 682.00,304.00 682.00,592.00"/>
+<polygon fill="#000" points="682.00,592.00 676.82,580.08 687.18,580.08"/>
+<text x="596" y="290.14" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="21">否</text>
+<polyline fill="none" stroke="#000" stroke-width="2" points="564.00,620.00 602.00,620.00"/>
+<polygon fill="#000" points="602.00,620.00 590.08,625.18 590.08,614.82"/>
+<text x="583" y="605.14" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="21">否</text>
+<polyline fill="none" stroke="#000" stroke-width="2" points="602.00,592.00 762.00,592.00 762.00,722.00 602.00,722.00 602.00,592.00"/>
+<text x="682" y="635.58" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="21">450</text>
+<text x="682" y="664.14" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="21">丢弃试改</text>
+<text x="682" y="692.7" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="21">保留原文件</text>
+<polyline fill="none" stroke="#000" stroke-width="2" points="682.00,722.00 682.00,877.00"/>
+<polygon fill="#000" points="682.00,877.00 676.82,865.08 687.18,865.08"/>
+<polyline fill="none" stroke="#000" stroke-width="2" points="295.00,823.00 295.00,877.00"/>
+<polygon fill="#000" points="295.00,877.00 289.82,865.08 300.18,865.08"/>
+<polyline fill="none" stroke="#000" stroke-width="2" points="45.00,877.00 762.00,877.00 762.00,945.00 45.00,945.00 45.00,877.00"/>
+<text x="403.5" y="919.16" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="24">460  按固定检查复测候选工程</text>
+<polyline fill="none" stroke="#000" stroke-width="2" points="404.00,945.00 404.00,985.00"/>
+<polygon fill="#000" points="404.00,985.00 398.82,973.08 409.18,973.08"/>
+<polyline fill="none" stroke="#000" stroke-width="2" points="45.00,985.00 762.00,985.00 762.00,1057.00 45.00,1057.00 45.00,985.00"/>
+<text x="403.5" y="1029.16" text-anchor="middle" font-family="SimHei, Microsoft YaHei, Noto Sans CJK SC, sans-serif" font-size="24">470  按复测结果保留、回退或进入下一轮</text>
+</svg>

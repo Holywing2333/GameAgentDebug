@@ -12,11 +12,21 @@
 /docs/*
 !/docs/gameplay-agent-architecture.md
 !/docs/project-guide.md
+!/docs/three-arm-study.md
+!/docs/figures/
+/docs/figures/*
+!/docs/figures/repair-flow.svg
+!/docs/figures/agent-roles.svg
+!/docs/figures/engine-io.svg
+!/docs/figures/evidence-path.svg
+!/docs/figures/trial-replay.svg
 
 /lab/*
 !/lab/gameplay_agent/
 !/lab/run_gameplay_agent.py
 !/lab/gameplay_agent_results.py
+!/lab/gameplay_ablation.py
+!/lab/three_arm.json
 !/lab/calibrate.py
 !/lab/craftbench_blueprint.py
 !/lab/swe_game_results.py

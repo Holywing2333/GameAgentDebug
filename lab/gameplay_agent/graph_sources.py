@@ -158,6 +158,8 @@ def blueprint(workspace, args, output, batch):
     batch.depends_on.add(path)
     batch.link(batch.root, "inspects", _asset(batch, path))
     data = json.loads(output)
+    if len(output) <= 20000 and isinstance(data, list):
+        batch.material = output
     name = args.get("graph")
     if not name:
         for row in data:
@@ -171,6 +173,8 @@ def blueprint(workspace, args, output, batch):
 
     if "edge" in args:
         edge = args["edge"]
+        if type(data.get("connected")) is bool:
+            batch.material = json.dumps({"connected": data["connected"]})
         src = pin(edge["from_node"], edge["from_pin"], "out")
         dst = pin(edge["to_node"], edge["to_pin"], "in")
         batch.link(batch.root, "checks_source", src)
@@ -202,6 +206,11 @@ def blueprint(workspace, args, output, batch):
 def location(workspace, args, output, batch):
     path = relative(workspace, args["path"])
     batch.depends_on.add(path)
+    if batch.tool == "read":
+        # The harness appends this marker after cutting an arbitrarily long result.
+        # A partial final line must not become an exact edit anchor.
+        batch.material = (output.removesuffix("\n[truncated]").rpartition("\n")[0]
+                          if output.endswith("\n[truncated]") else output)[:20000]
     asset = _asset(batch, path)
     batch.link(batch.root, "inspects", asset)
     for line in output.splitlines()[:16]:

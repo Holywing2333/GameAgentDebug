@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import secrets
 
+from .edit_delta import observed_delta
 from .trajectory_view import TEMPLATE
 
 
@@ -59,6 +60,8 @@ def _issue(event):
                     return "隔离试改未采纳 · " + str(result.get("status"))
             except (KeyError, TypeError, ValueError):
                 pass
+    if kind == "reverse_edit_warning":
+        return "拟议修改将撤销上一笔写入，已暂停该次写入"
     if kind == "check_preflight" and event.get("issues"):
         return "验收条件需要复核 · " + str(event["issues"][0].get("reason", ""))
     if kind == "scene_trial" and event.get("status") in ("rejected", "deferred", "inconclusive", "unconfirmed"):
@@ -142,35 +145,6 @@ def _link_repeated_reads(rows):
     return count
 
 
-def _edit_delta(result):
-    """Observed text replacements or reported link changes, not whole-asset identity."""
-    args = result.get("args")
-    if not isinstance(args, dict) or not isinstance(args.get("path"), str) or not args["path"]:
-        return
-    path = args["path"].replace("\\", "/")
-    if result.get("tool") == "edit":
-        old, new, start = (args.get(k) for k in ("old", "new", "start"))
-        if (isinstance(old, str) and isinstance(new, str) and old and new
-                and (start is None or type(start) is int)):
-            return ("text", path, start), old.replace("\r\n", "\n"), new.replace("\r\n", "\n")
-    elif result.get("tool") == "bp_edit":
-        try:
-            changes = json.loads(result["output"])
-        except (KeyError, ValueError, TypeError, RecursionError):
-            return
-        if not isinstance(changes, dict) or not isinstance(changes.get("graph"), str) or not changes["graph"]:
-            return
-        sides = []
-        for name in ("removed", "added"):
-            links = changes.get(name)
-            if not isinstance(links, list) or not all(
-                    isinstance(edge, list) and len(edge) == 4 and all(isinstance(p, str) and p for p in edge)
-                    for edge in links):
-                return
-            sides.append(tuple(sorted(map(tuple, links))))
-        return ("graph", path, changes["graph"]), *sides
-
-
 def _link_reverse_edits(rows, flag):
     """Pair consecutive inverse deltas on the same target within a retained branch."""
     latest = {}
@@ -183,7 +157,7 @@ def _link_reverse_edits(rows, flag):
         result = row.get("result", row["data"])
         if result.get("ok") is not True or result.get("isolated"):
             continue
-        delta = _edit_delta(result)
+        delta = observed_delta(result)
         if not delta:
             if result.get("tool") in ("create", "copy", "archive", "edit", "bp_edit"):
                 latest.clear()
@@ -285,11 +259,16 @@ def project(run):
         flag(rows[ident], meta.get("error", "实验中断"))
     reverse_edits = _link_reverse_edits(rows.values(), flag)
     issues.sort(key=lambda issue: issue["id"])
+    queries = [row for row in rows.values() if row["kind"] == "tool" and row["label"] == "query_evidence"]
+    transfers = [row["data"] for row in rows.values() if row["kind"] == "role_evidence"]
+    graph = {"queries": len(queries),
+             "successful_queries": sum(row.get("result", row["data"]).get("ok") is True for row in queries),
+             "handoffs": len(transfers), "chars": sum(item.get("chars", 0) for item in transfers)}
     return {"run": run.name, "meta": meta, "rows": list(rows.values()), "messages": messages, "seconds": last,
             "summary": {"calls": len(calls), "totals": totals, "known": known, "stages": stats,
                         "tools": sum(r["kind"] == "tool" for r in rows.values()),
                         "repeated_reads": _link_repeated_reads(rows.values()),
-                        "reverse_edits": reverse_edits,
+                        "reverse_edits": reverse_edits, "graph": graph,
                         "native": sum(bool(r.get("result", r["data"]).get("native_call")) for r in rows.values()
                                       if r["kind"] == "tool"),
                         "issues": issues}}

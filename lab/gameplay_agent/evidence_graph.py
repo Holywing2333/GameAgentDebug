@@ -94,6 +94,9 @@ class Batch:
         self.kind, self.runtime = source.kind, source.runtime
         self.nodes, self.links, self.selectors = {}, [], {}
         self.depends_on, self.watch_suffixes = set(), set()
+        # Local material disappears together with the observation on invalidation.
+        # Keep it out of graph exports and compact query results.
+        self.material = None
         self.partial = False
         self.root = self.node("tool_result", [event], self.tool, observed_revision=revision)
 

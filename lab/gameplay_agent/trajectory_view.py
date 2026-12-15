@@ -42,7 +42,7 @@ details{margin:12px 0}summary{cursor:pointer;font-weight:600}.tag{border-radius:
 <section id="flow"><div><div class="flex spread"><h2>执行时间轴</h2><small id="duration"></small></div><div id="tracks"></div></div>
 <div><div class="flex spread"><h2>角色用量</h2><small>调用次数　 /　输入　 /　输出</small></div><div id="roles"></div></div></section>
 <div id="filters" class="flex">
-<button id="all">全部事件</button><button id="flags"></button><select id="stage" aria-label="角色"></select>
+<button id="all">全部事件</button><button id="flags"></button><button id="graph"></button><select id="stage" aria-label="角色"></select>
 <select id="kind" aria-label="事件类型"><option value="">所有类型</option><option value="model">模型</option><option value="tool">工具</option><option value="check">验证与决策</option></select>
 <input type="search" id="query" placeholder="搜索回复、参数、路径、错误…" aria-label="搜索">
 <button id="next">下个问题 →</button>
@@ -62,13 +62,14 @@ const el=(tag,text="",cls="")=>{const n=document.createElement(tag);n.textConten
 const btn=(text,handler,cls)=>{let n=el("button",text,cls);n.onclick=handler;return n};
 const pretty=v=>{if(typeof v==="string"){try{v=JSON.parse(v)}catch{return v}}return JSON.stringify(v,null,2)};
 const labels={diagnose:"诊断",repair:"修复",review:"复核",reproduce:"复现",progression:"流程审计",checks:"检查",harness:"编排",
- baseline:"冻结基线",handoff:"交接报告",candidate_checks:"候选复测",reflection_decision:"保留决策",protocol_error:"协议错误",
+ baseline:"冻结基线",handoff:"交接报告",role_evidence:"图谱证据交接",candidate_checks:"候选复测",reflection_decision:"保留决策",protocol_error:"协议错误",
  attempt_start:"修复尝试",check_results:"检查结果",scene_trial:"场景试改",baseline_replan:"基线重测",localization:"定位",
+ reverse_edit_warning:"反向写入待确认",
  reproduction:"输入复现",repair_loop:"修复循环",interaction_objective:"交互目标",scene_decision:"场景决策",probe_deferred:"预留复测",retry_deferred:"停止复修"};
 const nameOf=s=>Object.hasOwn(labels,s)?labels[s]:s;
 let index,selected,onlyIssues=false,visible=[];
 const result=r=>r.result||r.data;
-const isCheck=r=>/check|baseline|decision|trial|handoff|attempt|deferred/.test(r.kind);
+const isCheck=r=>/check|baseline|decision|trial|handoff|attempt|deferred|role_evidence/.test(r.kind);
 function label(r){
  const d=result(r),id=r.call!=null?"#"+r.call+" ":"";
  if(r.kind==="model")return id+nameOf(r.stage)+" · "+(d.model||"请求");
@@ -79,6 +80,7 @@ function hint(r){
  const d=result(r),a=d.args||{};
  if(r.issue)return r.issue;
  if(r.kind==="model")return d.content||"";
+ if(r.kind==="role_evidence")return nameOf(r.stage)+" · 源码 "+d.source_files+" · 蓝图 "+d.graph_files+" · "+fmt(d.chars)+" 字符";
  if(r.kind==="tool")return a.path||a.scene||a.query||d.output||"";
  if(["baseline","candidate_checks"].includes(r.kind))return d.checks.map((v,i)=>i+" "+(v.matched==null?"未测":v.matched?"通过":"失败")).join(" · ");
  return d.report?.summary||d.reason||d.phase||r.stage;
@@ -201,6 +203,11 @@ function render(){
  $("stage").replaceChildren(new Option("全部阶段",""),...Array.from(new Set(rows.map(r=>r.stage)),s=>new Option(nameOf(s),s)));
  $("stage").value=selectedStage;
  $("flags").textContent="问题 ("+s.issues.length+")";
+ $("graph").textContent="图谱 · 查询 "+s.graph.queries+" / 交接 "+s.graph.handoffs;
+ $("graph").title="已成功查询 "+s.graph.successful_queries+" 次。交接只统计已记录的跨角色源码和蓝图证据。";
+ $("graph").disabled=!s.graph.queries&&!s.graph.handoffs;
+ $("graph").onclick=()=>{const hits=rows.filter(r=>r.kind==="role_evidence"||r.label==="query_evidence");
+  if(hits.length)jump(hits[(hits.findIndex(r=>r.id===selected)+1)%hits.length])};
  drawList()
 }
 $("flags").onclick=()=>{reset();onlyIssues=true;drawList(true)};

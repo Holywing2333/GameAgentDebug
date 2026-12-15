@@ -9,7 +9,8 @@ import re
 import time
 from typing import Callable
 
-from . import evidence, reflection, replay_review
+from . import evidence, reflection, replay_review, role_handoff
+from .edit_delta import EditGuard
 from .evidence_graph import compact_arguments, request_key
 from .graph_sources import EXTRACTORS, relative
 from .owner_trial import measure_guards
@@ -358,6 +359,10 @@ class Harness:
                 tools += f"\n{key}: {tool.description}"
         identity = "Continue as the same gameplay engineer." if self.single else f"You are the {name} agent."
         instruction = role.instruction
+        graph_assignment = (self.guided_repair and not self.single and self.graph is not None
+                            and role_handoff.graph_only(self.task, self.modules))
+        if graph_assignment:
+            instruction += role_handoff.graph_assignment(name)
         if name == "reproduce" and self.interactions:
             instruction += (" Use the declared actions listed in input_context. Baseline targets must use samples "
                             "marked after_input. Measure the reported outcome and a nearby passing interaction. "
@@ -404,6 +409,7 @@ class Harness:
         # parameter values that the objective adapter deliberately withheld.
         include_graph = self.graph is not None and name != "interaction_objective"
         graph_queries = include_graph and "query_evidence" not in self.modules.disabled
+        transfer = {}
         if name == "diagnose" and self.reflection_policy.share_observations:
             instruction += (" When multiple checks can observe the same input sequence, use identical tool "
                             "arguments and a distinct select pointer for each observation. Keep independent "
@@ -440,6 +446,12 @@ class Harness:
                     handoff = {**handoff, "recent_candidate_reads": recent}
                     instruction += (" Recent candidate reads are measured facts from the live workspace. "
                                     "Use their observation IDs to inspect provenance before repeating native reads.")
+                if self.guided_repair and name in ("repair", "review"):
+                    transfer = role_handoff.collect(self.graph, handoff.get("diagnosis", {}))
+                    if transfer:
+                        handoff = {**handoff, "role_evidence": transfer}
+                        instruction += " " + role_handoff.guidance(transfer)
+                        self.log("role_evidence", stage=name, **role_handoff.provenance(transfer))
         system = (f"{identity} {instruction}\nReturn exactly one bare JSON object per turn. "
                   'Use {"tool":"name","args":{}} or {"report":{}}. '
                   f"{edit_help}"
@@ -459,6 +471,8 @@ class Harness:
                                   "the initial symptom. Keep deliberate exceptions and abstain when the rule, "
                                   "scope or evidence does not support any available experiment.")
         if name == "diagnose":
+            if graph_assignment:
+                report_system += role_handoff.graph_assignment(name)
             report_system += (' Include summary, hypotheses, probes, and checks inside report. '
                               'Use [] for probes or checks without a grounded observation. '
                               'Use select only for JSON outputs. Match the actual result shape of that tool.')
@@ -490,13 +504,31 @@ class Harness:
                         replay_system += f"\n{key}: {example}"
         context = {"engine": self.task.engine, "task_prompt": self.task.prompt, "handoff": handoff}
         prefix = [{"role": "system", "content": system}, {"role": "user", "content": encode(context)}]
+        edit_guard = EditGuard() if writable and self.guided_repair and not self.single else None
+        prior_candidate = handoff.get("reflection_subgoal", {}).get("candidate_revision") is not None
+        waiting_for_edit = bool(transfer and editors and self.write_journal is not None
+                                and not prior_candidate and not self.write_journal.changed_paths)
 
         def result(spec, permitted_write, *, calibration=False):
+            nonlocal waiting_for_edit
             if self._reserve_scene_probe(name, spec):
                 self.log("probe_deferred", tool=spec["tool"], reason="related scenes and candidate checks")
                 return {"ok": False, "output": "Engine calls reserved for related scenes and candidate checks. "
                                                "Use an existing measurement or inspect the relevant declaration."}
+            guard_write = edit_guard and permitted_write and spec["tool"] in editors
+            if guard_write:
+                prior = edit_guard.check(spec)
+                if prior is not None:
+                    self.log("reverse_edit_warning", tool=spec["tool"], observation_ids=[prior])
+                    return {"ok": False, "output": (
+                        f"Not applied. This exactly reverses the saved edit at observation {prior}. "
+                        "Check the current state and intended behavior. If the reversal is deliberate, "
+                        "repeat that exact edit explicitly. Otherwise preserve the saved change.")}
             ok, output = self.observe(spec, writable=permitted_write)
+            if guard_write and ok:
+                edit_guard.record(spec, output, self.observation_id)
+                if transfer and self.write_journal is not None and not prior_candidate:
+                    waiting_for_edit = not self.write_journal.changed_paths
             if name in ("diagnose", "reproduce", "progression") and ok:
                 location = {field: value for field, value in spec["args"].items()
                             if field in ("path", "start", "query", "scene", "object", "property", "graph", "node")}
@@ -566,6 +598,10 @@ class Harness:
                                 "\nCurrent scene decision handoff:\n" + encode(handoff)}
             turns_left = allowance - i
             report_only = turns_left <= report_turns
+            confirm_undo = edit_guard is not None and edit_guard.pending is not None
+            if (waiting_for_edit or confirm_undo) and turns_left == 1:
+                # The last turn can still yield a real edit or an explicit blocker.
+                report_only = False
             if (self.guided_repair and name == "reproduce" and not report_only
                     and len(self.interactions) == 1 and self.scene_reservations
                     and any(r.input_samples and not r.calibration and self._reserve_scene_probe(name, r.spec)
@@ -586,7 +622,15 @@ class Harness:
                 next_action = ("Return a replay tool action now. Include gameplay input and observe its outcome. "
                                "Setup, waits and passive reads alone cannot establish an input target."
                                if self.interactions.keys() & replay_gate else "Return a replay tool action now.")
-            elif editors and self.write_journal is not None and not self.write_journal.paths and turns_left <= 4:
+            elif confirm_undo:
+                next_action = ("The proposed reversal was not applied. Confirm an intentional reversal "
+                               "with the same action or report the current candidate.")
+            elif waiting_for_edit and (i >= 2 or turns_left <= 3):
+                next_action = ("No change saved. Use the active source or graph evidence to apply one "
+                               "justified edit now, or report a concrete blocker. Avoid repeating reads. "
+                               + edit_help)
+            elif (editors and self.write_journal is not None and not self.write_journal.paths
+                  and turns_left <= 4 and not (transfer and prior_candidate)):
                 next_action = ("The candidate has no recorded write. Apply the smallest justified edit now. "
                                "Use a replay or readback to measure it. If blocked, state the specific blocker. " + edit_help)
             reminder = f"\nStage calls remaining including this turn: {turns_left}. {next_action}"
@@ -651,6 +695,13 @@ class Harness:
                             self._sample_structural_target(report["checks"])
                             sampled_structure = True
                         issues = self._preflight_checks(report["checks"], report.get("summary", ""))
+                        if graph_assignment:
+                            for index, check in enumerate(report["checks"]):
+                                if check["tool"] in {"search", "read", "inspect"}:
+                                    issues.append({"index": index, "tool": check["tool"],
+                                                   "reason": "A source-text check cannot prove a binary link. "
+                                                             "Verify the actual pins via bp_graph with an edge "
+                                                             "and /connected. Omit ungrounded checks."})
                         if issues:
                             fresh = [issue for issue in issues if issue["reason"] not in warned_checks]
                             retry_checks = bool(fresh and turns_left > 1)

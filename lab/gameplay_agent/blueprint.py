@@ -90,6 +90,12 @@ class Blueprint:
         cached = self.graphs.get(asset)
         if not cached or cached[0] != signature:
             return None
+        pure = blueprint_plan.pure_aliases(patch, self.catalog)
+        if pure:
+            return key, ("These proposed functions appear to have no execution pins in the SDK: "
+                         + json.dumps(pure, ensure_ascii=False)[:620]
+                         + ". Feed their data outputs to the consuming operation. Route control only "
+                         "through nodes with execution pins. Recheck the saved graph before a retry.")
         cuts = blueprint_plan.execution_cuts(patch, cached[1])
         if cuts:
             return key, ("This proposal disconnects previously active execution pins: "
@@ -187,6 +193,14 @@ class Blueprint:
         matched = evidence.replay_match(value, spec["expect"])
         if matched is None:
             raise ValueError("Select a comparable scalar from the current page. " + hint)
+        if ("edge" in args and spec.get("purpose") == "target" and spec["expect"] is False
+                and matched is False):
+            hints = blueprint_plan.flow_hints(cached[1]["graphs"], args["graph"], self.catalog)
+            fork = blueprint_plan.data_on_shared_path(args["edge"], hints.get("convergent_exec", []))
+            if fork:
+                raise ValueError(f"The proposed target removes a data source shared by paths from {fork}. "
+                                 "If it is still required on one path, target the affected execution edge "
+                                 "and preserve the independent path. Check the intended effect of each output.")
         return matched
 
     def invoke(self, workspace, args, timeout, *, edit=False):

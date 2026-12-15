@@ -171,6 +171,9 @@ def flow_hints(graphs, active, catalog):
                 for target, pins in endpoints.items():
                     if len(set(pins)) > 1 and len(branches) < 5:
                         effect = _shared_effect(local[target[0]]) if target[0] in local else {}
+                        sources = _shared_effect(node).get("shared_input_sources", [])
+                        if sources:
+                            effect["branch_inputs"] = sources
                         branches.append({"from": node["id"], "outputs": pins, "same_destination": target, **effect})
             if node.get("class") != "K2Node_CallFunction" or len(shapes) >= 10:
                 continue
@@ -188,6 +191,32 @@ def flow_hints(graphs, active, catalog):
     if shapes:
         hints["sdk_shape_matches"] = shapes
     return hints
+
+
+def data_on_shared_path(edge, branches):
+    """The same data link may be needed on the unaffected side of the fork."""
+    for branch in branches:
+        if branch["same_destination"][0] != edge["to_node"]:
+            continue
+        triple = [edge["to_pin"], edge["from_node"], edge["from_pin"]]
+        if triple in branch.get("shared_input_sources", []):
+            return branch["from"]
+
+
+def pure_aliases(patch, catalog):
+    """Flag probable control edges on pure SDK functions, without assuming their runtime type."""
+    if not patch["add_nodes"] or not patch["add_links"]:
+        return {}
+    declared = {n["id"]: catalog.entries.get(n["function"], {}) for n in patch["add_nodes"]}
+    conflicts = {}
+    for i, edge in enumerate(patch["add_links"]):
+        for side, pin, direction in (("to", "execute", "likely_in"), ("from", "then", "likely_out")):
+            name = edge[side+"_node"]
+            info = declared.get(name, {})
+            if (edge[side+"_pin"] == pin and direction in info and pin not in info[direction]
+                    and "execute" not in info.get("likely_in", [])):
+                conflicts[name] = {"link": i, "data_in": info.get("likely_in"), "data_out": info.get("likely_out")}
+    return conflicts
 
 
 def execution_cuts(patch, current):
@@ -265,6 +294,7 @@ def validate_patch(patch, current=None):
     if overlap:
         raise ValueError(f"New node alias already exists: {overlap[0]}. Use a distinct alias.")
     removed = set()
+    conflicts = []
     for op in ("remove_links", "add_links"):
         for index, edge in enumerate(patch[op]):
             try:
@@ -282,9 +312,13 @@ def validate_patch(patch, current=None):
                         raise ValueError(f"The saved graph has no removable link {key}. Recheck the current endpoints.")
                     removed.add(key)
                 elif key in removed:
-                    raise ValueError(f"Contradictory readback: {key} is both removed and added.")
+                    conflicts.append((index, key))
             except ValueError as exc:
                 raise ValueError(f"{op}[{index}] {exc}") from exc
+    if conflicts:
+        raise ValueError(f"Contradictory readback at add_links indices and endpoints {conflicts[:5]}. "
+                         "These links are both removed and added. Omit unchanged edges from BOTH lists. "
+                         "Only disconnect the endpoints whose final connection should actually disappear.")
 
 
 def rejection_message(error, patch, catalog):

@@ -419,6 +419,10 @@ class Harness:
         graph_assignment = self.guided_repair and role_handoff.graph_only(self.task, self.modules)
         if graph_assignment:
             instruction += role_handoff.graph_assignment(name)
+            if handoff.get("diagnosis", {}).get("branch_analysis"):
+                instruction += (" Compare the original branch_analysis with the current version first. "
+                                "Plan each output independently. Its proposed operations and expressions are "
+                                "hypotheses, not saved nodes. Check both the data sources and the side effects.")
         if name == "reproduce" and self.interactions:
             instruction += (" Use the declared actions listed in input_context. Baseline targets must use samples "
                             "marked after_input. Measure the reported outcome and a nearby passing interaction. "
@@ -712,7 +716,7 @@ class Harness:
             while sum(len(m["content"]) for m in history) > 48000 and len(history) >= 2:
                 del history[:2]
             messages = prefix + history
-            if name in ("scene_decision", "interaction_objective", "component_decision") and history:
+            if name in ("scene_decision", "interaction_objective", "component_decision", "branch_decision") and history:
                 # In a shared dialogue the preceding decision can otherwise
                 # appear more recent than the new instance and its valid IDs.
                 messages = [prefix[0], {"role": "user", "content": encode({
@@ -1483,6 +1487,7 @@ class Harness:
         plan.pop("unconfirmed_guards", None)
         plan.pop("startup_comparisons", None)
         plan.pop("transition_window", None)
+        plan.pop("branch_analysis", None)
         if self.interactions:
             plan["checks"] = [spec for spec in plan["checks"] if spec["purpose"] == "regression"]
             plan["reproduction"] = {"status": "unmeasured"}
@@ -1505,6 +1510,13 @@ class Harness:
             plan["progression_audit"] = progression
         if self.guided_repair:
             self._startup_evidence(plan)
+            if (role_handoff.graph_only(self.task, self.modules) and "branch_decision" in self.modules.roles
+                    and self.limits.calls-self.calls >= 6 and self.remaining() > 15
+                    and (context := role_handoff.branch_context(self, plan["checks"]))):
+                review = self.stage("branch_decision", {**context, "diagnosis":plan.get("summary", "")},
+                                    1, allow_incomplete=True)
+                plan["branch_analysis"] = {**context, "proposal":review}
+                self.log("branch_analysis", **plan["branch_analysis"])
         measured = self._localize(plan)
         state = {"diagnosis": plan, "localization": measured, "before": before}
         self.log("baseline", localization=measured, checks=before)

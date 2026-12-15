@@ -262,6 +262,34 @@ class BlueprintPreflightTests(unittest.TestCase):
                       dict(related, edge=dict(self.link, to_node="Other", to_pin="gain")), args):
             self.assertFalse(list(role_handoff.linked_guards([target, dict(guard, args=other)])))
 
+    def test_branch_context_uses_only_live_cached_pages_after_narrow_reads(self):
+        pin = self.nodes[0]["pins"][0]
+        pin["links"].append({"node":"Light", "pin":"enable"})
+        self.nodes[0]["pins"].append(dict(pin, name="released"))
+        m = Modules()
+        self.bp.register(m)
+        task = SimpleNamespace(engine="unreal", prompt="Check the lamp.", writable=lambda p:True,
+                               allowed_files=("Content/Actor.uasset",))
+        h = Harness(task, self.ws, None, m, Limits(), self.root, guided_repair=True)
+        args = dict(path=task.allowed_files[0], graph="Logic", edge=self.link)
+        h.diagnostic_observations.append(dict(tool="bp_graph", location=args))
+        context = role_handoff.branch_context(h, [])
+        self.assertEqual(context["planning"]["convergent_exec"][0]["from"], "Button")
+        self.assertEqual(h.native_calls, 0)
+        self.assertEqual(context["observation_id"], 1)
+        self.asset.write_bytes(b"new version")
+        self.assertIsNone(role_handoff.branch_context(h, [dict(tool="bp_graph", args=args)]))
+        self.assertEqual(h.native_calls, 0)
+        self.assertEqual(h.observation_id, 1)
+
+    def test_unchanged_edges_are_reported_together_before_editor_launch(self):
+        pin = self.nodes[0]["pins"][0]
+        pin["links"].append({"node":"Light", "pin":"enable"})
+        self.nodes[0]["pins"].append(dict(pin, name="another"))
+        edges = [self.link, dict(self.link, from_pin="another")]
+        with self.assertRaisesRegex(ValueError, "pressed.*another.*BOTH"):
+            self.bp._prepare_edit(self.ws, self.args(remove_links=edges, add_links=edges))
+
     def test_unwired_side_effect_is_warned_once_and_a_real_reroute_is_allowed(self):
         pin = self.nodes[0]["pins"][0]
         pin["links"].append({"node": "Light", "pin": "enable"})
@@ -346,6 +374,16 @@ class BlueprintPreflightTests(unittest.TestCase):
         self.assertEqual(hints["sdk_shape_matches"][0]["candidate_function"], "/Script/Engine.Palette:SampleColor")
         self.assertEqual(hints["sdk_shape_matches"][0]["execution_pins"], [])
         self.assertEqual(hints["sdk_shape_matches"][0]["data_out"], ["ReturnValue", "Result"])
+        data = dict(from_node="knob", from_pin="position", to_node="display", to_pin="tone")
+        self.assertEqual(blueprint_plan.data_on_shared_path(data, hints["convergent_exec"]), "fork")
+        self.assertIsNone(blueprint_plan.data_on_shared_path(dict(data, from_node="other"), hints["convergent_exec"]))
+        lookup = dict(id="lookup", function="/Script/Engine.Palette:SampleColor")
+        invalid = dict(self.link, to_node="lookup", to_pin="execute")
+        warning = self.bp.review_edit(self.ws, self.args(add_nodes=[lookup], add_links=[invalid]))
+        self.assertIn("no execution pins", warning[1])
+        self.assertIn("Cursor", warning[1])
+        self.assertEqual(blueprint_plan.pure_aliases(dict(add_nodes=[lookup], add_links=[data]),
+                                                     self.bp.catalog), {})
         self.assertTrue(self.bp.catalog.search("sample")[0]["specializes_on_connection"])
         with self.assertRaisesRegex(ValueError, "Planning"):
             self.bp.validate_check(self.ws, {"args": {"graph": "Drive"}, "select": "/0/planning"})

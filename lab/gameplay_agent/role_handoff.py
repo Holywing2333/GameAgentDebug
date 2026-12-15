@@ -58,12 +58,46 @@ def graph_assignment(stage):
                 "single data input cannot choose different input values by execution pin alone. If only one "
                 "path needs a different write, consider keeping the shared operation intact for the other "
                 "path and redirecting just the affected output to a separate call. Compare execution_successors "
-                "for each path. A function with execution_pins:[] only supplies data. Bind generic "
+                "for each path. Derive the meaning of each output from branch_inputs. Leave unchanged edges "
+                "out of both removal and addition lists. A function with execution_pins:[] only supplies data. Bind generic "
                 "container or object pins before dependent pins. Wire new nodes by alias within the same patch.")
     if stage == "review":
         return (" Check both the initial state and subsequent transitions against saved connections. "
                 "Look for a branch left unchanged or swapped destinations. Pin presence alone is insufficient.")
     return ""
+
+
+def branch_context(harness, checks):
+    """Recover a whole cached graph page when narrow edge queries hid a shared operation."""
+    tool = harness.modules.tools.get("bp_graph")
+    if not tool or not tool.requires_engine or tool.writable or tool.contextual:
+        return
+    locations = [e["location"] for e in harness.diagnostic_observations if e.get("tool") == "bp_graph"]
+    locations.extend(c["args"] for c in checks if c["tool"] == "bp_graph")
+    seen = set()
+    for location in locations:
+        path, graph = location.get("path"), location.get("graph")
+        if not (isinstance(path, str) and isinstance(graph, str) and path and graph):
+            continue
+        if (path, graph) in seen:
+            continue
+        if len(seen) >= 4:
+            break
+        seen.add((path, graph))
+        args = dict(path=path, graph=graph)
+        try:
+            if tool.requires_engine(harness.workspace, args):
+                continue
+            ok, output = harness.observe(dict(tool="bp_graph", args=args))
+            if not ok:
+                continue
+            page = json.loads(output)
+            if not isinstance(page, list) or not page or not page[0].get("planning", {}).get("convergent_exec"):
+                continue
+            return {"path": path, "graph": graph, "observation_id": harness.observation_id,
+                    "planning": page[0]["planning"]}
+        except (AttributeError, KeyError, TypeError, ValueError, OSError):
+            continue
 
 
 def linked_guards(checks):

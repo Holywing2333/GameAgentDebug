@@ -38,6 +38,7 @@ def graph_assignment(stage):
     if stage == "diagnose":
         return (" Inspect affected control flow through bp_graph. Text search cannot establish wiring "
                 "inside a binary asset. Trace all related branches, including the initial state. "
+                "Follow next_offset until both ends of each relevant connection are visible. "
                 "Hand off observed source and destination pins for each affected edge. "
                 "Use separate desired edge checks with select /connected and boolean expect for each "
                 "changed branch. A regression must already pass on the original graph.")
@@ -45,7 +46,10 @@ def graph_assignment(stage):
         return (" Reconcile the handoff with the actual graph. Follow each affected branch through "
                 "its state updates. Correct the complete set of related connections in one bp_edit "
                 "when justified. Preserve the direction and side effects of each path. Rewire existing "
-                "pins when possible and verify every affected path on the saved asset.")
+                "pins when possible and verify every affected path on the saved asset. Trace the value "
+                "computed on each path separately from control flow. A correct execution edge alone "
+                "does not establish a correct value. When needed, look up an actual SDK function using "
+                "bp_functions if available. Wire new nodes by alias within the same patch.")
     if stage == "review":
         return (" Check both the initial state and subsequent transitions against saved connections. "
                 "Look for a branch left unchanged or swapped destinations. Pin presence alone is insufficient.")
@@ -71,20 +75,66 @@ def _guard_index(lines):
             if 2 <= len(key) <= 64][:12]
 
 
-def _source_packet(path, reads, budget):
-    # Keep the observed line numbers. Never synthesize code across gaps.
-    merged = {}
+def _lines(reads):
+    """Latest complete observation of each line, never read beyond the active graph."""
+    lines = {}
     for batch in reads:
         for text in batch.material.splitlines():
-            m = LINE.match(text)
-            if m and len(m[1]) <= 8:
-                merged[int(m[1])] = (m[2], batch.event)
+            match = LINE.match(text)
+            if match and len(match[1]) <= 8:
+                lines[int(match[1])] = (match[2], batch.event)
+    return lines
+
+
+# Navigation hints only. Do not infer dispatch, order, receiver type or execution.
+_DECL = re.compile(r"^\s*(?:(?:static|async|pub|local|public|private|protected|virtual|override|inline|const)\s+)*"
+                   r"(?:(?:func|def|function|fn)\s+|(?:void|bool|int|float|double|string|auto|[A-Z]\w*)\s+)"
+                   r"(?:\w+::)*([a-zA-Z_]\w{1,63})\s*\(")
+_CALL = re.compile(r"(?:\.|->|::)([a-zA-Z_]\w{1,63})\s*\(")
+
+
+def _source_links(sources, hints):
+    """Prefer observed, cross-file call sites and unique declarations to duplicate pages."""
+    declarations, calls = defaultdict(set), defaultdict(list)
+    for path, lines in sources.items():
+        for n, (line, _) in lines.items():
+            if line.lstrip().startswith(("#", "//", "/*")):
+                continue
+            declaration = _DECL.match(line)
+            if declaration:
+                declarations[declaration[1]].add((path, n))
+            for name in _CALL.findall(line):
+                calls[name].append((path, n))
+    links, focus = [], defaultdict(set)
+    for name in sorted(declarations.keys() & calls.keys(),
+                       key=lambda key: (key.casefold() not in hints, len(calls[key]), key)):
+        if len(declarations[name]) != 1:
+            continue
+        (owner, at), = declarations[name]
+        other = [(path, n) for path, n in calls[name] if path != owner]
+        if not other:
+            continue
+        path, n = max(other, key=lambda here: sources[here[0]][here[1]][1])
+        link = {"name": name, "called_at": [path, n], "declared_at": [owner, at],
+                "observation_ids": [sources[path][n][1], sources[owner][at][1]]}
+        if len(_encode(links + [link])) > 1800:
+            continue
+        links.append(link)
+        focus[owner].update(range(at, at+12))
+        focus[path].update(range(n-3, n+4))
+        if len(links) == 8:
+            break
+    return links, focus
+
+
+def _source_packet(path, merged, budget, focus):
     if not merged:
         return None
     selected = {}
     remaining = min(MAX_FILE, budget - 512)
     # Prefer the most recent observation of each line, not repeated overlapping ranges.
-    for n, (text, event) in sorted(merged.items(), key=lambda p: (-p[1][1], p[0])):
+    priority = lambda p: (p[0] not in focus, -p[1][1], p[0])
+    for n, (text, event) in sorted(merged.items(), key=priority):
         size = len(_encode(text)) + len(str(n)) + 4
         if size <= remaining:
             remaining -= size
@@ -135,18 +185,30 @@ def collect(graph, diagnosis):
         return {}
     hints = _encode([diagnosis.get("summary", ""), diagnosis.get("hypotheses", [])]).casefold()
 
+    sources = {path: _lines(reads) for (kind, path), reads in grouped.items() if kind == "source"}
+    links, focus = _source_links(sources, hints) if len(sources) > 1 else ([], {})
+
     def rank(item):
         (_, path), reads = item
         filename = path.rsplit("/", 1)[-1].casefold()
-        return (filename in hints, min(len(reads), 4), reads[-1].event)
+        return (filename in hints, path in focus, min(len(reads), 4), reads[-1].event)
 
     evidence = {"revision": graph.revision}
+    if links:
+        evidence["possible_calls"] = links
+    remaining_files = len(focus)
     for (kind, path), reads in sorted(grouped.items(), key=rank, reverse=True):
         room = MAX_CHARS - len(_encode(evidence))
         if room < 800:
             break
-        builder = _source_packet if kind == "source" else _graph_packet
-        entry = builder(path, reads, room)
+        if kind == "source":
+            # Leave room for both ends of a cross-file connection.
+            if path in focus:
+                remaining_files -= 1
+            allowance = room - min(room // 2, 2600 * remaining_files)
+            entry = _source_packet(path, sources[path], allowance, focus.get(path, ()))
+        else:
+            entry = _graph_packet(path, reads, room)
         if entry and len(_encode(entry)) + 24 <= room:
             evidence.setdefault(kind, []).append(entry)
     return evidence if len(evidence) > 1 else {}
@@ -156,9 +218,11 @@ def provenance(packet):
     """Trace links use observation IDs, not model call numbers or event IDs."""
     sources, graphs = packet.get("source", ()), packet.get("blueprint", ())
     observed = {event for item in sources for event in item["observation_ids"]}
+    observed.update(event for link in packet.get("possible_calls", ()) for event in link["observation_ids"])
     observed.update(row["observation_id"] for graph in graphs for row in graph["observations"])
     return {"revision": packet["revision"], "observation_ids": sorted(observed),
-            "source_files": len(sources), "graph_files": len(graphs), "chars": len(_encode(packet))}
+            "source_files": len(sources), "graph_files": len(graphs),
+            "possible_calls": len(packet.get("possible_calls", ())), "chars": len(_encode(packet))}
 
 
 def guidance(packet):
@@ -166,9 +230,13 @@ def guidance(packet):
              "After editing, verify the saved version with fresh observations."]
     if packet.get("source"):
         notes.append(SOURCE_GUIDANCE)
+        if packet.get("possible_calls"):
+            notes.append("possible_calls pairs observed file/line coordinates by name only. Verify the "
+                         "receiver and follow both the caller's preconditions and the callee's state changes.")
         if any(len(row["condition_lines"]) > 1 for file in packet["source"] for row in file["guard_index"]):
             notes.append("For names shared by multiple guards, trace each possible writer before editing. "
                          "Try to falsify the proposed fix by following a path that skips the edited branch.")
     if packet.get("blueprint"):
         notes.append(GRAPH_GUIDANCE)
+        notes.append("Read each pin type at its matching pin_types index, when present.")
     return " ".join(notes)

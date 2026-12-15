@@ -12,7 +12,7 @@ import time
 from uuid import uuid4
 
 from craftbench_blueprint import check_readback
-from . import evidence
+from . import blueprint_plan, evidence
 from .harness import Tool
 
 
@@ -31,6 +31,8 @@ class Blueprint:
             raise ValueError("UE command-line editor missing under --ue-root")
         self.run = run
         self.graphs = {}
+        self.catalog = blueprint_plan.FunctionCatalog(root)
+        self.rejections = {}
 
     @staticmethod
     def _signature(asset):
@@ -59,6 +61,24 @@ class Blueprint:
                 raise ValueError(f"Blueprint patch {operation} requires a list with {', '.join(sorted(fields))}.")
             normalized[operation] = rows
         return normalized
+
+    def _prepare_edit(self, workspace, args):
+        """Validate only against the graph for these exact bytes, even on retries."""
+        asset = workspace.path(args["path"], writing=True)
+        patch = self._patch(args.get("patch"))
+        signature = self._signature(asset)
+        cached = self.graphs.get(asset)
+        current = cached[1] if cached and cached[0] == signature else None
+        blueprint_plan.validate_patch(patch, current)
+        request = hashlib.sha256(json.dumps(patch, sort_keys=True).encode()).digest()
+        key = (asset, signature, request)
+        if key in self.rejections:
+            raise ValueError("Unchanged request already rejected on these asset bytes. " + self.rejections[key])
+        return patch, key
+
+    def _edit_requires_engine(self, workspace, args):
+        patch, _ = self._prepare_edit(workspace, args)
+        return any(patch[key] for key in PATCH_FIELDS)
 
     @staticmethod
     def _connected(nodes, link):
@@ -97,9 +117,23 @@ class Blueprint:
             raise ValueError("offset must be >= 0")
         if "node" in args:
             nodes = [n for n in nodes if n["id"] == args["node"]]
-        return json.dumps([{"id": n["id"], "title": n["title"], "pins": [
-            [p["name"], p["direction"], p["value"], p["links"]] for p in n["pins"]]}
-            for n in nodes[offset:offset+6]], ensure_ascii=False)
+        # Keep the original four-element pin tuples and selector coordinates stable.
+        result = []
+        for node in nodes[offset:offset+6]:
+            pins = node["pins"]
+            row = {"id": node["id"], "title": node["title"], "pins": [
+                [p["name"], p["direction"], p["value"], p["links"]] for p in pins]}
+            if any("type" in p for p in pins):
+                row["pin_types"] = [p.get("type") for p in pins]
+            result.append(row)
+        if result and offset+len(result) < len(nodes):
+            result[0]["next_offset"] = offset+len(result)
+        payload = json.dumps(result, ensure_ascii=False)
+        if len(payload) > 20000:
+            for row in result:
+                row.pop("pin_types", None)
+            payload = json.dumps(result, ensure_ascii=False)
+        return payload
 
     def validate_check(self, workspace, spec):
         """Distinguish paged arrays from edge queries without another editor launch."""
@@ -137,10 +171,10 @@ class Blueprint:
         relative = Path(*relative.parts[relative.parts.index("Content"):])
         if not all(re.fullmatch(r"[\w-]+", part) for part in relative.with_suffix("").parts):
             raise ValueError("Invalid Unreal package name")
-        normalized = self._patch(args.get("patch")) if edit else None
+        normalized, edit_key = self._prepare_edit(workspace, args) if edit else (None, None)
         if normalized is not None and not any(normalized[key] for key in PATCH_FIELDS):
             return json.dumps({"graph": normalized["graph"], "added": [], "removed": []})
-        signature = self._signature(asset)
+        signature = edit_key[1] if edit else self._signature(asset)
         cached = self.graphs.get(asset)
         if not edit and cached and cached[0] == signature:
             return self.page(cached[1], args)
@@ -173,6 +207,13 @@ class Blueprint:
                             stdout=log, stderr=subprocess.STDOUT)
                     except subprocess.TimeoutExpired as exc:
                         raise ValueError("Blueprint editor timed out") from exc
+                if edit and expected == edges and expected.is_file():
+                    receipt = json.loads(expected.read_text(encoding="utf-8"))
+                    if "error" in receipt:
+                        reason = blueprint_plan.rejection_message(receipt["error"], normalized, self.catalog)
+                        if receipt["error"]["kind"] in {"invalid_node", "function_unavailable", "node_missing"}:
+                            self.rejections[edit_key] = reason
+                        raise ValueError("Scratch edit discarded. " + reason)
                 if result.returncode or not expected.is_file():
                     raise ValueError("Blueprint editor could not complete " + script + ". See native logs.")
                 return json.loads(expected.read_text(encoding="utf-8"))
@@ -184,7 +225,18 @@ class Blueprint:
             graph = execute("bp_ir_dump.py", ir)
             if edit:
                 if not check_readback(graph, receipt):
-                    raise ValueError("Reopened Blueprint graph differs from requested links")
+                    reason = ("Reopened graph differs from requested links. Scratch edit discarded. "
+                              + blueprint_plan.link_difference(graph, receipt))
+                    self.rejections[edit_key] = reason
+                    raise ValueError(reason)
+                aliases = receipt.get("aliases", {})
+                if aliases:
+                    written = {n["id"] for g in graph["graphs"] if g["name"] == normalized["graph"]
+                               for n in g["nodes"]}
+                    absent = [key for key, value in aliases.items() if value not in written]
+                    if absent:
+                        raise ValueError(f"New node aliases missing on reopen: {absent[:4]}. Scratch edit discarded.")
+                    receipt["reopened_aliases"] = aliases
                 if signature != self._signature(asset):
                     raise ValueError("Blueprint changed during the edit. Read the current graph and retry.")
                 with tempfile.NamedTemporaryFile(dir=asset.parent, delete=False) as handle:
@@ -201,8 +253,14 @@ class Blueprint:
             return self.page(graph, args)
 
     def register(self, modules):
+        if self.catalog.directory.is_dir():
+            modules.tools["bp_functions"] = Tool(
+                "args {query}. Search installed engine SDK declarations by name or category before adding "
+                "a function. Results are possible API paths. Verify actual pins in the editor.",
+                False, self.catalog.invoke, validate_check=self.catalog.reject_check)
         modules.tools["bp_graph"] = Tool(
             "args {path, graph?, node?, offset?}. Returns an array, up to six nodes with graph. "
+            "Follow next_offset in row 0 for further pages. pin_types uses the same index as pins when available. "
             "Node title /0/title, first pin name /0/pins/0/0. "
             "For an exact directed connection use {path,graph,edge:{from_node,from_pin,to_node,to_pin}}. "
             'Check the desired connection with select "/connected" and boolean expect. '
@@ -214,6 +272,7 @@ class Blueprint:
             "Optional add_nodes uses [{id,function}]. Only add nodes that the actual gameplay fix needs. "
             "Links use from_node/from_pin/to_node/to_pin. Engine function example /Script/Engine.Class:Function. "
             "When correcting a destination pin, preserve the original source pin and upstream side effects. "
-            "Reopens the saved asset to verify edges.", True,
+            "Reopens the saved asset to verify edges. New node IDs are aliases local to this patch. "
+            "Use reopened_aliases for later edits.", True,
             lambda workspace, args, timeout: self.invoke(workspace, args, timeout, edit=True),
-            native=True, single_destination=True)
+            native=True, single_destination=True, requires_engine=self._edit_requires_engine)

@@ -1,0 +1,220 @@
+"""Offline checks for retry evidence, cross-file handoffs and native edit preflight."""
+
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from gameplay_agent import blueprint_plan, evidence, role_handoff
+from gameplay_agent.blueprint import Blueprint
+from gameplay_agent.evidence_graph import EvidenceGraph
+from gameplay_agent.graph_sources import EXTRACTORS
+from gameplay_agent.harness import Harness, Limits, Modules, Tool
+from gameplay_agent.providers import Reply
+from gameplay_agent.trajectory import project
+from gameplay_agent.workspace import Workspace, WriteJournal
+
+
+class RepairFeedbackTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.game = self.root / "game"
+        self.game.mkdir()
+        self.ws = Workspace(self.game)
+        self.graph = EvidenceGraph(EXTRACTORS)
+        self.modules = Modules()
+        self.modules.graph = self.graph
+        task = SimpleNamespace(engine="custom", prompt="Enable motion", writable=lambda p: True)
+        self.h = Harness(task, self.ws, None, self.modules, Limits(calls=16, native_calls=4), self.root,
+                         guided_repair=True)
+        self.file = self.game / "switch.cs"
+        self.file.write_text("bool active = false;\n", encoding="utf-8")
+        self.read = {"tool": "read", "args": {"path": self.file.name}}
+        self.edit = {"tool": "edit", "args": {"path": self.file.name, "old": "false", "new": "true"}}
+
+    def test_failed_or_noop_edit_does_not_flush_live_evidence(self):
+        self.h.write_journal = WriteJournal(self.ws, None)
+        self.assertTrue(self.h.observe(self.read)[0])
+        saved = self.graph.checkpoint()
+        for old, new, ok in [("missing", "true", False), ("false", "false", True)]:
+            edit = {"tool": "edit", "args": dict(self.edit["args"], old=old, new=new)}
+            self.assertEqual(self.h.observe(edit, writable=True)[0], ok)
+            self.assertEqual(self.graph.checkpoint(), saved)
+        self.assertTrue(self.h.observe(self.edit, writable=True)[0])
+        self.assertFalse(self.graph.batches)
+        self.assertEqual(self.graph.revision, 1)
+
+    def test_last_decision_and_failure_context_do_not_require_a_graph(self):
+        self.h.graph = None
+        self.h.single = True
+        requests = []
+        responses = iter([dict(self.edit, args=dict(self.edit["args"], old="missing")), self.edit])
+
+        def complete(messages, **kwargs):
+            requests.append(messages)
+            return Reply(json.dumps(next(responses)), "test", {})
+        self.h.provider = SimpleNamespace(complete=complete)
+        self.h.write_journal = WriteJournal(self.ws, None)
+        self.h.stage("repair", {}, 2, allow_incomplete=True)
+        self.assertEqual(self.h.calls, 2)
+        self.assertIn("editor action", requests[-1][0]["content"])
+        self.assertIn("blocker", requests[-1][0]["content"])
+        self.assertIn("Stale edit", self.h.repair_failures[0]["reason"])
+        self.assertEqual(self.h.write_journal.changed_paths, [self.file.name])
+        self.assertTrue(any(r["kind"] == "repair_checkpoint" for r in project(self.root)["rows"]))
+
+    def test_partial_write_invalidates_even_on_exception(self):
+        self.h.observe(self.read)
+
+        def broken(workspace, args, timeout):
+            workspace.path(args["path"], writing=True).write_text("partial")
+            raise ValueError("partial save")
+        self.modules.tools["save"] = Tool("fixture", True, broken, single_destination=True)
+        self.assertFalse(self.h.observe(dict(self.read, tool="save"), writable=True)[0])
+        self.assertFalse(self.graph.batches)
+        self.assertEqual(self.graph.revision, 1)
+
+    def test_cross_file_cues_require_one_visible_declaration(self):
+        for name, data in (("caller.cs", "device.Advance();"), ("motor.cs", "public void Advance() {}")):
+            (self.game/name).write_text(data)
+            self.h.observe({"tool": "read", "args": {"path": name}})
+        view = role_handoff.collect(self.graph, {})
+        cue, = view["possible_calls"]
+        self.assertEqual(cue["called_at"], ["caller.cs", 1])
+        self.assertEqual(cue["declared_at"], ["motor.cs", 1])
+        self.assertEqual(cue["observation_ids"], [1, 2])
+        (self.game/"other.cs").write_text("public void Advance() {}")
+        self.h.observe({"tool": "read", "args": {"path": "other.cs"}})
+        self.assertNotIn("possible_calls", role_handoff.collect(self.graph, {}))
+        self.graph.invalidate("other.cs")
+        self.graph.invalidate("motor.cs")
+        self.assertNotIn("possible_calls", role_handoff.collect(self.graph, {}))
+
+    def test_guard_that_never_passed_does_not_define_the_next_edit(self):
+        guard = dict(self.read, purpose="regression", expect="automatic movement")
+        self.assertTrue(self.h._preflight_checks([guard]))
+        self.assertFalse(self.h._preflight_checks([dict(guard, expect="bool active")]))
+        self.h.limits.revisions = 0
+        handoffs = []
+
+        def stage(name, handoff, allowance, **kwargs):
+            if name == "diagnose":
+                return dict(summary="inactive", checks=[guard], hypotheses=[], probes=[])
+            if name == "repair":
+                self.assertTrue(self.h.observe(self.edit, writable=True)[0])
+                return dict(summary="saved")
+            handoffs.append(handoff)
+            return dict(revise=False)
+        self.h.stage = stage
+        state = self.h.execute()
+        self.assertEqual(state["diagnosis"]["unconfirmed_guards"], [0])
+        self.assertEqual(handoffs[0]["reflection_subgoal"]["subgoal"], "inspect_baseline_mismatch")
+        self.assertEqual(evidence.verification(state["after"], before=state["before"])["status"], "checks_failed")
+        self.assertTrue(any("原版未确认" in item["reason"] for item in project(self.root)["summary"]["issues"]))
+
+    def test_developer_check_cannot_be_demoted_by_an_agent(self):
+        guard = dict(self.read, purpose="regression", expect="safety threshold")
+        self.h.developer_checks = [guard]
+        self.h.limits.revisions = 0
+
+        def stage(name, handoff, allowance, **kwargs):
+            if name == "diagnose":
+                return dict(checks=[], hypotheses=[], probes=[], unconfirmed_guards=[0])
+            if name == "repair":
+                self.h.observe(self.edit, writable=True)
+            return dict(revise=False)
+        self.h.stage = stage
+        state = self.h.execute()
+        self.assertNotIn("unconfirmed_guards", state["diagnosis"])
+        self.assertEqual(state["reflection"]["attempts"][0]["route"], "repair_regression")
+
+
+class BlueprintPreflightTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        editor = self.root / "Engine/Binaries/Win64/UnrealEditor-Cmd.exe"
+        editor.parent.mkdir(parents=True)
+        editor.touch()
+        self.bp = Blueprint(self.root, self.root)
+        self.asset = self.root / "Content/Actor.uasset"
+        self.asset.parent.mkdir()
+        self.asset.write_bytes(b"original")
+        self.link = dict(from_node="Button", from_pin="pressed", to_node="Light", to_pin="enable")
+        a = dict(name="pressed", direction="out", value="", type={"type": "exec"}, links=[])
+        b = dict(name="enable", direction="in", value="", type={"type": "exec"}, links=[])
+        self.nodes = [dict(id="Button", title="Press", pins=[a]), dict(id="Light", title="Light", pins=[b])]
+        self.snapshot = {"graphs": [dict(name="Logic", nodes=self.nodes)]}
+        self.bp.graphs[self.asset] = self.bp._signature(self.asset), self.snapshot
+        self.ws = Workspace(self.root)
+
+    def args(self, **operations):
+        return dict(path="Content/Actor.uasset", patch=dict(graph="Logic", **operations))
+
+    def test_bad_link_rejected_before_native_budget_and_cache_expires(self):
+        modules = Modules()
+        self.bp.register(modules)
+        task = SimpleNamespace(writable=lambda p: True)
+        h = Harness(task, self.ws, None, modules, Limits(native_calls=1), self.root)
+        with patch("gameplay_agent.blueprint.subprocess.run", side_effect=AssertionError("native call")):
+            for args in [self.args(add_links=[dict(self.link, from_pin="wrong")]),
+                         self.args(remove_links=[self.link]),
+                         self.args(add_links=[dict(self.link, to_node="missing")])]:
+                self.assertFalse(h.observe(dict(tool="bp_edit", args=args), writable=True)[0])
+            self.nodes[1]["pins"][0]["type"] = {"type": "number"}
+            args = self.args(add_links=[self.link])
+            ok, out = h.observe(dict(tool="bp_edit", args=args), writable=True)
+            self.assertFalse(ok)
+            self.assertIn("Execution and data", out)
+            self.assertEqual(h.native_calls, 0)
+        self.asset.write_bytes(b"different")
+        self.assertTrue(self.bp._edit_requires_engine(self.ws, args))
+
+    def test_new_node_pins_are_left_to_native_editor(self):
+        node = {"id": "New", "function": "/Script/Engine.SampleLibrary:Rotate"}
+        args = self.args(add_nodes=[node], add_links=[dict(self.link, to_node="New")])
+        prepared, key = self.bp._prepare_edit(self.ws, args)
+        self.assertEqual(prepared["add_nodes"][0], node)
+        self.bp.rejections[key] = "function unavailable"
+        with self.assertRaisesRegex(ValueError, "already rejected"):
+            self.bp._prepare_edit(self.ws, args)
+        self.asset.write_bytes(b"second")
+        self.assertTrue(self.bp._edit_requires_engine(self.ws, args))
+        with self.assertRaisesRegex(ValueError, "alias"):
+            self.bp._prepare_edit(self.ws, self.args(add_nodes=[node, node]))
+
+    def test_sdk_discovery_is_optional_and_cannot_verify_gameplay(self):
+        folder = self.bp.catalog.directory
+        self.assertFalse(folder.is_dir())
+        folder.mkdir(parents=True)
+        (folder/"Sample.h").write_text('''
+            class USampleLibrary : public UBlueprintFunctionLibrary {
+                // UFUNCTION(BlueprintCallable) static void Obsolete();
+                UFUNCTION(BlueprintPure, meta=(DisplayName="Fix angle"), Category="Geometry")
+                static ENGINE_API float WrapAngle(float x);
+                static float Invisible(float x);
+            };
+        ''')
+        catalog = self.bp.catalog
+        self.assertEqual(catalog.search("angle geometry")[0]["function"], "/Script/Engine.SampleLibrary:WrapAngle")
+        self.assertFalse(catalog.search("obsolete"))
+        self.assertFalse(catalog.search("invisible"))
+        with self.assertRaises(ValueError):
+            catalog.reject_check(self.ws, {})
+        error = dict(kind="link_rejected", op="add_links", index=0, source_pins=[["out", "ready"]])
+        message = blueprint_plan.rejection_message(error, self.args(add_links=[self.link])["patch"], catalog)
+        self.assertIn("add_links[0]", message)
+        self.assertIn("ready", message)
+
+    def test_types_and_paging_preserve_pin_coordinates(self):
+        self.nodes.extend([dict(id=str(i), title="T", pins=[]) for i in range(6)])
+        page = json.loads(self.bp.page(self.snapshot, {"graph": "Logic"}))
+        self.assertEqual(page[0]["next_offset"], 6)
+        self.assertEqual(page[0]["pin_types"], [{"type": "exec"}])
+        self.assertEqual(page[0]["pins"][0], ["pressed", "out", "", []])
+        self.assertNotIn("next_offset", json.loads(self.bp.page(self.snapshot, {"graph": "Logic", "offset": 6}))[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

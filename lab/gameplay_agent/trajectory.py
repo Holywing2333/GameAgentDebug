@@ -60,6 +60,10 @@ def _issue(event):
                     return "隔离试改未采纳 · " + str(result.get("status"))
             except (KeyError, TypeError, ValueError):
                 pass
+    if kind == "baseline_guard_mismatch":
+        return f"原版未确认的回归检查 {event.get('check_indices', [])}"
+    if kind == "repair_checkpoint":
+        return "进入修复阶段最后一次调用，尚无已保存的变更"
     if kind == "reverse_edit_warning":
         return "拟议修改将撤销上一笔写入，已暂停该次写入"
     if kind == "check_preflight" and event.get("issues"):
@@ -98,6 +102,12 @@ def _investigate(row, reason):
     kind = row["kind"]
     if "reverses" in row:
         return "reflection.py · repair", "对照上次改动与中间的验证读数。相反操作可能是有意撤回，不能据此认定整个资产已还原。"
+    if kind == "baseline_guard_mismatch":
+        return "harness.py · execute", "先核对原版读数和预期值，再判断候选版本是否导致新问题。"
+    if kind == "repair_checkpoint":
+        return "harness.py · _stage", "检查是否反复读取同一范围，核对最后一次调用是否留下改动或明确的阻塞原因。"
+    if kind == "tool" and row["label"] == "bp_edit":
+        return "blueprint.py · invoke", "先核对具体操作、函数路径和引脚方向。比较编辑前的资产与重新打开后的连接。"
     if kind == "check_preflight":
         return "harness.py · _preflight_checks", "核对目标在原版是否失败、保留项是否成立，以及后续报告是否仍有对应检查。"
     if kind == "protocol_error" and row["stage"] == "reproduce":

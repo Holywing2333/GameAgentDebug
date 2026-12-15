@@ -215,6 +215,8 @@ def repair(harness, state):
                 batch = (_trial_candidate(audit, state, journal, can_continue=_can_revise(harness, revision))
                          if revision == 0 and policy.protect_local_trials and harness.review else None)
                 context = _role_context(state, focus)
+                if guided and harness.repair_failures:
+                    context["prior_tool_failures"] = list(harness.repair_failures)
                 if attempts and guided:
                     context["retry_guidance"] = _retry_context(attempts)
                     if supported and all(row["matched"] is True for row in previous):
@@ -232,6 +234,11 @@ def repair(harness, state):
             changed = journal.changed_paths
             harness.log("candidate_checks", revision=revision, checks=after)
             route = policy.choose(previous, after) if policy.choose else Route("review_candidate")
+            if (guided and route.name == "repair_regression" and route.focus
+                    and set(route.focus) <= set(state["diagnosis"].get("unconfirmed_guards", ()))):
+                # Preserve the failed checks, but ask for independent evidence before
+                # spending the next revision on an invariant that never held.
+                route = Route("inspect_baseline_mismatch", route.focus)
             missing = ()
             if policy.retain_measured_candidate and parent is not None:
                 missing = tuple(i for i, (old, new) in enumerate(zip(previous, after, strict=True))
@@ -297,6 +304,10 @@ def repair(harness, state):
             focus["reflection_subgoal"]["instruction"] = (
                 "Inspect unresolved paths and measured failures. Do not change unrelated properties of "
                 "already replayed assets without a discriminating check. Abstain if no further edit is justified.")
+        if route.name == "inspect_baseline_mismatch":
+            focus["reflection_subgoal"]["instruction"] = (
+                "These model-proposed guards did not pass on the untouched project. Check the original "
+                "readings against the requested behavior. Do not edit to fit an ungrounded expectation.")
         if route.name == "persist_repair":
             focus["reflection_subgoal"]["instruction"] = (
                 "The workspace still has its initial gameplay files. Use the strongest measured cause to make "
@@ -333,7 +344,10 @@ def repair(harness, state):
         if deferred:
             harness.reflection_usage["deferred_reviews"] += 1
         elif reserve:
-            feedback = harness.stage("review", _role_context(state, focus), reserve, allow_incomplete=True)
+            context = _role_context(state, focus)
+            if guided and harness.repair_failures:
+                context["prior_tool_failures"] = list(harness.repair_failures)
+            feedback = harness.stage("review", context, reserve, allow_incomplete=True)
             state["review"] = feedback if feedback is not None else {"status": "stage_incomplete"}
             issues |= feedback is None or bool(feedback["revise"])
             if feedback and feedback["revise"] and route.name != "persist_repair":

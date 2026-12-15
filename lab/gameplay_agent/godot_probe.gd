@@ -288,11 +288,32 @@ func _survey_targets(nodes: Array[Node]) -> Dictionary:
 		"scene_clocks": scene_clocks}
 
 
+func _observable_properties(actor: Node) -> PackedStringArray:
+	var names := PackedStringArray()
+	var script: Script = actor.get_script()
+	if script == null:
+		return names
+	for field in script.get_script_property_list():
+		var key := str(field.name)
+		if key.begins_with("_") or key.length() > 48 or not key.is_valid_identifier():
+			continue
+		if field.type in [TYPE_BOOL, TYPE_INT, TYPE_FLOAT, TYPE_STRING, TYPE_VECTOR2, TYPE_VECTOR3]:
+			names.append(key)
+			if names.size() >= 16:
+				break
+	return names
+
+
 func _scene_context() -> Dictionary:
 	var landmarks := []
 	var signatures := {}
+	var properties := {}
 	var nodes := _scene_nodes(4096)
 	for node in nodes:
+		if properties.size() < 12:
+			var names := _observable_properties(node)
+			if not names.is_empty():
+				properties[str(current_scene.get_path_to(node))] = names
 		if (node == current_scene or node is CharacterBody2D or node is CharacterBody3D) and signatures.size() < 6:
 			var methods := _setup_signatures(node)
 			if not methods.is_empty():
@@ -304,7 +325,8 @@ func _scene_context() -> Dictionary:
 			continue
 		var point: Variant = node.get("global_position")
 		landmarks.append({"node": str(current_scene.get_path_to(node)), "class": node.get_class(), "world_position": _components(point)})
-	return {"scene_landmarks": landmarks, "setup_signatures": signatures, "survey_targets": _survey_targets(nodes)}
+	return {"scene_landmarks": landmarks, "setup_signatures": signatures, "scene_properties": properties,
+		"survey_targets": _survey_targets(nodes)}
 
 
 func _name_key(value: String) -> String:
@@ -461,7 +483,9 @@ func _read_property(node: Node, property_name: String) -> Dictionary:
 		value = node.call(StringName(getter))
 	else:
 		if not _has_name(node.get_property_list(), member):
-			return {"error": "Missing property: " + property_name}
+			var fields := _observable_properties(node)
+			var hint := "" if fields.is_empty() else " (script properties: " + ", ".join(fields) + ")"
+			return {"error": "Missing property: " + property_name + hint}
 		value = node.get(StringName(member))
 	if parts.size() == 2:
 		var axes: String = COMPONENTS.get(typeof(value), "")

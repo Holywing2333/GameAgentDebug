@@ -46,6 +46,10 @@ def _normalize_observe(step):
         if not all(isinstance(field, str) and field.count(":") == 1 for field in fields):
             raise ValueError("Use a separate observation step for each node path.")
         addresses = [field.split(":", 1) for field in fields]
+        # With every property explicitly addressed, "." is only the unused
+        # default. Keep rejecting competing non-root paths and mixed forms.
+        if step.get("node") == ".":
+            step = {key: value for key, value in step.items() if key != "node"}
         nodes = {node.removeprefix("./") for node, _ in addresses}
         if len(nodes) > 1:
             if "node" in step:

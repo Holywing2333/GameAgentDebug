@@ -417,7 +417,10 @@ class GodotTests(unittest.TestCase):
         multiple = {"observe": ["./door_a:is_open", "./door_b:is_open"]}
         self.assertEqual(json.loads(_spec({**trace, "steps": [multiple]})[1])["steps"],
                          [{"observe": ["door_a:is_open", "door_b:is_open"]}])
-        for step in ({"node": "door_a", **multiple},
+        defaulted = {"node": ".", **multiple}
+        self.assertEqual(_spec({**trace, "steps": [defaulted]}), _spec({**trace, "steps": [multiple]}))
+        self.assertEqual(defaulted["node"], ".")
+        for step in ({"node": "door_a", **multiple}, {"node": ".", "observe": ["ready", "actor:ready"]},
                      {"observe": "/root/door_c:is_open"}, {"observe": "../door_c:is_open"},
                      {"node": "door_a", "observe": "door_c:is_open"}, {"node": [], "observe": "door_c:is_open"}):
             with self.subTest(step=step), self.assertRaises(ValueError):
@@ -467,6 +470,11 @@ class GodotTests(unittest.TestCase):
         self.assertEqual(trace["steps"], [{"wait": 30}, {"observe": "ready"}])
         self.assertIsNone(calibrate_interaction(trace, context, "Jump and interact."))
         self.assertIsNone(calibrate_interaction(trace, context, "The approach fails."))
+        context = {**context, "scenes": [TRACE["scene"]]}
+        survey = calibrate_interaction(trace, context, "The approach fails.")
+        self.assertTrue(survey["sample_bodies"])
+        self.assertFalse(planned_interaction(survey))
+        self.assertIsNone(calibrate_interaction({**trace, "scene": "res://unknown.tscn"}, context, "No clue"))
         self.assertIsNone(calibrate_interaction({**trace, "project": "other"}, context, "Jump."))
         setup = {**trace, "steps": [{"call": "reset"}, *trace["steps"]]}
         self.assertIsNone(calibrate_interaction(setup, context, "Jump."))
@@ -734,6 +742,8 @@ class GodotTests(unittest.TestCase):
             runtime = json.loads(report[len(MARKER):])
             self.assertIn("ui_accept", runtime["input_actions"])
             self.assertIn("snapshot", runtime["scene_methods"]["."])
+            self.assertIn("is_open", runtime["scene_properties"]["door_c"])
+            self.assertNotIn("use", runtime["scene_properties"]["door_c"])
             snapshot = next(m for m in runtime["setup_signatures"]["."] if m["method"] == "snapshot")
             self.assertEqual(snapshot["arguments"], [{"name": "position", "type": "Vector3", "optional": False}])
             self.assertIn({"node": "Point2D", "class": "Marker2D", "world_position": [0, -10]},

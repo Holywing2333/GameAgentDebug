@@ -92,7 +92,7 @@ class Readback:
         fields = ("step", "physics_tick", "node", "property", "value", "distance", "hit_node")
         output = json.loads(self.output)
         context = {key: output[key] for key in ("input_actions", "scene_methods", "body_motion",
-                                               "scene_landmarks", "setup_signatures") if key in output}
+                                               "scene_landmarks", "setup_signatures", "scene_properties") if key in output}
         summary = {"observation_id": self.event, "tool": self.spec["tool"], **context, "samples": [
             {"sample": i, **{field: self.samples[i][field] for field in (*fields, "checkpoint", "observed")
                              if field in self.samples[i]}} for i in indices

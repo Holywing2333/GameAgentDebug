@@ -23,7 +23,8 @@ INPUT_EXAMPLE = (
     'Minimal input contract, replace placeholders with declared names and the relevant actor: '
     '{"steps":[{"input":["ACTION"],"frames":12},{"node":"ACTOR","observe":"PROPERTY"}]}. '
     'Put project, scene and allow_partial on args, outside steps. For multiple nodes use Node:property, '
-    'not Node.property. A setup call resets the input sequence. Send input after the last setup call.'
+    'omit the outer node for that form. Use scene_properties for exact script fields, scene_methods for calls. '
+    'A setup call resets the input sequence. Send input after the last setup call.'
 )
 
 
@@ -276,6 +277,10 @@ def calibrate_interaction(args, context, symptom):
     named_actions = [action for action in dict.fromkeys(context.get("declared_input_actions", ()))
                      if re.search(rf"(?<!\w){re.escape(action)}(?!\w)", symptom, re.IGNORECASE)]
     if len(named_actions) != 1:
+        # A selected scene is enough to inspect its live interface, never enough
+        # to guess an action. A calibration cannot be bound as a gameplay target.
+        if args["scene"] in context.get("scenes", ()):
+            return GodotReplay.discover_scene(context, [args["scene"]])
         return None
     read = next(step for step in steps if "observe" in step)
     return {**args, "steps": [{"wait": 2}, read, {"input": named_actions, "frames": 12}, read],
@@ -536,5 +541,10 @@ class GodotReplay:
                     if not args.get("sample_bodies") or not result.get("scene_landmarks"):
                         raise ValueError("Godot replay produced no observations." + (f" {first}" if first else ""))
                     result["discovery_only"] = True
-                return json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                encoded = json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                if len(encoded) > 20000 and "scene_properties" in result:
+                    # Optional discovery must not truncate the observation payload.
+                    result.pop("scene_properties")
+                    encoded = json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                return encoded
         raise ValueError("Godot exited without a replay result.")

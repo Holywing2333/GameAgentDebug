@@ -71,6 +71,47 @@ class TrajectoryTests(unittest.TestCase):
                 reads.append(i)
         self.assertEqual(len(set(reads)), 3)
 
+    def test_projection_pairs_inverse_link_deltas_from_actual_results(self):
+        a = ["switch", "out", "light", "on"]
+        b = ["switch", "out", "light", "off"]
+        c = ["switch", "other", "light", "off"]
+
+        def write(removed, added, graph="G", path="a.asset", **extra):
+            return dict(kind="tool_call", tool="bp_edit", args={"path": path, "patch": {}},
+                        ok=True, output=json.dumps(dict(graph=graph, removed=removed, added=added)), **extra)
+
+        events = [dict(kind="tool_start", tool="bp_edit", isolated=False),
+                  write([a], [b, c], parent=1),
+                  write([b, c], [a], graph="Other"),
+                  write([b, c], [a], path="b.asset"),
+                  write([b, c], [a], isolated=True),
+                  write([], []), write([c, b], [a]), write([a], [b, c]),
+                  dict(kind="reflection_decision", rolled_back=True, route="undo"),
+                  write([b, c], [a]), write([["truncated"]], []), write([a], [b, c])]
+        (self.root / "events.jsonl").write_text("\n".join(map(json.dumps, events)), encoding="utf-8")
+        data = project(self.root)
+        rows = {r["id"]: r for r in data["rows"]}
+        self.assertEqual(data["summary"]["reverse_edits"], 2)
+        self.assertEqual(rows[1]["reversed_by"], 7)
+        self.assertEqual((rows[7]["reverses"], rows[7]["reversed_by"]), (1, 8))
+        self.assertEqual(rows[8]["reverses"], 7)
+        self.assertEqual([item["id"] for item in data["summary"]["issues"]], [7, 8, 9])
+        self.assertIn("连线", rows[7]["issue"])
+
+    def test_text_pairs_respect_anchor_failures_and_branch_boundaries(self):
+        def edit(old, new, start=3, ok=True):
+            return dict(kind="tool_call", tool="edit", ok=ok, args=dict(
+                path="settings.txt", start=start, old=old, new=new))
+        events = [edit("a\r\n", "b"), edit("b", "a\n", start=4), edit("b", "a\n", ok=False),
+                  edit("b", "a\n"), edit("x", "y"), edit("a\n", "b"),
+                  dict(kind="reflection_decision", rolled_back=True, route="undo"), edit("b", "a\n")]
+        (self.root / "events.jsonl").write_text("\n".join(map(json.dumps, events)), encoding="utf-8")
+        data = project(self.root)
+        self.assertEqual(data["summary"]["reverse_edits"], 1)
+        self.assertEqual(data["rows"][3]["reverses"], 1)
+        self.assertIn("文本", data["rows"][3]["issue"])
+        self.assertEqual(data["summary"]["tools"], 7)
+
     def test_protected_native_slot_under_identical_calls(self):
         plugin = self.root / "engine.py"
         plugin.write_text('''from gameplay_agent.harness import Tool

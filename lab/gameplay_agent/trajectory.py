@@ -93,6 +93,8 @@ def _issue(event):
 def _investigate(row, reason):
     """Point to the relevant decision boundary, without claiming a root cause."""
     kind = row["kind"]
+    if "reverses" in row:
+        return "reflection.py · repair", "对照上次改动与中间的验证读数。相反操作可能是有意撤回，不能据此认定整个资产已还原。"
     if kind == "check_preflight":
         return "harness.py · _preflight_checks", "核对目标在原版是否失败、保留项是否成立，以及后续报告是否仍有对应检查。"
     if kind == "protocol_error" and row["stage"] == "reproduce":
@@ -137,6 +139,67 @@ def _link_repeated_reads(rows):
             row["same_read_as"] = prior["id"]
             prior.setdefault("same_reads", []).append(row["id"])
             count += 1
+    return count
+
+
+def _edit_delta(result):
+    """Observed text replacements or reported link changes, not whole-asset identity."""
+    args = result.get("args")
+    if not isinstance(args, dict) or not isinstance(args.get("path"), str) or not args["path"]:
+        return
+    path = args["path"].replace("\\", "/")
+    if result.get("tool") == "edit":
+        old, new, start = (args.get(k) for k in ("old", "new", "start"))
+        if (isinstance(old, str) and isinstance(new, str) and old and new
+                and (start is None or type(start) is int)):
+            return ("text", path, start), old.replace("\r\n", "\n"), new.replace("\r\n", "\n")
+    elif result.get("tool") == "bp_edit":
+        try:
+            changes = json.loads(result["output"])
+        except (KeyError, ValueError, TypeError, RecursionError):
+            return
+        if not isinstance(changes, dict) or not isinstance(changes.get("graph"), str) or not changes["graph"]:
+            return
+        sides = []
+        for name in ("removed", "added"):
+            links = changes.get(name)
+            if not isinstance(links, list) or not all(
+                    isinstance(edge, list) and len(edge) == 4 and all(isinstance(p, str) and p for p in edge)
+                    for edge in links):
+                return
+            sides.append(tuple(sorted(map(tuple, links))))
+        return ("graph", path, changes["graph"]), *sides
+
+
+def _link_reverse_edits(rows, flag):
+    """Pair consecutive inverse deltas on the same target within a retained branch."""
+    latest = {}
+    count = 0
+    for row in rows:
+        if row["kind"] == "reflection_decision" and row["data"].get("rolled_back"):
+            latest.clear()
+        if row["kind"] != "tool" or row["data"].get("isolated"):
+            continue
+        result = row.get("result", row["data"])
+        if result.get("ok") is not True or result.get("isolated"):
+            continue
+        delta = _edit_delta(result)
+        if not delta:
+            if result.get("tool") in ("create", "copy", "archive", "edit", "bp_edit"):
+                latest.clear()
+            continue
+        target, before, after = delta
+        if before == after:
+            continue
+        prior = latest.get(target)
+        if prior and prior[:2] == (after, before):
+            prev = prior[2]
+            row["reverses"] = prev["id"]
+            prev["reversed_by"] = row["id"]
+            action = "连线变更" if target[0] == "graph" else "文本替换"
+            flag(row, f"{action}与事件 {prev['id']} 方向相反")
+            count += 1
+        latest[target] = before, after, row
     return count
 
 
@@ -220,11 +283,13 @@ def project(run):
         rows[ident] = {"id": ident, "line": None, "kind": "run_error", "label": meta["status"],
                        "stage": "harness", "start": last, "end": last, "data": meta}
         flag(rows[ident], meta.get("error", "实验中断"))
+    reverse_edits = _link_reverse_edits(rows.values(), flag)
     issues.sort(key=lambda issue: issue["id"])
     return {"run": run.name, "meta": meta, "rows": list(rows.values()), "messages": messages, "seconds": last,
             "summary": {"calls": len(calls), "totals": totals, "known": known, "stages": stats,
                         "tools": sum(r["kind"] == "tool" for r in rows.values()),
                         "repeated_reads": _link_repeated_reads(rows.values()),
+                        "reverse_edits": reverse_edits,
                         "native": sum(bool(r.get("result", r["data"]).get("native_call")) for r in rows.values()
                                       if r["kind"] == "tool"),
                         "issues": issues}}

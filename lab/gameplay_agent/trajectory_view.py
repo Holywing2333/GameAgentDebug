@@ -106,6 +106,8 @@ function select(r,scroll){
   box.append(el("p",r.issue,"warn"),el("small","排查入口 · "+issue.inspect),el("p",issue.hint))
  }
  const links=el("div","","flex");
+ if(r.reverses!=null)links.append(btn("上次相反改动 · "+r.reverses,()=>jump(index.get(r.reverses))));
+ if(r.reversed_by!=null)links.append(btn("后续相反改动 · "+r.reversed_by,()=>jump(index.get(r.reversed_by))));
  if(r.same_read_as!=null)links.append(btn("同版本首次相同读数 · "+r.same_read_as,()=>jump(index.get(r.same_read_as))));
  for(const other of r.same_reads||[])links.append(btn("再次读取 · "+other,()=>jump(index.get(other))));
  for(let child of data.rows.filter(c=>c.parent===r.id))links.append(btn("↳ "+label(child),()=>jump(child)));
@@ -176,7 +178,7 @@ function render(){
  for(let [k,t] of [["input","输入"],["output","输出"]])metric(t+" Token",usage(k),"缺报 "+(s.calls-(s.known[k]||0))+" 次");
  metric("缓存命中 / 推理",usage("cached")+" / "+usage("reasoning"),"已报告子项");
  metric("工具调用",fmt(s.tools),"引擎 "+s.native+" / "+fmt(m.limits?.native_calls)+" · 相同读数 "+s.repeated_reads);
- metric("待检查事件",s.issues.length,"含回滚、未测和已恢复异常");
+ metric("待检查事件",s.issues.length,"含回滚、未测等 · 相反改动 "+s.reverse_edits);
  $("duration").textContent="0 — "+data.seconds.toFixed(2)+" s · 橙色为问题";
  $("tracks").replaceChildren();
  for(let [title,match] of [["模型",r=>r.kind==="model"],["工具",r=>r.kind==="tool"],["决策",r=>r.kind!=="model"&&r.kind!=="tool"&&(isCheck(r)||r.issue)]]){

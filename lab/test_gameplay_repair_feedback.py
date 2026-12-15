@@ -282,6 +282,24 @@ class BlueprintPreflightTests(unittest.TestCase):
         self.assertEqual(h.native_calls, 0)
         self.assertEqual(h.observation_id, 1)
 
+    def test_branch_review_runs_the_role_with_structured_diagnosis(self):
+        pin = self.nodes[0]["pins"][0]
+        pin["links"].append({"node": "Light", "pin": "enable"})
+        self.nodes[0]["pins"].append(dict(pin, name="released"))
+        modules = Modules()
+        self.bp.register(modules)
+        task = SimpleNamespace(engine="unreal", prompt="Check the lamp.", writable=lambda p: True,
+                               allowed_files=("Content/Actor.uasset",))
+        provider = SimpleNamespace(complete=lambda *a, **kw: Reply(
+            json.dumps(dict(report=dict(preserve="Keep the other input."))), "test", {}))
+        args = dict(path=task.allowed_files[0], graph="Logic", edge=self.link)
+        h = Harness(task, self.ws, provider, modules, Limits(), self.root, guided_repair=True)
+        h.diagnostic_observations.append(dict(tool="bp_graph", location=args))
+        plan = {"checks": [], "summary": "An output reaches the wrong lamp."}
+        h._review_branch(plan)
+        self.assertEqual(plan["branch_analysis"]["proposal"]["preserve"], "Keep the other input.")
+        self.assertEqual((h.calls, h.native_calls), (1, 0))
+
     def test_unchanged_edges_are_reported_together_before_editor_launch(self):
         pin = self.nodes[0]["pins"][0]
         pin["links"].append({"node":"Light", "pin":"enable"})
@@ -289,6 +307,32 @@ class BlueprintPreflightTests(unittest.TestCase):
         edges = [self.link, dict(self.link, from_pin="another")]
         with self.assertRaisesRegex(ValueError, "pressed.*another.*BOTH"):
             self.bp._prepare_edit(self.ws, self.args(remove_links=edges, add_links=edges))
+
+    def test_diverted_operation_keeps_other_inputs_and_continuation(self):
+        first = self.nodes[0]["pins"][0]
+        first["links"] = [dict(node="Light", pin="enable")]
+        self.nodes[0]["pins"].append(dict(first, name="release"))
+        self.nodes[1]["pins"].extend([
+            dict(first, name="then", links=[dict(node="Meter", pin="tick")]),
+            dict(name="color", direction="in", type={"type": "number"},
+                 links=[dict(node="Palette", pin="tint")])])
+        self.nodes.extend([
+            dict(id="Palette", pins=[dict(name="tint", direction="out", type={"type":"number"},
+                                          links=[dict(node="Light", pin="color")])]),
+            dict(id="Meter", pins=[dict(name="tick", direction="in", type={"type":"exec"}, links=[])])])
+        data = dict(from_node="Palette", from_pin="tint", to_node="Light", to_pin="color")
+        node = dict(id="New", function="/Script/Engine.Example:Activate")
+        edges = [dict(self.link, to_node="New", to_pin="execute")]
+        op = self.args(add_nodes=[node], remove_links=[self.link, data], add_links=edges)
+        _, message = self.bp.review_edit(self.ws, op)
+        self.assertIn("tint", message)
+        self.assertIn("Meter", message)
+        self.assertIn("color", self.bp.review_edit(self.ws, self.args(remove_links=[data]))[1])
+        edges.append(dict(from_node="New", from_pin="then", to_node="Meter", to_pin="tick"))
+        self.assertIsNone(self.bp.review_edit(self.ws, self.args(
+            add_nodes=[node], remove_links=[self.link], add_links=edges)))
+        edges.append(dict(data, from_node="New", from_pin="Output"))
+        self.assertIsNone(self.bp.review_edit(self.ws, op))
 
     def test_unwired_side_effect_is_warned_once_and_a_real_reroute_is_allowed(self):
         pin = self.nodes[0]["pins"][0]

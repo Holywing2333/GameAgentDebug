@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 from gameplay_agent.evidence_graph import EvidenceGraph
-from gameplay_agent.godot import GodotReplay, startup_readback, survey_on_read
+from gameplay_agent.godot import GodotReplay, startup_readback, survey_on_launch, survey_on_read
 from gameplay_agent.graph_sources import EXTRACTORS
 from gameplay_agent.role_handoff import collect
 from gameplay_agent.harness import Harness, Limits, Modules, Tool
@@ -72,6 +72,19 @@ func intensity() -> int:
         (self.root/"driver.gd").write_text(self.OWNER)
         (self.root/"season.gd").write_text(self.SOURCE)
         self.args = {"scene": "res://play.tscn", "sample_bodies": True}
+
+    def test_exposed_clock_is_not_an_isolated_scheduling_candidate(self):
+        _, info = transition_window.plan(self.ws, self.args, [self.PAIR])
+        task = SimpleNamespace(engine="other", writable=lambda name: False)
+        h = Harness(task, self.ws, None, Modules(), Limits(), self.root, guided_repair=True)
+        (self.root/"menu.gd").write_text("# season.age\nvar v = season.age_multiplier\n")
+        self.assertEqual(transition_window.external_uses(h, info)["status"], "none_found")
+        (self.root/"menu.gd").write_text("var elapsed = world.season.age\n")
+        evidence = transition_window.external_uses(h, info)
+        self.assertEqual(evidence["status"], "observed")
+        self.assertIn("menu.gd", evidence["lines"][0])
+        h.modules.disabled.add("search")
+        self.assertEqual(transition_window.external_uses(h, info)["status"], "unknown")
 
     def test_ignores_unbound_actions_and_distinct_phases(self):
         find = transition_window.coupled_timers
@@ -213,6 +226,29 @@ class ComponentTrials(unittest.TestCase):
         self.assertIsNone(component_trials._binding(data, RECEIVER.splitlines(), "season.configure(1,2,3)"))
         self.assertIsNone(component_trials._binding(data, RECEIVER.replace("pass","duration = 15").splitlines(),
                                                      SENDER.splitlines()[5].strip()))
+
+    def test_callers_and_public_rules_are_grounded_separately(self):
+        uses = component_trials._consumers(
+            "func sample():\n    return season.duration - elapsed\n    # season.speed\n    other.duration",
+            "season.configure(a, b)", ["duration", "speed"])
+        self.assertEqual(uses, [[2, "return season.duration - elapsed"]])
+        rules = [dict(line=7, excerpt="Wind lasts for a complete cycle after warming up.")]
+        replies = iter([{"test":True, "line":7}, {"test":True, "rule_id":"R1", "cited_rule":{}}])
+        self.h.stage = lambda *a, **kw: next(replies)
+        decision, used = component_trials._review(self.h, {}, rules, True, 2)
+        self.assertEqual((decision["cited_rule"], used), (rules[0], 2))
+        self.h.stage = lambda *a, **kw: {"test":True, "rule_id":"R2", "line":7}
+        decision, used = component_trials._review(self.h, {}, rules, True, 1)
+        self.assertFalse(decision["test"])
+        self.assertEqual(used, 1)
+        self.assertEqual(component_trials._review(self.h, {}, rules, True, 0)[1], 0)
+
+    def test_launch_survey_preserves_input_and_explicit_sampling_preferences(self):
+        args = dict(scene="res://play.tscn", steps=[{"input":["go"], "frames":4}, {"observe":"speed"}])
+        self.assertEqual(survey_on_launch(args), dict(args, sample_bodies=True))
+        self.assertNotIn("sample_bodies", args)
+        self.assertIsNone(survey_on_launch(dict(args, sample_bodies=False)))
+        self.assertIsNone(survey_on_read(args))
 
     def test_interval_bounds_reject_constant_and_unrelated_changes(self):
         old = dict(both_advanced_before_first_change=True,

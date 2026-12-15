@@ -103,9 +103,27 @@ def plan(workspace, args, matches):
                 steps.append({"node": node, "call": match["read"], "capture": [""]})
                 last = tick
             request = {"scene": args["scene"], "project": args.get("project", "."), "steps": steps}
-            return request, dict(match, node=node, script=path, scene=args["scene"])
+            return request, dict(match, node=node, script=path, scene=args["scene"],
+                                 counter_access=reference[1]+"."+match["counters"][1])
         except (IndexError, KeyError, OSError, TypeError, ValueError, AttributeError):
             continue
+
+
+def external_uses(harness, info):
+    """A clock exposed to another component is not a private preparation timer."""
+    access = info.get("counter_access")
+    if (not access or "search" in harness.modules.disabled or "search" in harness.modules.tools):
+        return {"status": "unknown"}
+    ok, result = harness.observe({"tool": "search", "args": {"query": access, "pattern": "*.gd", "limit": 8}})
+    uses = []
+    if ok:
+        for row in result.splitlines():
+            match = re.match(r"^([^:]+):(\d+): (.+)$", row)
+            if (match and match[1] != info["script"] and
+                    re.search(r"\b"+re.escape(access)+r"\b", match[3].split("#")[0])):
+                uses.append(row[:300])
+    status = "unknown" if not ok or "[Search byte" in result or "[Continue at" in result else "none_found"
+    return {"status": "observed" if uses else status, "lines": uses[:5], "observation_id": harness.observation_id}
 
 
 def summarize(data, output):

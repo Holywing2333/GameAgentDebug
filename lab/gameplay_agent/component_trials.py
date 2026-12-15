@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
 
+from . import paired_readers
 from .owner_trial import _assert_footprint
 from .public_context import mechanic_passages
 from .scene_trials import _requirements
@@ -125,6 +126,39 @@ def _matches(item, output):
     return {"matched_fields": [d["field"] for d in item["differences"]]}
 
 
+def _consumers(owner, call, fields):
+    """Include external readers of the component's saved state, not just its local methods."""
+    match = re.match(r"(?:self\.)?(\w+)\.\w+\(", call)
+    if not match:
+        return []
+    ref = re.compile(r"\b"+re.escape(match[1])+r"\.("+"|".join(map(re.escape, fields))+r")\b")
+    hits = []
+    for number, line in enumerate(owner.splitlines()[:4000], 1):
+        if not line.lstrip().startswith("#") and ref.search(line):
+            hits.append([number, line.strip()[:240]])
+            if len(hits) == 6:
+                break
+    return hits
+
+
+def _review(harness, context, passages, timing, slots):
+    """Keep rule references distinct from line numbers in source and stack traces."""
+    if slots < 1 or timing and not passages:
+        return {"test": False, "reason": "Insufficient budget or public evidence"}, 0
+    codes = {f"R{i+1}": p for i, p in enumerate(passages)}
+    decision = dict(context, public_rules={k:p["excerpt"] for k, p in codes.items()})
+    for turn in range(min(2, slots)):
+        answer = harness.stage("component_decision", decision, 1, allow_incomplete=True) or {}
+        if answer.get("test") is not True or not timing:
+            return answer, turn+1
+        key = answer.get("rule_id")
+        if isinstance(key, str) and key in codes:
+            return {**answer, "cited_rule": codes[key]}, turn+1
+        decision["correction"] = ("Choose a public_rules key from "+", ".join(codes)+
+                                  " for rule_id, or decline the experiment. Source line numbers are not rule IDs.")
+    return {"test": False, "reason": "No valid public rule reference", "last_reply": answer}, turn+1
+
+
 def _timing_effect(before, after):
     if not after or after["both_advanced_before_first_change"]:
         return
@@ -138,7 +172,7 @@ def _timing_effect(before, after):
         return {"prior_interval_bounds": old, "tested_interval_bounds": new, "samples": after["samples"]}
 
 
-def _trial(harness, item, edit, timing, digest):
+def _trial(harness, item, edit, timing, digest, *, reader_rule=None):
     path = item["script"]
     dest = harness.workspace.path(path, writing=True)
     with TemporaryDirectory(prefix="component-trial-") as temp:
@@ -149,11 +183,16 @@ def _trial(harness, item, edit, timing, digest):
         ok, message = harness.observe(change, writable=True, trial_workspace=branch)
         if not ok:
             return {"status": "rejected", "reason": message[:220]}
-        replay = harness.transition_request[0] if timing else harness.startup_request
+        if reader_rule is not None:
+            replay = harness.reader_request
+        else:
+            replay = harness.transition_request[0] if timing else harness.startup_request
         ok, output = harness.observe(replay, trial_workspace=branch, operation_timeout=harness.remaining()/3)
         if not ok:
             return {"status": "unconfirmed", "reason": output[:220]}
-        if timing:
+        if reader_rule is not None:
+            effect = paired_readers.restored(item, paired_readers.summarize(item, output), reader_rule)
+        elif timing:
             _, info, summarize = harness.transition_request
             effect = _timing_effect(timing, summarize(info, output))
         else:
@@ -177,12 +216,16 @@ def trial_components(harness, diagnosis, allowance):
             or "component_decision" not in harness.modules.roles or not harness.modules.roles["repair"].writable
             or any(t in harness.modules.disabled or t in harness.modules.tools for t in ("read", "edit"))):
         return []
-    scene = harness.startup_request["args"]["scene"]
+    scene = harness.startup_request["args"]["scene"] if harness.startup_request else None
     items = [e for e in diagnosis.get("startup_comparisons", [])
              if e["scene"] == scene and e["observation_id"] == harness.startup_origin]
     tasks = [(item, None) for item in items]
+    reader = diagnosis.get("reader_consistency")
+    if reader and harness.reader_request:
+        tasks.append((reader, None))
     window = diagnosis.get("transition_window")
-    if window and harness.transition_request:
+    if (window and harness.transition_request
+            and window.get("counter_uses", {}).get("status", "none_found") == "none_found"):
         tasks += [(item, window) for item in items
                   if item["script"] == window["script"] and item["node"] == window["node"]]
     document, rules = _requirements(harness)
@@ -193,8 +236,10 @@ def trial_components(harness, diagnosis, allowance):
                 (limit is not None and limit-harness.native_calls <= harness.verification_reserve()+1)):
             break
         path = item["script"]
+        consistency = item is reader
+        experiment = "shared_input" if consistency else "activation" if timing else "binding"
         report = {"path": path, "node": item["node"], "observation_id": item["observation_id"],
-                  "experiment": "activation" if timing else "binding", "status": "declined"}
+                  "experiment": experiment, "status": "declined"}
         try:
             if not path.endswith(".gd") or not harness.task.writable(path):
                 continue
@@ -202,15 +247,23 @@ def trial_components(harness, diagnosis, allowance):
             source = ws.path(path, writing=True)
             digest = hashlib.sha256(source.read_bytes()).digest()
             lines = ws._text(source).splitlines()
-            owner = ws._text(ws.path(item["caller"]))
-            call = owner.splitlines()[item["site"][0]-1].strip()
-            if call != item["site"][1]:
-                continue
-            edit = _schedule(item, lines, owner, call, timing) if timing else _binding(item, lines, call)
+            readers = []
+            if consistency:
+                current = paired_readers.paired_readers("\n".join(lines), {item["field"]: 0})
+                if not current or any(item.get(k) != v for k, v in current.items()):
+                    continue
+                edit = dict(path=path, start=item["line"], old=item["old"], new=item["new"])
+            else:
+                owner = ws._text(ws.path(item["caller"]))
+                call = owner.splitlines()[item["site"][0]-1].strip()
+                if call != item["site"][1]:
+                    continue
+                edit = _schedule(item, lines, owner, call, timing) if timing else _binding(item, lines, call)
+                readers = _consumers(owner, call, [row["field"] for row in item["differences"]])
             if not edit:
                 continue
             excerpts = mechanic_passages(rules, [Path(path).stem, item["node"].rsplit("/", 1)[-1]])
-            if timing and not excerpts:
+            if (timing or consistency) and not excerpts:
                 continue
             ok, excerpt = harness.observe({"tool":"read", "args":{"path": path, "start": max(1, edit["start"]-75),
                                                                   "limit": 125}})
@@ -218,15 +271,15 @@ def trial_components(harness, diagnosis, allowance):
                 continue
             context = dict(experiment=report["experiment"], component=item, proposed_edit=edit,
                            source=excerpt[:7500], source_observation=harness.observation_id,
-                           public_rule={**document, "passages": excerpts})
+                           caller_field_uses=readers, public_document=document)
             if timing:
                 context.update(timing=timing, first_two_interval_bounds_in_ticks=_windows(timing))
-            allowance -= 1
-            choice = harness.stage("component_decision", context, 1, allow_incomplete=True) or {}
+            choice, used = _review(harness, context, excerpts, bool(timing) or consistency, allowance)
+            allowance -= used
             report.update(decision=choice, proposed_edit=edit)
-            if choice.get("test") is True and (not timing or type(choice.get("line")) is int
-                    and any(x["line"] == choice["line"] for x in excerpts)):
-                report.update(_trial(harness, item, edit, timing, digest))
+            if choice.get("test") is True:
+                rule = choice["cited_rule"]["excerpt"] if consistency else None
+                report.update(_trial(harness, item, edit, timing, digest, reader_rule=rule))
         except (OSError, ValueError, KeyError, TypeError, IndexError, SyntaxError, RecursionError, OverflowError) as exc:
             report.update(status="rejected", reason=str(exc)[:180])
         harness.log("component_trial", **report)

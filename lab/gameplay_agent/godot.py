@@ -282,6 +282,17 @@ def survey_on_read(args):
     return {**args, "sample_bodies": True}
 
 
+def survey_on_launch(args):
+    """Changing from a component scene to its enclosing level needs a fresh context.
+
+    Keep every action and sample in place. Explicit sampling preferences win.
+    """
+    if (not isinstance(args, dict) or "sample_bodies" in args or not isinstance(args.get("scene"), str)
+            or not isinstance(args.get("steps"), list) or not args["steps"]):
+        return None
+    return {**args, "sample_bodies": True}
+
+
 def startup_readback(args, comparisons):
     """Read saved component state at scene start. Never replay setters or arbitrary methods."""
     fields = []
@@ -448,6 +459,53 @@ class GodotReplay:
         return [uri for uri in names if uri not in observed and cls._family(uri) in families][:6]
 
     @classmethod
+    def _shared_controller(cls, workspace, context, direct, references):
+        """Find one richer host of a shared root script in unnumbered campaigns.
+
+        Only use explicitly instantiated scenes. Require one unambiguous
+        controller and a strict superset of the seen component resources.
+        """
+        project = PurePosixPath(context.get("project", "."))
+        controllers = {}
+        for uri in context.get("scenes", ())[:32]:
+            if not uri.startswith("res://") or not uri.endswith(".tscn"):
+                continue
+            path = str(project / uri[6:])
+            try:
+                with workspace.path(path).open(encoding="utf-8-sig") as stream:
+                    lines = stream.read(128000).splitlines()
+            except (OSError, ValueError):
+                continue
+            links, instances, root, count = {}, set(), None, 0
+            for line in lines:
+                if line.startswith("[ext_resource "):
+                    attrs = dict(re.findall(r'(\w+)="([^"]+)"', line))
+                    if "id" in attrs and "path" in attrs:
+                        links[attrs["id"]] = (attrs.get("type"), attrs["path"])
+                elif line.startswith("[node "):
+                    count += 1
+                    link = re.search(r'\binstance=ExtResource\("([^"]+)"\)', line)
+                    if link and link[1] in links and links[link[1]][0] == "PackedScene":
+                        instances.add(links[link[1]][1])
+                elif count == 1 and (m := re.fullmatch(r'script\s*=\s*ExtResource\("([^"]+)"\)', line)):
+                    if m[1] in links and links[m[1]][0] == "Script":
+                        root = links[m[1]][1]
+            if root and instances:
+                controllers.setdefault(root, {})[uri] = instances
+        groups = []
+        for root, family in controllers.items():
+            if len(family) < 2:
+                continue
+            seen = set(family).intersection(direct)
+            baseline = set().union(*(family[uri] for uri in seen)) if seen else direct
+            if not seen and not baseline and str(project / root.removeprefix("res://")) not in references:
+                continue
+            options = [uri for uri, components in family.items() if baseline < components]
+            if options:
+                groups.append(max(options, key=lambda uri: len(family[uri])))
+        return groups if len(groups) == 1 else []
+
+    @classmethod
     def contrast_scope(cls, workspace, context, observed, references):
         """Choose related playable scenes before spending the three comparison slots.
 
@@ -466,7 +524,7 @@ class GodotReplay:
         families = {frozenset(group): (len(group & direct), len(group & reads))
                     for group in groups.values() if len(group) > 1}
         if not families:
-            return []
+            return cls._shared_controller(workspace, context, direct or reads, references)
         best = max(families.values())
         if best == (0, 0):
             # Only infer parents through an actual PackedScene instance, never
@@ -604,13 +662,19 @@ class GodotReplay:
                     result["discovery_only"] = True
                 actors = result.pop("_startup_state", None)
                 if actors and args.get("sample_bodies"):
-                    comparisons = godot_comparisons(workspace, project, actors)
+                    readers = []
+                    comparisons = godot_comparisons(workspace, project, actors, readers=readers)
                     if comparisons:
                         result["startup_comparisons"] = comparisons
+                    if readers:
+                        result["paired_readers"] = readers
                 encoded = json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
                 if len(encoded) > 20000 and "scene_properties" in result:
                     # Optional discovery must not truncate the observation payload.
                     result.pop("scene_properties")
+                    encoded = json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                if len(encoded) > 20000 and "paired_readers" in result:
+                    result.pop("paired_readers")
                     encoded = json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
                 if len(encoded) > 20000 and "startup_comparisons" in result:
                     result.pop("startup_comparisons")

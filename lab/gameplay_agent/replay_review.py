@@ -65,6 +65,11 @@ class InteractionReplay:
     transition_summary: Callable | None = None
     # Optional isolated checks of competing component hypotheses on visible files.
     trial_components: Callable | None = None
+    # Optional scene discovery during the first replay of a different scene.
+    survey_on_launch: Callable | None = None
+    # Independently measure a quantity and an associated current-state decision.
+    reader_probe: Callable | None = None
+    counter_uses: Callable | None = None
 
 
 @dataclass(frozen=True)

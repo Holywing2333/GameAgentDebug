@@ -132,7 +132,9 @@ class Harness:
         self.discovery_only = {}
         self.startup_request = None
         self.startup_origin = None
+        self.surveyed_scenes = set()
         self.transition_request = None
+        self.reader_request = None
         self.repair_failures = deque(maxlen=3)
         self.contrast_probes = {}
         self.scene_reservations = {}
@@ -429,6 +431,11 @@ class Harness:
                             "When a calibration started elsewhere in the scene, locate the reported interaction "
                             "and use a verified local setup or play the approach. For longer routes, sample the "
                             "important transitions as well as the final result.")
+        if name in ("repair", "review") and handoff.get("diagnosis", {}).get("reader_consistency"):
+            instruction += (" Compare reader_consistency with the cited public requirement. A retained shared_input "
+                            "trial changed the decision but preserved the scalar at every sampled tick. Respect "
+                            "explicit offsets or lookahead and retain a supported change unless contrary evidence "
+                            "or a regression is measured. The samples are not a player-facing check.")
         if name in ("repair", "review") and handoff.get("diagnosis", {}).get("startup_comparisons"):
             instruction += (" The initial scene has measured differences between configuration inputs and "
                             "component state. The paired call sites are hypotheses. Inspect each related receiver, "
@@ -446,7 +453,9 @@ class Harness:
                                 "not their exact times. Compare the first "
                                 "usable interval with later intervals and the public timing requirement. "
                                 "Determine whether the schedule starts at the request or at readiness. "
-                                "Check consumers and restart behavior before changing this relationship. "
+                                "Inspect counter_uses. An elapsed-time display or another consumer tied to the "
+                                "request would be broken by shifting the clock. A short first interval alone "
+                                "cannot justify a change. Require an explicit public origin and check restart behavior. "
                                 "Preserve the specified durations. Never infer player success from a setup call.")
             if handoff.get("component_trials"):
                 instruction += (" Examine component_trials first. A retained isolated experiment is already "
@@ -618,6 +627,13 @@ class Harness:
                 if combined is not None:
                     spec = {**spec, "args": combined}
                     calibration = True
+            survey = None
+            if (name in ("diagnose", "reproduce", "progression") and self.guided_repair and adapter
+                    and adapter.survey_on_launch and self.reflection_policy.independent_reproduction):
+                args = spec["args"]
+                survey = (spec["tool"], str(args.get("project", ".")), str(args.get("scene", "")))
+                if survey not in self.surveyed_scenes and (combined := adapter.survey_on_launch(deepcopy(args))):
+                    spec = {**spec, "args": combined}
             editor = self.modules.tools.get(spec["tool"])
             if permitted_write and self.guided_repair and spec["tool"] in editors and turns_left > report_turns+1:
                 warning = None
@@ -644,6 +660,15 @@ class Harness:
                         "Check the current state and intended behavior. If the reversal is deliberate, "
                         "repeat that exact edit explicitly. Otherwise preserve the saved change.")}
             ok, output = self.observe(spec, writable=permitted_write)
+            if survey and ok and spec["args"].get("sample_bodies"):
+                self.surveyed_scenes.add(survey)
+                if name == "progression":
+                    try:
+                        data = json.loads(output)
+                        if isinstance(data, dict) and (data.get("startup_comparisons") or data.get("paired_readers")):
+                            self.discovery_only[self.observation_id] = (spec, data)
+                    except ValueError:
+                        pass
             if writable and self.guided_repair and spec["tool"] in editors and not ok:
                 self.repair_failures.append({"observation_id": self.observation_id, "tool": spec["tool"],
                                              "path": str(spec["args"].get("path", ""))[:200],
@@ -674,7 +699,7 @@ class Harness:
                         except ValueError:
                             decoded = None
                         if isinstance(decoded, dict) and decoded.get("discovery_only") is True:
-                            if decoded.get("startup_comparisons"):
+                            if decoded.get("startup_comparisons") or decoded.get("paired_readers"):
                                 # Unavailable requested properties must never become bindable player samples.
                                 self.discovery_only[self.observation_id] = (spec, decoded)
                             feedback["replay_guidance"] = ("The engine returned scene discovery with unavailable readings. "
@@ -1382,11 +1407,20 @@ class Harness:
         for row in self.baseline_readbacks.values():
             if row.spec["args"].get("sample_bodies"):
                 surveys[row.event] = (row.spec, json.loads(row.output))
+        reader_attempted = False
         for event, (spec, payload) in sorted(surveys.items()):
             args = spec["args"]
             scene = args.get("scene")
             if not isinstance(scene, str) or not args.get("sample_bodies"):
                 continue
+            adapter = self.interactions.get(spec["tool"])
+            if (not reader_attempted and adapter and adapter.reader_probe and isinstance(payload, dict)
+                    and isinstance(payload.get("paired_readers"), list) and payload["paired_readers"]
+                    and self.reflection_policy.audit_progression and getattr(self.task, "progression", ())):
+                reader_attempted = True
+                measured = adapter.reader_probe(self, spec, payload["paired_readers"], event)
+                if measured:
+                    self.reader_request, plan["reader_consistency"] = measured
             if not isinstance(payload, dict) or not isinstance(payload.get("startup_comparisons"), list):
                 continue
             for pair in payload["startup_comparisons"][:6]:
@@ -1433,6 +1467,8 @@ class Harness:
                                            adapter.transition_summary)
                 sample = self._transition_sample("baseline")
                 if sample and sample.get("both_advanced_before_first_change"):
+                    if adapter.counter_uses:
+                        sample["counter_uses"] = adapter.counter_uses(self, info)
                     plan["transition_window"] = sample
                 else:
                     self.transition_request = None
@@ -1467,6 +1503,19 @@ class Harness:
             result = {**result, "transition_window": sample}
         return result
 
+    def _review_branch(self, plan):
+        """Hand off a diagnosis record, as for other roles, without copying its full trace."""
+        if (not role_handoff.graph_only(self.task, self.modules) or "branch_decision" not in self.modules.roles
+                or self.limits.calls - self.calls < 6 or self.remaining() <= 15):
+            return
+        context = role_handoff.branch_context(self, plan["checks"])
+        if not context:
+            return
+        brief = {"summary": plan.get("summary", "")}
+        review = self.stage("branch_decision", {**context, "diagnosis": brief}, 1, allow_incomplete=True)
+        plan["branch_analysis"] = {**context, "proposal": review}
+        self.log("branch_analysis", **plan["branch_analysis"])
+
     def execute(self):
         """Measure the initial candidate, repair it, then verify with the same checks."""
         constraints = {}
@@ -1487,6 +1536,7 @@ class Harness:
         plan.pop("unconfirmed_guards", None)
         plan.pop("startup_comparisons", None)
         plan.pop("transition_window", None)
+        plan.pop("reader_consistency", None)
         plan.pop("branch_analysis", None)
         if self.interactions:
             plan["checks"] = [spec for spec in plan["checks"] if spec["purpose"] == "regression"]
@@ -1510,13 +1560,7 @@ class Harness:
             plan["progression_audit"] = progression
         if self.guided_repair:
             self._startup_evidence(plan)
-            if (role_handoff.graph_only(self.task, self.modules) and "branch_decision" in self.modules.roles
-                    and self.limits.calls-self.calls >= 6 and self.remaining() > 15
-                    and (context := role_handoff.branch_context(self, plan["checks"]))):
-                review = self.stage("branch_decision", {**context, "diagnosis":plan.get("summary", "")},
-                                    1, allow_incomplete=True)
-                plan["branch_analysis"] = {**context, "proposal":review}
-                self.log("branch_analysis", **plan["branch_analysis"])
+            self._review_branch(plan)
         measured = self._localize(plan)
         state = {"diagnosis": plan, "localization": measured, "before": before}
         self.log("baseline", localization=measured, checks=before)

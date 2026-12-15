@@ -235,8 +235,6 @@ def execution_cuts(patch, current):
             edges.update((node["id"], pin, peer["node"], peer["pin"]) for peer in p["links"])
     fields = ("from_node", "from_pin", "to_node", "to_pin")
     removed = {tuple(link[k] for k in fields) for link in patch["remove_links"]} & edges
-    if not removed:
-        return {}
     added = {tuple(link[k] for k in fields) for link in patch["add_links"]}
     after = (edges - removed) | added
     # A connection to a data input does not preserve execution. Do not flag nodes
@@ -251,6 +249,33 @@ def execution_cuts(patch, current):
         result["no_remaining_execution_input"] = lost[:6]
     if detached:
         result["unused_branch_output"] = detached[:6]
+    # A connected operation can still be broken if its data pins silently
+    # revert to defaults. Account for replacements on the same destination.
+    data = set()
+    for node in graph["nodes"]:
+        for pin in node["pins"]:
+            if pin["direction"] == "in" and _kind(pin) not in (None, "", "exec"):
+                data.update((other["node"], other["pin"], node["id"], pin["name"])
+                            for other in pin["links"])
+    dropped = {tuple(link[k] for k in fields) for link in patch["remove_links"]} & data
+    connected = {e[2:] for e in (data - dropped) | added}
+    lost_data = sorted(e for e in dropped if e[2] in live and e[2:] not in connected)
+    if lost_data:
+        result["still_executed_without_input"] = lost_data[:6]
+    aliases = {n["id"] for n in patch["add_nodes"]}
+    # If ONE path is diverted into a new operation, a shared continuation
+    # may remain reachable only via the original side of the fork.
+    missing = []
+    for old in sorted(removed):
+        if old[0] not in branches or old[2] not in live:
+            continue
+        successors = [e[2:] for e in sorted(edges) if e[0] == old[2] and e in after]
+        diverted = {e[2] for e in added if e[:2] == old[:2] and e[2] in aliases}
+        for alias in sorted(diverted):
+            if successors and not any(e[0] == alias for e in added):
+                missing.append([alias, successors[:3]])
+    if missing:
+        result["new_path_stops_before_existing_continuation"] = missing[:4]
     return result
 
 

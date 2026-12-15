@@ -98,10 +98,11 @@ class Blueprint:
                          "through nodes with execution pins. Recheck the saved graph before a retry.")
         cuts = blueprint_plan.execution_cuts(patch, cached[1])
         if cuts:
-            return key, ("This proposal disconnects previously active execution pins: "
-                         + json.dumps(cuts, ensure_ascii=False)[:520]
-                         + ". Trace the unaffected path through all subsequent side effects. "
-                         "If a branch diverges, preserve the continuation still needed by other paths.")
+            return key, ("Check the proposed control flow and data links before saving. "
+                         + json.dumps(cuts, ensure_ascii=False)[:720]
+                         + ". For still_executed_without_input, omit the listed edge from remove_links "
+                         "unless its input should revert to the default. Keep the data consumed by the "
+                         "unchanged path. Check each redirected path reaches its required continuation.")
 
     @staticmethod
     def _connected(nodes, link):

@@ -70,8 +70,11 @@ def mechanic_passages(lines, identifiers):
             continue
         sequence = " " + " ".join(tokens) + " "
         exact = any(f" {phrase} " in sequence for phrase in phrases)
-        ranked.append((not exact, -len(overlap), number, line[:480]))
-    return [{"line": number, "excerpt": text} for _, _, number, text in sorted(ranked)[:3]]
+        # A table row dedicated to the mechanic outranks mentions in inventories.
+        head = line.lstrip().lstrip("|").split("|", 1)[0] if line.lstrip().startswith("|") else ""
+        named = bool(words.intersection(terms(head)))
+        ranked.append((not named, not exact, -len(overlap), number, line[:480]))
+    return [{"line": number, "excerpt": text} for *_, number, text in sorted(ranked)[:3]]
 
 
 def contract_excerpt(path: Path):

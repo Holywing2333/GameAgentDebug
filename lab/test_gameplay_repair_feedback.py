@@ -117,6 +117,17 @@ public void Publish() {
         self.h.observe({"tool": "read", "args": {"path": source.name, "start": 4}})
         self.assertNotIn("guard_dependencies", role_handoff.collect(self.graph, {}))
 
+    def test_source_target_must_describe_a_desired_postcondition(self):
+        symptom = dict(self.read, purpose="target", expect="active = false")
+        desired = dict(symptom, expect="active = true")
+        guard = dict(self.read, purpose="regression", expect="bool active")
+        self.assertIn("already passes", self.h._preflight_checks([symptom, guard])[0]["reason"])
+        self.assertFalse(self.h._preflight_checks([desired, guard]))
+        self.assertFalse(self.h._preflight_checks([symptom, desired, guard]))
+        self.assertFalse(self.h.observation_id)
+        self.assertEqual(self.file.read_text(), "bool active = false;\n")
+        self.assertEqual(symptom["expect"], "active = false")
+
     def test_guard_that_never_passed_does_not_define_the_next_edit(self):
         guard = dict(self.read, purpose="regression", expect="automatic movement")
         self.assertTrue(self.h._preflight_checks([guard]))

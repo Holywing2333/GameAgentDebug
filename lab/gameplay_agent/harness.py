@@ -322,16 +322,19 @@ class Harness:
                                              "the same field occurs in your diagnosis. Check the owner. "
                                              "Preserve an unaffected instance or behavior. Use a probe for "
                                              "a suspected cause. Retain this check if it is a true invariant.")
-                    if (self.guided_repair and spec["tool"] == "read" and spec["purpose"] == "regression"
-                            and isinstance(spec["expect"], str)):
+                    if (self.guided_repair and spec["tool"] == "read" and isinstance(spec["expect"], str)
+                            and self.workspace.path(spec["args"]["path"]).is_file()):
                         # Validate the literal with the same bounded reader as the frozen check.
                         # This predicate cannot supply an observation ID or establish a baseline.
                         output = self.workspace.run("read", spec["args"], writable=False)
                         row, = evidence.check([spec], lambda _: (True, output))
                         matches = row["matched"]
-                        self.log("source_guard_preflight", check_index=index, args=spec["args"],
-                                 matched=matches)
-                        if matches is not True:
+                        target = spec["purpose"] == "target"
+                        self.log("source_target_preflight" if target else "source_guard_preflight",
+                                 check_index=index, args=spec["args"], matched=matches)
+                        if target:
+                            target_matches[index] = matches
+                        elif matches is not True:
                             raise ValueError("This source regression is not confirmed on the untouched file. "
                                              "Use a literal substring of the returned lines, not a description "
                                              "or a suspected fault. Omit the check if it cannot be grounded.")
@@ -353,7 +356,7 @@ class Harness:
             # positive observations may actually be invariants to preserve.
             index = next(iter(target_matches))
             issues.append({"index": index, "tool": checks[index]["tool"],
-                           "reason": "Every proposed target already passes on the untouched asset. "
+                           "reason": "Every proposed target already passes on the untouched project. "
                                      "Provide a failing postcondition for the desired behavior. Keep genuine "
                                      "invariants as regressions. Do not turn the observed fault into a guard."})
         return issues

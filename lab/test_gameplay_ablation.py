@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from gameplay_ablation import ARMS, PLAN, schedule, summarize, verdict, effort
+from gameplay_ablation import ARMS, PLAN, GRAPH_PLAN, schedule, summarize, verdict, effort
 from gameplay_agent_results import digest
 
 
@@ -39,6 +39,45 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(PLAN["groups"]["C"]["native_calls"], 0)
         for name in ("native_calls", "model_calls"):
             self.assertEqual(PLAN["groups"]["A"][name], PLAN["groups"]["B"][name])
+
+    def test_graph_study_rotates_only_new_runs(self):
+        keep = GRAPH_PLAN["order"][:4]
+        plain = list(schedule(GRAPH_PLAN))
+        self.assertEqual(len(plain), 120)
+        self.assertTrue(all(1 <= s[4] <= 4 for s in plain))
+        slots = list(schedule(GRAPH_PLAN, keep))
+        self.assertEqual(len({(s[1], s[3], s[5]) for s in slots}), 120)
+        self.assertEqual([s[1] for s in slots[::20]], [f"Env{i}" for i in range(1, 7)])
+        self.assertEqual(sum(s[4] == 0 for s in slots), 20)
+        for _, env, _, r, pos, arm, _ in slots:
+            self.assertEqual(pos == 0, env in keep and arm == "C")
+        self.assertEqual(GRAPH_PLAN["groups"]["D"],
+                         dict(GRAPH_PLAN["groups"]["A"], mode="no_graph", evidence_graph=False))
+        for plan, retained in ((GRAPH_PLAN, ["Env7"]), (PLAN, keep)):
+            with self.assertRaises(ValueError):
+                list(schedule(plan, retained))
+
+    def test_four_arm_pairing_and_provenance(self):
+        keep = ["Env1"]
+        rows = [self.row(a, r, e, protocol=p, mode=m, position=i, retained=i == 0)
+                for p, e, _, r, i, a, m in schedule(GRAPH_PLAN, keep)]
+        out = summarize(rows, self.root, GRAPH_PLAN, keep)
+        self.assertEqual(out["macro_RSR_percent"], dict.fromkeys("ABCD", 0))
+        partial = summarize([row for row in rows if row["arm"] != "D"], self.root, GRAPH_PLAN, keep)
+        self.assertEqual(partial["environments"]["Env1"]["paired_rounds"], [])
+        self.assertIsNone(partial["macro_RSR_percent"]["A"])
+        d = next(row for row in rows if row["arm"] == "D")
+        for updates in (dict(position=0), dict(retained=True), dict(mode="gameplay"),
+                        dict(queries=1), dict(transfers=1)):
+            with self.assertRaises(ValueError):
+                summarize([dict(d, **updates)], self.root, GRAPH_PLAN, keep)
+        with self.assertRaises(ValueError):
+            summarize(rows, self.root, GRAPH_PLAN)
+        with self.assertRaises(ValueError):
+            summarize(rows, self.root)
+        for event in (dict(kind="role_evidence"), dict(kind="tool_call", tool="query_evidence", ok=True)):
+            with self.assertRaises(ValueError):
+                effort([dict(event, eid=1)], graph_disabled=True)
 
     def test_matched_blocks_and_no_fabricated_zeros(self):
         rows = [self.row(a, r, status="scored" if a == "A" else "model_failed")

@@ -4,7 +4,7 @@
 
 给出游戏工程和复现描述，GameAgentDebug 在工程副本里完成定位、修复与复核。它会比较修复前后的目标行为与邻近玩法，并交付候选工程、实际文件变更和可追溯的证据。适用于交互失效、状态异常、实例覆盖错误和事件接线错误等缺陷。
 
-[快速开始](#快速开始) · [使用指南](docs/project-guide.md) · [架构与流程](docs/gameplay-agent-architecture.md) · [三组对照方案](docs/three-arm-study.md)
+[快速开始](#快速开始) · [使用指南](docs/project-guide.md) · [架构与流程](docs/gameplay-agent-architecture.md) · [知识图谱消融](docs/four-arm-study.md)
 
 ## 快速开始
 
@@ -75,15 +75,15 @@ flowchart TB
 
 ## 如何比较修复效果
 
-同一故障工程分别交给完整多智能体、同工具单智能体和纯大模型接口。每组独立生成五次，以引擎外部评测器的完成判定计算修复成功率（RSR）。平均修复回合数（AE）和每回合平均执行步数（AS）仅用于分析两组智能体的开销。
+对同一故障工程比较四种配置。A 为完整多智能体，B 保留同一套工程工具，由单智能体连续处理各阶段，C 仅调用一次模型接口，D 在 A 的基础上关闭共享证据图。A 与 D 的配对结果用于观察图谱相关功能的影响。
 
-方案处于审阅阶段。以下命令只打印计划位置，无需密钥、模型或引擎。
+每个环境各组重复五次。以独立评价的修复成功率（RSR）为主要指标。另对 A、B、D 统计平均修复回合数（AE）和每回合平均执行步数（AS）。以下命令只输出排期，无需密钥或引擎。
 
 ~~~sh
-python -B lab/gameplay_ablation.py --plan
+python -B lab/gameplay_ablation.py --study four --plan
 ~~~
 
-[完整协议及统计口径](docs/three-arm-study.md) · [三组配置](lab/three_arm.json) · [重放与隔离试改流程图](docs/figures/trial-replay.svg)
+[四组方案及核验方法](docs/four-arm-study.md) · [四组配置](lab/four_arm.json) · [旧版三组方案](docs/three-arm-study.md) · [重放与隔离试改流程图](docs/figures/trial-replay.svg)
 
 ## 核心机制
 

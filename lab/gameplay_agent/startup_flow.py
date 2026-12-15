@@ -31,7 +31,10 @@ def differences(bindings, fields):
         expected = [v for _, v in pairs]
         if all(_number(v) for v in actual + expected) and not all(
                 math.isclose(x, y, rel_tol=1e-6, abs_tol=1e-6) for x, y in zip(actual, expected)):
-            out.append({"field": field, "measured": actual, "inputs": dict(pairs)})
+            row = {"field": field, "measured": actual, "inputs": dict(pairs)}
+            if len(pairs) > 1:
+                row["input_order"] = [key for key, _ in pairs]
+            out.append(row)
     return out
 
 

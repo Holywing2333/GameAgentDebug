@@ -12,8 +12,8 @@ from gameplay_agent.role_handoff import collect
 from gameplay_agent.harness import Harness, Limits, Modules, Tool
 from gameplay_agent.replay_review import InteractionReplay, Readback
 from gameplay_agent.startup_flow import differences, godot_comparisons, startup_comparisons
-from gameplay_agent import transition_window
-from gameplay_agent.workspace import Workspace
+from gameplay_agent import component_trials, transition_window
+from gameplay_agent.workspace import Workspace, WriteJournal
 
 SENDER = """extends Node
 @onready var season: Node = $Season
@@ -129,6 +129,103 @@ script = ExtResource("1")
         data = transition_window.summarize(info, replay.run(self.ws, request, 90))
         self.assertTrue(data["both_advanced_before_first_change"])
         self.assertEqual({r[-1] for r in data["samples"]}, {0, 1, 2})
+
+
+class ComponentTrials(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        game = root/"game"
+        game.mkdir()
+        (game/"driver.gd").write_text(SENDER)
+        self.receiver = game/"season.gd"
+        self.receiver.write_text(RECEIVER)
+        ws = Workspace(game)
+        self.values = {"speed":"(11, 2)", "duration":7}
+        self.seen = []
+
+        def replay(branch, args, timeout):
+            self.seen.append(branch.root)
+            self.assertIn("speed = Vector2i(e, u)", (branch.root/"season.gd").read_text())
+            self.assertIn("duration = seconds", (branch.root/"season.gd").read_text())
+            return json.dumps({"observations": [dict(step=0, physics_tick=0, node="Season", property=k, value=v)
+                                                for k, v in self.values.items()]})
+
+        m = Modules()
+        m.tools["simulate"] = Tool("sim", False, replay, native=True,
+                                  interaction=InteractionReplay(lambda x:False, lambda *a:(), startup_readback=startup_readback))
+        m.replay_tools.add("simulate")
+        h = Harness(SimpleNamespace(engine="other", writable=lambda name: name == "season.gd"),
+                    ws, None, m, Limits(native_calls=5), root, guided_repair=True, reflection_policy="interaction-review")
+        comparison = godot_comparisons(ws, game, snapshot())
+        h.discovery_only[12] = ({"tool":"simulate", "args":{"scene":"res://wind.tscn", "sample_bodies":True}},
+                                {"startup_comparisons": comparison})
+        self.plan = {}
+        h._startup_evidence(self.plan)
+        (root/"journal").mkdir()
+        h.write_journal = WriteJournal(ws, root/"journal")
+        h.stage = lambda *a, **kw: {"test": True, "reason":"Restore the wind input."}
+        self.h = h
+
+    def test_retain_only_matching_measurements_and_revert_all_writes(self):
+        self.values["duration"] = -5
+        trial, = component_trials.trial_components(self.h, self.plan, 1)
+        self.assertEqual(trial["status"], "unconfirmed")
+        self.assertEqual(self.receiver.read_text(), RECEIVER)
+        self.assertFalse(self.h.write_journal.changed_paths)
+        self.values["duration"] = 7
+        trial, = component_trials.trial_components(self.h, self.plan, 1)
+        self.assertEqual(trial["status"], "retained")
+        self.assertTrue(all(path != self.h.workspace.root for path in self.seen))
+        self.assertEqual(self.h.native_calls, 2)
+        self.assertIn("speed = Vector2i(e, u)", self.receiver.read_text())
+        self.assertEqual(self.h.write_journal.changed_paths, ["season.gd"])
+        self.h.write_journal.restore()
+        self.assertEqual(self.receiver.read_text(), RECEIVER)
+
+    def test_approval_scope_and_reserve(self):
+        self.h.stage = lambda *a, **kw: {"test": "true"}
+        trial, = component_trials.trial_components(self.h, self.plan, 1)
+        self.assertEqual(trial["status"], "declined")
+        self.h.stage = lambda *a, **kw: {"test": True}
+        self.h.limits.native_calls = 1
+        self.assertEqual(component_trials.trial_components(self.h, self.plan, 1), [])
+        self.h.limits.native_calls = 4
+        self.h.startup_origin = 88
+        self.assertEqual(component_trials.trial_components(self.h, self.plan, 1), [])
+        self.h.startup_origin = 12
+        self.h.modules.disabled.add("edit")
+        self.assertEqual(component_trials.trial_components(self.h, self.plan, 1), [])
+        self.assertFalse(self.seen)
+        self.h.modules.disabled.clear()
+        ok, _ = self.h.observe({"tool":"edit", "args":{"path":"season.gd", "old":"pass", "new":"pass # change"}},
+                               writable=True, trial_workspace=self.h.workspace)
+        self.assertFalse(ok)
+        self.assertEqual(self.receiver.read_text(), RECEIVER)
+
+    def test_vector_component_order_is_independent_of_json_key_order(self):
+        data = self.plan["startup_comparisons"][0]
+        first = data["differences"][0]
+        first["inputs"] = dict(reversed(first["inputs"].items()))
+        op = component_trials._binding(data, RECEIVER.splitlines(), SENDER.splitlines()[5].strip())
+        self.assertIn("speed = Vector2i(e, u)", op["new"])
+        self.assertIsNone(component_trials._binding(data, RECEIVER.splitlines(), "season.configure(1,2,3)"))
+        self.assertIsNone(component_trials._binding(data, RECEIVER.replace("pass","duration = 15").splitlines(),
+                                                     SENDER.splitlines()[5].strip()))
+
+    def test_interval_bounds_reject_constant_and_unrelated_changes(self):
+        old = dict(both_advanced_before_first_change=True,
+                   samples=[[x, None, None, v] for x, v in enumerate([0,0,1,2,2,2,2,2,1])])
+        new = dict(both_advanced_before_first_change=False,
+                   samples=[[x, None, None, v] for x, v in enumerate([0,0,1,1,1,2,2,2,1])])
+        self.assertIsNotNone(component_trials._timing_effect(old, new))
+        self.assertIsNone(component_trials._timing_effect(old, old))
+        self.assertIsNone(component_trials._timing_effect(old, dict(new, samples=new["samples"][:3])))
+        original = dict(old, action="brighten", read="intensity", counters=["blend", "age"])
+        edit = component_trials._schedule(TransitionTests.PAIR, TransitionTests.SOURCE.splitlines(),
+                                          TransitionTests.OWNER, "season.configure()", original)
+        self.assertIn("else:\n        age += dt", edit["new"])
 
 
 class StartupTests(unittest.TestCase):

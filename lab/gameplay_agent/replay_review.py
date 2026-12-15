@@ -63,6 +63,8 @@ class InteractionReplay:
     # A separate diagnostic for isolated activation. Never used as an input check.
     transition_plan: Callable | None = None
     transition_summary: Callable | None = None
+    # Optional isolated checks of competing component hypotheses on visible files.
+    trial_components: Callable | None = None
 
 
 @dataclass(frozen=True)

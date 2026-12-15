@@ -68,7 +68,8 @@ def _issue(event):
         return "拟议修改将撤销上一笔写入，已暂停该次写入"
     if kind == "check_preflight" and event.get("issues"):
         return "验收条件需要复核 · " + str(event["issues"][0].get("reason", ""))
-    if kind == "scene_trial" and event.get("status") in ("rejected", "deferred", "inconclusive", "unconfirmed"):
+    if kind in ("scene_trial", "component_trial") and event.get("status") in (
+            "rejected", "deferred", "inconclusive", "unconfirmed"):
         return event.get("reason") or event["status"]
     if kind == "model_reply" and event.get("finish_reason") in ("length", "max_output_tokens"):
         return "输出达到上限"

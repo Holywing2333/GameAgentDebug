@@ -143,6 +143,7 @@ def assemble(args, run):
                                         interaction_samples, planned_interaction, startup_readback, survey_on_read)
         from gameplay_agent.scene_contrast import contrast_scenes
         from gameplay_agent import transition_window
+        from gameplay_agent.component_trials import trial_components
         from gameplay_agent.scene_trials import trial_contrasts, trial_slots
         replay = GodotReplay(args.godot_image, binary=args.godot_bin)
         modules.tools["godot_replay"] = Tool(
@@ -154,6 +155,7 @@ def assemble(args, run):
                                           startup_readback=startup_readback,
                                           transition_plan=transition_window.plan,
                                           transition_summary=transition_window.summarize,
+                                          trial_components=trial_components,
                                           related_scenes=replay.related_scenes, discover_scene=replay.discover_scene,
                                           contrast_scope=replay.contrast_scope,
                                           trial_slots=trial_slots,

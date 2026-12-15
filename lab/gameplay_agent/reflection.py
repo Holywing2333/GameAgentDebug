@@ -126,7 +126,7 @@ def _handoff(route, after, paths, restored, candidate_revision):
 def _live_trials(state, journal):
     """Never credit a later edit with an observation from different bytes."""
     live = set()
-    for trial in state.get("scene_trials", []):
+    for trial in state.get("scene_trials", []) + state.get("component_trials", []):
         if trial["status"] != "retained" or not trial.get("tested_sha256"):
             continue
         path = trial["path"]
@@ -156,18 +156,27 @@ def _trial_candidate(audit, state, journal, *, can_continue=False):
     # A missing decision elsewhere should not invalidate two observed assets.
     leads = [lead["path"] for group in audit.get("scene_contrasts", {}).values()
              for lead in group.get("leads", [])]
-    if len(leads) < 2 or len(set(leads)) != len(leads) or not journal.can_restore:
+    if not journal.can_restore:
+        return None
+    components = state.get("component_trials", [])
+    if components:
+        # Keep the measured revision available before the next general repair.
+        # Earlier edits to the same script may have been superseded already.
+        leads.extend(row["script"] for row in state["diagnosis"].get("startup_comparisons", []))
+        leads = sorted(set(leads))
+    if len(leads) < 2 or len(set(leads)) != len(leads):
         return None
     live = _live_trials(state, journal)
     if not live or not live.issubset(leads) or live != set(journal.changed_paths):
         return None
-    pending = bool(set(leads) - live) or any(row["matched"] is False for row in state["before"])
+    pending = (bool(set(leads) - live) or any(row["matched"] is False for row in state["before"])
+               or any(row["status"] in {"declined", "rejected", "unconfirmed"} for row in components))
     if pending and not can_continue:
         return None
     return {"summary": "Saved the independently replayed edits together for checks and review.",
             "changed_paths": sorted(live), "pending_repair": pending,
             "unresolved_paths": sorted(set(leads) - live),
-            "observed_results": [str(row["local_effect"]) for row in state["scene_trials"]
+            "observed_results": [str(row["local_effect"]) for row in state.get("scene_trials", []) + components
                                  if row["status"] == "retained"],
             "outstanding_limitations": ["Local effects do not establish end-to-end progression."]}
 
@@ -191,7 +200,8 @@ def repair(harness, state):
         allowance, reserve = _attempt_budget(harness, revision)
         guard_available = ("verify_owner_edit" in harness.modules.tools
                            and "verify_owner_edit" not in harness.modules.disabled)
-        protect = policy.restore_passing and (guard_available or bool(previous_guards) or bool(supported)
+        setup = getattr(harness, "startup_request", None) if guided and policy.audit_progression else None
+        protect = policy.restore_passing and (guard_available or setup is not None or bool(previous_guards) or bool(supported)
                                              or any(row["matched"] is True for row in previous))
         graph = harness.graph
         checkpoint = graph.checkpoint() if graph is not None else None
@@ -211,6 +221,13 @@ def repair(harness, state):
                             trials = adapter.trial_contrasts(harness, contrast, slots)
                             if trials:
                                 state.setdefault("scene_trials", []).extend(trials)
+                    if setup:
+                        adapter = harness.interactions.get(setup["tool"])
+                        slots = allowance - (harness.calls - initial_call) - 2
+                        if adapter and adapter.trial_components and slots > 0:
+                            trials = adapter.trial_components(harness, state["diagnosis"], slots)
+                            if trials:
+                                state["component_trials"] = trials
                 remaining = allowance - (harness.calls - initial_call)
                 batch = (_trial_candidate(audit, state, journal, can_continue=_can_revise(harness, revision))
                          if revision == 0 and policy.protect_local_trials and harness.review else None)
@@ -269,9 +286,10 @@ def repair(harness, state):
                     rejected_evidence = graph.focus(route.focus, historical=True)
                 journal.restore()
                 if revision == 0:
-                    for trial in state.get("scene_trials", []):
-                        if trial["status"] == "retained":
-                            trial["status"] = "rolled_back"
+                    for key in ("scene_trials", "component_trials"):
+                        for trial in state.get(key, []):
+                            if trial["status"] == "retained":
+                                trial["status"] = "rolled_back"
                 if checkpoint is not None:
                     graph.restore(checkpoint)
                 harness.guards = previous_guards

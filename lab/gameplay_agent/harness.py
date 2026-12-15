@@ -131,6 +131,7 @@ class Harness:
         self.baseline_readbacks = {}
         self.discovery_only = {}
         self.startup_request = None
+        self.startup_origin = None
         self.transition_request = None
         self.repair_failures = deque(maxlen=3)
         self.contrast_probes = {}
@@ -215,9 +216,13 @@ class Harness:
                 raise ValueError("Tool disabled for this experiment")
             extra = self.modules.tools.get(name)
             writing = extra.writable if extra else name in WORKSPACE_WRITES
-            if trial_workspace is not None and (extra is None or extra.contextual
-                                                 or (writing and not extra.single_destination)):
-                raise ValueError("An isolated trial requires a replay or a single-destination editor")
+            if trial_workspace is not None:
+                if (extra is None and name != "edit") or (extra and (
+                        extra.contextual or (writing and not extra.single_destination))):
+                    raise ValueError("An isolated trial requires a replay or a single-destination editor")
+                if writing and (trial_workspace.root.is_relative_to(self.workspace.root)
+                                or self.workspace.root.is_relative_to(trial_workspace.root)):
+                    raise ValueError("The isolated editor requires a separate project copy")
             if writing and (not writable or not self.task.writable(args.get("path", ""))):
                 raise ValueError("Write outside role or task permission")
             native = bool(extra and extra.native and (
@@ -247,7 +252,7 @@ class Harness:
                         timeout = min(timeout, operation_timeout)
                     output = extra.handler(context, deepcopy(args), timeout)
                 else:
-                    output = self.workspace.run(name, args, writable=writable)
+                    output = (trial_workspace or self.workspace).run(name, args, writable=writable)
             ok = True
         except (ValueError, TypeError, KeyError, OSError) as exc:
             ok, output = False, str(exc)
@@ -439,6 +444,10 @@ class Harness:
                                 "Determine whether the schedule starts at the request or at readiness. "
                                 "Check consumers and restart behavior before changing this relationship. "
                                 "Preserve the specified durations. Never infer player success from a setup call.")
+            if handoff.get("component_trials"):
+                instruction += (" Examine component_trials first. A retained isolated experiment is already "
+                                "saved. Check the live source before further edits. Address any remaining "
+                                "prerequisite separately. Do not bypass an activation condition to simulate success.")
         if name in ("repair", "review") and self.guided_repair and handoff.get("diagnosis", {}).get("unconfirmed_guards"):
             instruction += (" The zero-based unconfirmed_guards already failed or lacked readings before any edit. "
                             "Do not change the project solely to satisfy a guessed source excerpt. "
@@ -606,15 +615,21 @@ class Harness:
                     spec = {**spec, "args": combined}
                     calibration = True
             editor = self.modules.tools.get(spec["tool"])
-            if (permitted_write and self.guided_repair and spec["tool"] in editors
-                    and editor and editor.review_edit and turns_left > report_turns+1):
-                warning = editor.review_edit(self.workspace, deepcopy(spec["args"]))
+            if permitted_write and self.guided_repair and spec["tool"] in editors and turns_left > report_turns+1:
+                warning = None
+                if editor and editor.review_edit:
+                    warning = editor.review_edit(self.workspace, deepcopy(spec["args"]))
+                elif editor is None and spec["tool"] == "edit" and graph_queries:
+                    # A single dialogue has no role handoff. It may still use
+                    # the same graph evidence and newly collected reads.
+                    latest = role_handoff.collect(self.graph, {})
+                    warning = role_handoff.unchanged_guard(latest, spec["args"])
                 if warning and warning[0] not in reviewed:
                     key, reason = warning
                     reviewed.add(key)
                     self.log("edit_warning", tool=spec["tool"], reason=reason)
                     return {"ok": False, "output": "Not applied. " + reason +
-                            " Revise the proposal or repeat it unchanged if the disconnection is intentional."}
+                            " Revise the proposal or repeat it unchanged if this behavior is intentional."}
             guard_write = edit_guard and permitted_write and spec["tool"] in editors
             if guard_write:
                 prior = edit_guard.check(spec)
@@ -697,7 +712,7 @@ class Harness:
             while sum(len(m["content"]) for m in history) > 48000 and len(history) >= 2:
                 del history[:2]
             messages = prefix + history
-            if name in ("scene_decision", "interaction_objective") and history:
+            if name in ("scene_decision", "interaction_objective", "component_decision") and history:
                 # In a shared dialogue the preceding decision can otherwise
                 # appear more recent than the new instance and its valid IDs.
                 messages = [prefix[0], {"role": "user", "content": encode({
@@ -809,6 +824,7 @@ class Harness:
                             sampled_structure = True
                         issues = self._preflight_checks(report["checks"], report.get("summary", ""))
                         if graph_assignment:
+                            issues.extend(role_handoff.linked_guards(report["checks"]))
                             for index, check in enumerate(report["checks"]):
                                 if check["tool"] in {"search", "read", "inspect"}:
                                     issues.append({"index": index, "tool": check["tool"],
@@ -1387,6 +1403,7 @@ class Harness:
             args = adapter.startup_readback(original["args"], [m for m in matches if m["observation_id"] == selected])
             if args:
                 self.startup_request = {"tool": original["tool"], "args": args}
+                self.startup_origin = selected
         if self.graph is not None and "read" not in self.modules.disabled:
             reads = {}
             for pair in matches:

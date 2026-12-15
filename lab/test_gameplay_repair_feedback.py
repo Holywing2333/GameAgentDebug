@@ -109,6 +109,14 @@ public void Publish() {
         flow, = packet["guard_dependencies"]
         self.assertEqual((flow["condition_field"], flow["returned_field"]), ("seen", "reading"))
         self.assertEqual((flow["reader"], flow["other_writer"]), ("Value", "Publish"))
+        old = source.read_text().split("public void")[0]
+        edit = dict(path=source.name, old=old, new=old.replace("reading =", "seen = generation;\n        reading ="))
+        _, note = role_handoff.unchanged_guard(packet, edit)
+        self.assertIn("Publish", note)
+        self.assertIn("reading", note)
+        self.assertIsNone(role_handoff.unchanged_guard(packet, dict(edit, path="other.cs")))
+        self.assertIsNone(role_handoff.unchanged_guard(packet, dict(edit, new=old.replace("return reading;", "return Compute();"))))
+        self.assertIsNone(role_handoff.unchanged_guard({}, edit))
         self.assertIn(self.h.observation_id, role_handoff.provenance(packet)["observation_ids"])
         self.assertLessEqual(role_handoff.provenance(packet)["chars"], role_handoff.MAX_CHARS)
         self.graph.invalidate(source.name)
@@ -127,6 +135,27 @@ public void Publish() {
         self.assertFalse(self.h.observation_id)
         self.assertEqual(self.file.read_text(), "bool active = false;\n")
         self.assertEqual(symptom["expect"], "active = false")
+
+    def test_guard_alert_reads_the_live_graph_and_allows_confirmation(self):
+        body = ("func total():\n    if revision != previous:\n        value = compute()\n    return value\n")
+        src = self.game/"meter.gd"
+        original = body + "func receive():\n    previous = revision\n"
+        action = {"tool":"edit", "args":{"path":src.name, "old":body,
+                  "new":body.replace("value = compute()", "previous = revision\n        value = compute()")}}
+        for graph, single, count in [(True, False, 2), (True, True, 2), (False, False, 1)]:
+            src.write_text(original)
+            m = Modules()
+            if graph:
+                m.graph = EvidenceGraph(EXTRACTORS)
+            task = SimpleNamespace(engine="custom", writable=lambda p: True, prompt="Refresh the total.")
+            actions = iter([action]*count + [{"report":{"summary":"saved"}}])
+            provider = SimpleNamespace(complete=lambda *a, **kw: Reply(json.dumps(next(actions)), "test", {}))
+            h = Harness(task, self.ws, provider, m, Limits(), self.root, guided_repair=True, single=single)
+            h.observe({"tool":"read", "args":{"path":src.name}})
+            h.stage("repair", {}, 4, allow_incomplete=True)
+            self.assertIn("previous = revision\n        value", src.read_text())
+            self.assertEqual(h.calls, count+1)
+            self.assertEqual(h.observation_id, 2)
 
     def test_guard_that_never_passed_does_not_define_the_next_edit(self):
         guard = dict(self.read, purpose="regression", expect="automatic movement")
@@ -219,6 +248,19 @@ class BlueprintPreflightTests(unittest.TestCase):
         self.assertTrue(self.bp._edit_requires_engine(self.ws, args))
         with self.assertRaisesRegex(ValueError, "alias"):
             self.bp._prepare_edit(self.ws, self.args(add_nodes=[node, node]))
+
+    def test_shared_destination_guards_request_review_without_changing_checks(self):
+        args = {"path":"audio.uasset", "graph":"Fade", "edge":dict(self.link)}
+        target = dict(tool="bp_graph", purpose="target", args=args, select="/connected", expect=False)
+        related = dict(args, edge=dict(self.link, to_pin="disable"))
+        guard = dict(target, purpose="regression", args=related, expect=True)
+        warning, = role_handoff.linked_guards([target, guard])
+        self.assertEqual(warning["index"], 1)
+        self.assertIn("disable", warning["reason"])
+        self.assertTrue(guard["expect"])
+        for other in (dict(related, graph="Another"), dict(related, path="music.uasset"),
+                      dict(related, edge=dict(self.link, to_node="Other", to_pin="gain")), args):
+            self.assertFalse(list(role_handoff.linked_guards([target, dict(guard, args=other)])))
 
     def test_unwired_side_effect_is_warned_once_and_a_real_reroute_is_allowed(self):
         pin = self.nodes[0]["pins"][0]

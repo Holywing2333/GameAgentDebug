@@ -41,7 +41,10 @@ def graph_assignment(stage):
                 "Follow next_offset until both ends of each relevant connection are visible. "
                 "Hand off observed source and destination pins for each affected edge. "
                 "Use separate desired edge checks with select /connected and boolean expect for each "
-                "changed branch. A regression must already pass on the original graph.")
+                "changed branch. For a reversible or repeated interaction, check both directions including "
+                "a transition that starts partway through another one. A regression must already pass on "
+                "the original graph and represent behavior that should remain unchanged. Prefer a separate "
+                "unaffected connection over the complementary input of the operation under investigation.")
     if stage == "repair":
         return (" Reconcile the handoff with the actual graph. Follow each affected branch through "
                 "its state updates. Correct the complete set of related connections in one bp_edit "
@@ -61,6 +64,34 @@ def graph_assignment(stage):
         return (" Check both the initial state and subsequent transitions against saved connections. "
                 "Look for a branch left unchanged or swapped destinations. Pin presence alone is insufficient.")
     return ""
+
+
+def linked_guards(checks):
+    """Identify checks that would lock a second input of a suspected operation."""
+    by_dest = defaultdict(set)
+    candidates = []
+    for index, check in enumerate(checks):
+        if check["tool"] != "bp_graph" or check.get("select") != "/connected":
+            continue
+        args = check["args"]
+        edge = args.get("edge")
+        if not isinstance(edge, dict):
+            continue
+        key = (args.get("path"), args.get("graph"), edge.get("to_node"))
+        pin = edge.get("to_pin")
+        if not all(isinstance(k, str) and k for k in (*key, pin)):
+            continue
+        if check["purpose"] == "target":
+            by_dest[key].add(pin)
+        elif check["purpose"] == "regression" and check.get("expect") is True:
+            candidates.append((index, key, pin))
+    for index, key, pin in candidates:
+        if by_dest[key] - {pin}:
+            yield {"index": index, "tool": "bp_graph", "reason":
+                   f"The proposed regression freezes input {pin} of {key[2]}. Another input on the same "
+                   "operation is a repair target. Trace both paths under the public behavior, including "
+                   "changes in direction. If both are affected, specify both desired postconditions and "
+                   "protect an unaffected edge. Retain the original guard if it is a true invariant."}
 
 
 def _encode(item):
@@ -196,6 +227,52 @@ def _guard_dependencies(sources, focus):
                     break
                 block.append(at)
     return candidates
+
+
+def unchanged_guard(packet, args):
+    """Warn when editing only the guarded calculation leaves a witnessed bypass intact."""
+    if not packet.get("guard_dependencies") or not isinstance(args, dict):
+        return
+    old, new = args.get("old"), args.get("new")
+    if not isinstance(old, str) or not isinstance(new, str) or old == new:
+        return
+
+    def split(text, guard):
+        lines = text.splitlines()
+        found = [i for i, s in enumerate(lines) if s.strip() == guard]
+        if len(found) != 1:
+            return
+        at, = found
+        indent = len(lines[at].expandtabs()) - len(lines[at].lstrip())
+        body = []
+        end = at + 1
+        for i, line in enumerate(lines[at+1:], at+1):
+            if not line.strip():
+                continue
+            if len(line.expandtabs())-len(line.lstrip()) <= indent or not ASSIGN.search(line):
+                break
+            body.append(line.strip())
+            end = i + 1
+        return lines[:at+1], body, lines[end:]
+
+    for chain in packet["guard_dependencies"]:
+        if chain["path"] != args.get("path"):
+            continue
+        guard = chain["lines"][0][1]
+        before, after = split(old, guard), split(new, guard)
+        if (not before or not after or before[0] != after[0] or before[2] != after[2]
+                or before[1] == after[1] or not set(before[1]).issubset({row[1] for row in chain["lines"]})):
+            continue
+        result = chain["returned_field"]
+        if not all(any(result in ASSIGN.findall(line) for line in body) for body in (before[1], after[1])):
+            continue
+        explanation = (
+            f"The change only affects '{guard}'. If {chain['other_writer']} updates "
+            f"{chain['condition_field']} before {chain['reader']} and the guard is false, "
+            f"both versions return the previous {result}. Trace that order. If this is the failing "
+            "path, compute the result from current state on that path or make the writer update it."
+        )
+        return (chain["path"], old, new), explanation
 
 
 def _source_packet(path, merged, budget, focus):

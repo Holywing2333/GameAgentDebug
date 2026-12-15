@@ -131,6 +131,7 @@ class Harness:
         self.baseline_readbacks = {}
         self.discovery_only = {}
         self.startup_request = None
+        self.transition_request = None
         self.repair_failures = deque(maxlen=3)
         self.contrast_probes = {}
         self.scene_reservations = {}
@@ -427,6 +428,14 @@ class Harness:
                 instruction += (" Compare the saved startup_review fields individually with the original inputs. "
                                 "Check untouched components along the same causal path. Do not treat unmeasured "
                                 "fields or a changed value as proof the symptom has been fixed.")
+            if handoff["diagnosis"].get("transition_window"):
+                instruction += (" The transition_window is a separate component experiment. Both counters "
+                                "advance before the first observed output change. Samples bracket transitions, "
+                                "not their exact times. Compare the first "
+                                "usable interval with later intervals and the public timing requirement. "
+                                "Determine whether the schedule starts at the request or at readiness. "
+                                "Check consumers and restart behavior before changing this relationship. "
+                                "Preserve the specified durations. Never infer player success from a setup call.")
         if name in ("repair", "review") and self.guided_repair and handoff.get("diagnosis", {}).get("unconfirmed_guards"):
             instruction += (" The zero-based unconfirmed_guards already failed or lacked readings before any edit. "
                             "Do not change the project solely to satisfy a guessed source excerpt. "
@@ -1391,6 +1400,30 @@ class Harness:
                     pair["source_observation_id"] = reads[key]
         plan["startup_comparisons"] = matches
         self.log("startup_comparisons", matches=matches)
+        if adapter and adapter.transition_plan and adapter.transition_summary:
+            probe = adapter.transition_plan(self.workspace, original["args"],
+                                            [m for m in matches if m["observation_id"] == selected])
+            if probe:
+                request, info = probe
+                self.transition_request = ({"tool": original["tool"], "args": request}, info,
+                                           adapter.transition_summary)
+                sample = self._transition_sample("baseline")
+                if sample and sample.get("both_advanced_before_first_change"):
+                    plan["transition_window"] = sample
+                else:
+                    self.transition_request = None
+
+    def _transition_sample(self, phase):
+        limit = self.limits.native_calls
+        if (not self.transition_request or self.remaining() < 15 or
+                (limit is not None and limit-self.native_calls <= self.verification_reserve()+2)):
+            return
+        spec, info, summarize = self.transition_request
+        ok, output = self.observe(spec, operation_timeout=self.remaining()/4)
+        sample = summarize(info, output) if ok else None
+        self.log("transition_sample", context=phase, observation_id=self.observation_id, measurement=sample)
+        if sample:
+            return {**sample, "observation_id": self.observation_id}
 
     def recheck_startup(self):
         spec = self.startup_request
@@ -1406,6 +1439,8 @@ class Harness:
         else:
             result["unmeasured"] = output[:280]
         self.log("startup_review", **result)
+        if ok and (sample := self._transition_sample("candidate")):
+            result = {**result, "transition_window": sample}
         return result
 
     def execute(self):
@@ -1427,6 +1462,7 @@ class Harness:
         plan.pop("progression_audit", None)
         plan.pop("unconfirmed_guards", None)
         plan.pop("startup_comparisons", None)
+        plan.pop("transition_window", None)
         if self.interactions:
             plan["checks"] = [spec for spec in plan["checks"] if spec["purpose"] == "regression"]
             plan["reproduction"] = {"status": "unmeasured"}

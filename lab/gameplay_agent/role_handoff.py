@@ -52,7 +52,10 @@ def graph_assignment(stage):
                 "bp_functions if available. Use planning.sdk_shape_matches to reuse operations already seen "
                 "elsewhere in this asset. For divergent behavior on paths with convergent_exec, trace each "
                 "path's inputs, transformations, writes and subsequent side effects. A shared write with a "
-                "single data input cannot choose different input values by execution pin alone. Bind generic "
+                "single data input cannot choose different input values by execution pin alone. If only one "
+                "path needs a different write, consider keeping the shared operation intact for the other "
+                "path and redirecting just the affected output to a separate call. Compare execution_successors "
+                "for each path. A function with execution_pins:[] only supplies data. Bind generic "
                 "container or object pins before dependent pins. Wire new nodes by alias within the same patch.")
     if stage == "review":
         return (" Check both the initial state and subsequent transitions against saved connections. "

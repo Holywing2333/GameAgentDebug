@@ -66,12 +66,12 @@ const labels={diagnose:"诊断",repair:"修复",review:"复核",reproduce:"复�
  attempt_start:"修复尝试",check_results:"检查结果",scene_trial:"场景试改",baseline_replan:"基线重测",localization:"定位",
  reverse_edit_warning:"反向写入待确认",edit_warning:"执行路径断开提示",edit_unchanged:"内容未变，保留证据",repair_checkpoint:"修复决策",
  source_guard_preflight:"回归条件预检",baseline_guard_mismatch:"原版回归条件未确认",
- startup_comparisons:"启动状态差异",startup_review:"启动字段复测",scene_discovery_reused:"复用场景调查",scene_discovery:"场景调查",
+ startup_comparisons:"启动状态差异",startup_review:"启动字段复测",transition_sample:"组件生效时序",scene_discovery_reused:"复用场景调查",scene_discovery:"场景调查",
  reproduction:"输入复现",repair_loop:"修复循环",interaction_objective:"交互目标",scene_decision:"场景决策",probe_deferred:"预留复测",retry_deferred:"停止复修"};
 const nameOf=s=>Object.hasOwn(labels,s)?labels[s]:s;
 let index,selected,onlyIssues=false,visible=[];
 const result=r=>r.result||r.data;
-const isCheck=r=>/check|baseline|decision|trial|handoff|attempt|deferred|role_evidence|guard_preflight|edit_unchanged|startup_comparisons|startup_review|scene_discovery/.test(r.kind);
+const isCheck=r=>/check|baseline|decision|trial|handoff|attempt|deferred|role_evidence|guard_preflight|edit_unchanged|startup_comparisons|startup_review|transition_sample|scene_discovery/.test(r.kind);
 function label(r){
  const d=result(r),id=r.call!=null?"#"+r.call+" ":"";
  if(r.kind==="model")return id+nameOf(r.stage)+" · "+(d.model||"请求");

@@ -60,6 +60,9 @@ class InteractionReplay:
     survey_on_read: Callable | None = None
     # Optional passive recheck of the same fields, independent of player inputs.
     startup_readback: Callable | None = None
+    # A separate diagnostic for isolated activation. Never used as an input check.
+    transition_plan: Callable | None = None
+    transition_summary: Callable | None = None
 
 
 @dataclass(frozen=True)

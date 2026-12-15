@@ -281,11 +281,18 @@ class BlueprintPreflightTests(unittest.TestCase):
                   pins=[pin("Source", "in"), pin("Cursor", "in"), pin("ReturnValue", "out"), pin("Result", "out")])
         next_pin = [{"node": "display", "pin": "execute"}]
         branch = dict(id="fork", title="Choice", pins=[pin(key, "out", "exec", next_pin) for key in ("a", "b")])
-        graphs = {"graphs": [dict(name="Drive", nodes=[branch]), dict(name="Read", nodes=[op])]}
+        display = dict(id="display", title="Display", pins=[
+            pin("execute", "in", "exec"), pin("then", "out", "exec", [{"node":"log", "pin":"print"}]),
+            pin("tone", "in", "number", [{"node":"knob", "pin":"position"}])])
+        graphs = {"graphs": [dict(name="Drive", nodes=[branch, display]), dict(name="Read", nodes=[op])]}
         page = json.loads(self.bp.page(graphs, {"graph": "Drive"}, self.bp.catalog))
         hints = page[0]["planning"]
         self.assertEqual(hints["convergent_exec"][0]["outputs"], ["a", "b"])
+        self.assertEqual(hints["convergent_exec"][0]["shared_input_sources"], [["tone", "knob", "position"]])
+        self.assertEqual(hints["convergent_exec"][0]["execution_successors"], [["then", "log", "print"]])
         self.assertEqual(hints["sdk_shape_matches"][0]["candidate_function"], "/Script/Engine.Palette:SampleColor")
+        self.assertEqual(hints["sdk_shape_matches"][0]["execution_pins"], [])
+        self.assertEqual(hints["sdk_shape_matches"][0]["data_out"], ["ReturnValue", "Result"])
         self.assertTrue(self.bp.catalog.search("sample")[0]["specializes_on_connection"])
         with self.assertRaisesRegex(ValueError, "Planning"):
             self.bp.validate_check(self.ws, {"args": {"graph": "Drive"}, "select": "/0/planning"})

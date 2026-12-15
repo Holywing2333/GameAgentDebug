@@ -133,11 +133,34 @@ class FunctionCatalog:
         return f"Could not add function {function[:180]}. Verify its exact SDK path and signature.{suffix}"
 
 
+def _shared_effect(node):
+    """Actual incoming data and immediate control successors of a common operation."""
+    shared, successors = [], []
+    for pin in node["pins"]:
+        kind = _kind(pin)
+        if kind == "exec" and pin["direction"] == "out":
+            dest = successors
+        elif kind and kind != "exec" and pin["direction"] == "in":
+            dest = shared
+        else:
+            continue
+        for partner in pin["links"][:8]:
+            if len(dest) < 8:
+                dest.append([pin["name"], partner["node"], partner["pin"]])
+    info = {}
+    if shared:
+        info["shared_input_sources"] = shared
+    if successors:
+        info["execution_successors"] = successors
+    return info
+
+
 def flow_hints(graphs, active, catalog):
     """Show converging execution paths and reusable operations found inside an asset."""
     hints = {}
     branches, shapes = [], []
     for graph in graphs[:40]:
+        local = {node["id"]: node for node in graph.get("nodes", [])} if graph["name"] == active else {}
         for node in graph.get("nodes", [])[:100]:
             if graph["name"] == active:
                 endpoints = {}
@@ -146,13 +169,20 @@ def flow_hints(graphs, active, catalog):
                         for target in pin["links"]:
                             endpoints.setdefault((target["node"], target["pin"]), []).append(pin["name"])
                 for target, pins in endpoints.items():
-                    if len(set(pins)) > 1:
-                        branches.append({"from": node["id"], "outputs": pins, "same_destination": target})
+                    if len(set(pins)) > 1 and len(branches) < 5:
+                        effect = _shared_effect(local[target[0]]) if target[0] in local else {}
+                        branches.append({"from": node["id"], "outputs": pins, "same_destination": target, **effect})
             if node.get("class") != "K2Node_CallFunction" or len(shapes) >= 10:
                 continue
             if path := catalog.match_node(node):
-                shapes.append({"graph": graph["name"], "id": node["id"], "title": node["title"],
-                               "candidate_function": path})
+                shape = {"graph": graph["name"], "id": node["id"], "title": node["title"],
+                         "candidate_function": path}
+                if len(node["pins"]) <= 16 and all(_kind(p) for p in node["pins"]):
+                    shape["execution_pins"] = [p["name"] for p in node["pins"] if _kind(p) == "exec"]
+                    for side in ("in", "out"):
+                        shape["data_"+side] = [p["name"] for p in node["pins"]
+                                               if p["direction"] == side and _kind(p) != "exec"]
+                shapes.append(shape)
     if branches:
         hints["convergent_exec"] = branches[:5]
     if shapes:

@@ -12,6 +12,7 @@ from gameplay_agent.role_handoff import collect
 from gameplay_agent.harness import Harness, Limits, Modules, Tool
 from gameplay_agent.replay_review import InteractionReplay, Readback
 from gameplay_agent.startup_flow import differences, godot_comparisons, startup_comparisons
+from gameplay_agent import transition_window
 from gameplay_agent.workspace import Workspace
 
 SENDER = """extends Node
@@ -37,6 +38,97 @@ def snapshot():
     return {".": {"script": "res://driver.gd", "refs": {"season": "Season"},
                   "values": {"preset": {"wind": {"east": 11, "up": 2, "duration": 7}}}},
             "Season": {"script": "res://season.gd", "refs": {}, "values": {"speed": [0, 0], "duration": 2}}}
+
+
+class TransitionTests(unittest.TestCase):
+    SOURCE = """extends Node
+var on := false
+var blend := 0.0
+var age := 0.0
+func brighten() -> void:
+    on = true
+    blend = 0.0
+    age = 0.0
+func _physics_process(dt: float) -> void:
+    if not on:
+        return
+    if blend < 0.2:
+        blend += dt
+    age += dt
+func intensity() -> int:
+    if blend < 0.2:
+        return 0
+    return 1 if age < 1.0 else 2
+"""
+    OWNER = SENDER + "func flash() -> void:\n    season.brighten()\n"
+    PAIR = {"script": "season.gd", "caller": "driver.gd", "node": "Season",
+            "site": [6, "season.configure("], "differences": [{"field": "age"}]}
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.ws = Workspace(self.root)
+        (self.root/"driver.gd").write_text(self.OWNER)
+        (self.root/"season.gd").write_text(self.SOURCE)
+        self.args = {"scene": "res://play.tscn", "sample_bodies": True}
+
+    def test_ignores_unbound_actions_and_distinct_phases(self):
+        find = transition_window.coupled_timers
+        self.assertIsNone(find(self.SOURCE, SENDER, "season"))
+        self.assertIsNone(find(self.SOURCE, self.OWNER, "other"))
+        self.assertIsNone(find(self.SOURCE.replace("age += dt", "else:\n        age += dt"),
+                               self.OWNER, "season"))
+        self.assertIsNone(find(self.SOURCE.replace("brighten()", "brighten(x)"), self.OWNER, "season"))
+        self.assertIsNone(transition_window.plan(self.ws, self.args, [dict(self.PAIR, node="../unknown")]))
+
+    def test_separate_measurement_charges_the_budget_and_does_not_replace_a_check(self):
+        adapter = InteractionReplay(lambda x: False, lambda *a: (), transition_plan=transition_window.plan,
+                                    transition_summary=transition_window.summarize)
+        request, info = transition_window.plan(self.ws, self.args, [self.PAIR])
+        self.assertEqual(request["steps"][0], {"node":"Season", "call":"brighten"})
+        rows = []
+        for j, tick in enumerate(transition_window._TICKS):
+            for k, (name, value) in enumerate([("blend", min(tick, 5)), ("age", tick), ("intensity()", int(tick>5))]):
+                rows.append(dict(node="Season", physics_tick=tick, step=3*j+1+int(k==2), property=name, value=value))
+        out = json.dumps({"observations": rows})
+        m = Modules()
+        m.tools["watch"] = Tool("time", False, lambda *a: out, native=True, interaction=adapter)
+        m.replay_tools.add("watch")
+        h = Harness(SimpleNamespace(engine="other"), self.ws, None, m, Limits(native_calls=4),
+                    self.root, guided_repair=True, reflection_policy="interaction-review")
+        spec = {"tool": "watch", "args": self.args}
+        h.frozen_checks = (spec,)
+        h.discovery_only[4] = (spec, {"startup_comparisons":[self.PAIR]})
+        packet = {}
+        h._startup_evidence(packet)
+        self.assertTrue(packet["transition_window"]["both_advanced_before_first_change"])
+        self.assertIsNone(h._transition_sample("candidate"))
+        self.assertEqual(h.native_calls, 1)
+        self.assertEqual(h.frozen_checks, (spec,))
+        self.assertFalse(h.baseline_readbacks)
+        for r in rows:
+            if r["property"] == "age" and r["physics_tick"] <= 5:
+                r["value"] = 0
+        corrected = transition_window.summarize(info, json.dumps({"observations": rows}))
+        self.assertFalse(corrected["both_advanced_before_first_change"])
+        rows[2]["node"] = "Another"
+        self.assertIsNone(transition_window.summarize(info, json.dumps({"observations": rows})))
+
+    @unittest.skipUnless(os.getenv("GAMEPLAY_TEST_LINUX_GODOT"), "needs Linux Godot")
+    def test_native_isolated_transition(self):
+        (self.root/"project.godot").write_text('config_version=5\n[application]\nconfig/name="Day"\n')
+        (self.root/"play.tscn").write_text('''[gd_scene load_steps=2 format=3]
+[ext_resource type="Script" id="1" path="res://season.gd"]
+[node name="Sky" type="Node"]
+[node name="Season" type="Node" parent="."]
+script = ExtResource("1")
+''')
+        request, info = transition_window.plan(self.ws, self.args, [self.PAIR])
+        replay = GodotReplay(None, binary=Path(os.environ["GAMEPLAY_TEST_LINUX_GODOT"]))
+        data = transition_window.summarize(info, replay.run(self.ws, request, 90))
+        self.assertTrue(data["both_advanced_before_first_change"])
+        self.assertEqual({r[-1] for r in data["samples"]}, {0, 1, 2})
 
 
 class StartupTests(unittest.TestCase):

@@ -72,7 +72,7 @@ const isCheck=r=>/check|baseline|decision|trial|handoff|attempt|deferred/.test(r
 function label(r){
  const d=result(r),id=r.call!=null?"#"+r.call+" ":"";
  if(r.kind==="model")return id+nameOf(r.stage)+" · "+(d.model||"请求");
- if(r.kind==="tool")return id+r.label+(d.native_call?" · 引擎":"")+(r.data.isolated?" · 隔离":"");
+ if(r.kind==="tool")return id+r.label+(d.native_call?" · 引擎":"")+(r.data.isolated?" · 隔离":"")+(r.same_read_as!=null?" · 相同读数":"");
  return nameOf(r.label)+(d.route?" · "+d.route:"")+(d.status?" · "+d.status:"");
 }
 function hint(r){
@@ -106,6 +106,8 @@ function select(r,scroll){
   box.append(el("p",r.issue,"warn"),el("small","排查入口 · "+issue.inspect),el("p",issue.hint))
  }
  const links=el("div","","flex");
+ if(r.same_read_as!=null)links.append(btn("同版本首次相同读数 · "+r.same_read_as,()=>jump(index.get(r.same_read_as))));
+ for(const other of r.same_reads||[])links.append(btn("再次读取 · "+other,()=>jump(index.get(other))));
  for(let child of data.rows.filter(c=>c.parent===r.id))links.append(btn("↳ "+label(child),()=>jump(child)));
  if(r.kind==="reflection_decision"||r.kind==="candidate_checks"){
   for(let related of data.rows.filter(c=>c.id!==r.id&&c.attempt===r.attempt&&
@@ -173,7 +175,7 @@ function render(){
  metric("模型请求",fmt(s.calls),"上限 "+fmt(m.limits?.calls));
  for(let [k,t] of [["input","输入"],["output","输出"]])metric(t+" Token",usage(k),"缺报 "+(s.calls-(s.known[k]||0))+" 次");
  metric("缓存命中 / 推理",usage("cached")+" / "+usage("reasoning"),"已报告子项");
- metric("工具调用",fmt(s.tools),"引擎 "+s.native+" / "+fmt(m.limits?.native_calls));
+ metric("工具调用",fmt(s.tools),"引擎 "+s.native+" / "+fmt(m.limits?.native_calls)+" · 相同读数 "+s.repeated_reads);
  metric("待检查事件",s.issues.length,"含回滚、未测和已恢复异常");
  $("duration").textContent="0 — "+data.seconds.toFixed(2)+" s · 橙色为问题";
  $("tracks").replaceChildren();

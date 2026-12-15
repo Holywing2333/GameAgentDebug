@@ -203,6 +203,20 @@ def register(modules):
         self.assertEqual(h.native_calls, 0)
         self.assertEqual(h.protocol_usage["rejected_replies"], 4)
 
+    def test_repeated_read_links_require_matching_revision_output_and_explicit_call(self):
+        spec = dict(kind="tool_call", call=2, tool="read", args={"path": "rules.txt", "limit": 2},
+                    output="A=closed", evidence_revision=0, ok=True)
+        events = [spec, {**spec, "call": 3, "stage": "review", "args": {"limit": 2, "path": "rules.txt"}},
+                  {**spec, "call": 4, "evidence_revision": 1}, {**spec, "call": None},
+                  {**spec, "call": 5, "ok": False}, {**spec, "call": 6, "output": "changed"},
+                  {**spec, "call": 7, "isolated": True}, {**spec, "call": 8, "evidence_revision": None}]
+        (self.root / "events.jsonl").write_text("\n".join(map(json.dumps, events)))
+        data = project(self.root)
+        self.assertEqual(data["summary"]["repeated_reads"], 1)
+        self.assertEqual(data["rows"][0]["same_reads"], [2])
+        self.assertEqual(data["rows"][1]["same_read_as"], 1)
+        self.assertEqual(data["summary"]["tools"], len(events))
+
     def test_legacy_incomplete_log_and_script_escaping(self):
         bad = "</script><script>alert(1)</script>"
         events = [{"kind": "model_request", "call": 1, "stage": "repair", "t": 0},

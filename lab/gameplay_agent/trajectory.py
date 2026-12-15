@@ -93,6 +93,12 @@ def _issue(event):
 def _investigate(row, reason):
     """Point to the relevant decision boundary, without claiming a root cause."""
     kind = row["kind"]
+    if kind == "check_preflight":
+        return "harness.py · _preflight_checks", "核对目标在原版是否失败、保留项是否成立，以及后续报告是否仍有对应检查。"
+    if kind == "protocol_error" and row["stage"] == "reproduce":
+        return "replay_review.py · _bound_check", "核对原始输入、物理帧、样本编号和读数类型。标量、区间与数组不能互换。"
+    if kind == "baseline" and not row["data"].get("checks"):
+        return "harness.py · execute", "本轮没有冻结任何检查。查看诊断报告和预检反馈，区分持久化修改与独立验收。"
     if kind in ("baseline", "baseline_replan", "replay_checks_skipped"):
         return "harness.py · _reproduce", "先核对原工程是否实际执行了输入，再查提交的目标样本是否绑定到对应读数。"
     if kind == "candidate_checks":
@@ -110,6 +116,28 @@ def _investigate(row, reason):
     if kind == "run_error":
         return "run_gameplay_agent.py · run_cell", "检查实验状态和最后一个未完成的请求或工具。"
     return "harness.py · _stage", "核对同轮模型回复、允许的动作和结束原因，检查下一轮是否已纠正。"
+
+
+def _link_repeated_reads(rows):
+    """Index exact readbacks across roles without inferring that reuse was safe."""
+    first = {}
+    count = 0
+    for row in rows:
+        if row["kind"] != "tool" or row["call"] is None or row["data"].get("isolated"):
+            continue
+        result = row.get("result", row["data"])
+        revision, tool = result.get("evidence_revision"), result.get("tool")
+        if (type(revision) is not int or result.get("ok") is not True
+                or tool not in ("read", "inspect", "search", "list", "check", "bp_graph")
+                or not isinstance(result.get("args"), dict) or not isinstance(result.get("output"), str)):
+            continue
+        key = revision, tool, json.dumps(result["args"], sort_keys=True), result["output"]
+        prior = first.setdefault(key, row)
+        if prior is not row:
+            row["same_read_as"] = prior["id"]
+            prior.setdefault("same_reads", []).append(row["id"])
+            count += 1
+    return count
 
 
 def project(run):
@@ -196,6 +224,7 @@ def project(run):
     return {"run": run.name, "meta": meta, "rows": list(rows.values()), "messages": messages, "seconds": last,
             "summary": {"calls": len(calls), "totals": totals, "known": known, "stages": stats,
                         "tools": sum(r["kind"] == "tool" for r in rows.values()),
+                        "repeated_reads": _link_repeated_reads(rows.values()),
                         "native": sum(bool(r.get("result", r["data"]).get("native_call")) for r in rows.values()
                                       if r["kind"] == "tool"),
                         "issues": issues}}

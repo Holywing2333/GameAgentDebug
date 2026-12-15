@@ -32,7 +32,7 @@ def _signature(meta, result, parameters):
         (outputs if output else inputs).append(match[1])
     if result.split()[-1] != "void":
         outputs.append("ReturnValue")
-    if "BlueprintPure" not in meta:
+    if "BlueprintPure" not in meta or re.search(r"\bBlueprintPure\s*=\s*false\b", meta, re.I):
         inputs.insert(0, "execute")
         outputs.insert(0, "then")
     info = {"likely_in": inputs, "likely_out": outputs}
@@ -158,6 +158,41 @@ def flow_hints(graphs, active, catalog):
     if shapes:
         hints["sdk_shape_matches"] = shapes
     return hints
+
+
+def execution_cuts(patch, current):
+    """Describe potential side-effect loss using only explicit, previously wired exec pins."""
+    if not current or not patch["remove_links"]:
+        return {}
+    graph = next((g for g in current["graphs"] if g["name"] == patch["graph"]), None)
+    if not graph or graph.get("error"):
+        return {}
+    edges, branches = set(), set()
+    for node in graph["nodes"]:
+        outputs = {p["name"]: p for p in node["pins"] if p["direction"] == "out" and _kind(p) == "exec"}
+        if len(outputs) > 1:
+            branches.add(node["id"])
+        for pin, p in outputs.items():
+            edges.update((node["id"], pin, peer["node"], peer["pin"]) for peer in p["links"])
+    fields = ("from_node", "from_pin", "to_node", "to_pin")
+    removed = {tuple(link[k] for k in fields) for link in patch["remove_links"]} & edges
+    if not removed:
+        return {}
+    added = {tuple(link[k] for k in fields) for link in patch["add_links"]}
+    after = (edges - removed) | added
+    # A connection to a data input does not preserve execution. Do not flag nodes
+    # where another execution pin is still connected.
+    inputs = {(node["id"], p["name"]) for node in graph["nodes"] for p in node["pins"]
+              if p["direction"] == "in" and _kind(p) == "exec"}
+    live = {e[2] for e in after if e[2:] in inputs}
+    lost = sorted({e[2] for e in removed if e[2:] in inputs} - live)
+    detached = sorted({e[:2] for e in removed if e[0] in branches} - {e[:2] for e in after})
+    result = {}
+    if lost:
+        result["no_remaining_execution_input"] = lost[:6]
+    if detached:
+        result["unused_branch_output"] = detached[:6]
+    return result
 
 
 def _endpoint(nodes, link, side, direction, new_ids):

@@ -80,6 +80,23 @@ class Blueprint:
         patch, _ = self._prepare_edit(workspace, args)
         return any(patch[key] for key in PATCH_FIELDS)
 
+    def review_edit(self, workspace, args):
+        """An intentional disconnection is allowed. Prompt once for a path check."""
+        try:
+            patch, key = self._prepare_edit(workspace, args)
+        except (KeyError, ValueError, OSError, TypeError):
+            return None  # Return normal schema errors through the tool itself.
+        asset, signature, _ = key
+        cached = self.graphs.get(asset)
+        if not cached or cached[0] != signature:
+            return None
+        cuts = blueprint_plan.execution_cuts(patch, cached[1])
+        if cuts:
+            return key, ("This proposal disconnects previously active execution pins: "
+                         + json.dumps(cuts, ensure_ascii=False)[:520]
+                         + ". Trace the unaffected path through all subsequent side effects. "
+                         "If a branch diverges, preserve the continuation still needed by other paths.")
+
     @staticmethod
     def _connected(nodes, link):
         """Distinguish absent edges from misspelled pins and incomplete graph dumps."""
@@ -286,4 +303,5 @@ class Blueprint:
             "Reopens the saved asset to verify edges. New node IDs are aliases local to this patch. "
             "Use reopened_aliases for later edits.", True,
             lambda workspace, args, timeout: self.invoke(workspace, args, timeout, edit=True),
-            native=True, single_destination=True, requires_engine=self._edit_requires_engine)
+            native=True, single_destination=True, requires_engine=self._edit_requires_engine,
+            review_edit=self.review_edit)

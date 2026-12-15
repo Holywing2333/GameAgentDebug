@@ -209,6 +209,33 @@ class BlueprintPreflightTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "alias"):
             self.bp._prepare_edit(self.ws, self.args(add_nodes=[node, node]))
 
+    def test_unwired_side_effect_is_warned_once_and_a_real_reroute_is_allowed(self):
+        pin = self.nodes[0]["pins"][0]
+        pin["links"].append({"node": "Light", "pin": "enable"})
+        other = dict(pin, name="released", links=[])
+        self.nodes[0]["pins"].append(other)
+        op = self.args(remove_links=[self.link])
+        _, msg = self.bp.review_edit(self.ws, op)
+        self.assertIn("Light", msg)
+        self.assertIn("pressed", msg)
+        self.nodes[0]["pins"].pop()
+        self.nodes.append(dict(id="Backup", title="Other", pins=[dict(pin, links=[])]))
+        redirected = self.args(remove_links=[self.link], add_links=[dict(self.link, from_node="Backup")])
+        self.assertIsNone(self.bp.review_edit(self.ws, redirected))
+        calls = []
+        messages = iter([{"tool": "bp_edit", "args": op}]*2 + [{"report": {"summary": "intentional"}}])
+        provider = SimpleNamespace(complete=lambda *a, **kw: Reply(json.dumps(next(messages)), "test", {}))
+        task = SimpleNamespace(engine="unreal", writable=lambda p: True, prompt="Disable the light.")
+        modules = Modules()
+        with patch.object(self.bp, "invoke", side_effect=lambda *a, **kw: calls.append(1) or "{}"):
+            self.bp.register(modules)
+            h = Harness(task, self.ws, provider, modules, Limits(native_calls=3), self.root, guided_repair=True)
+            h.stage("repair", {}, 4, allow_incomplete=True)
+        self.assertEqual(calls, [1])
+        self.assertEqual(h.native_calls, 1)
+        self.asset.write_bytes(b"reloaded")
+        self.assertIsNone(self.bp.review_edit(self.ws, op))
+
     def test_sdk_discovery_is_optional_and_cannot_verify_gameplay(self):
         folder = self.bp.catalog.directory
         self.assertFalse(folder.is_dir())

@@ -69,6 +69,8 @@ class Tool:
     # Optional pure preflight on model-authored checks, never on developer input.
     # May return a cached baseline match (bool) or None. Never start the engine or edit.
     validate_check: Callable | None = None
+    # Pure, optional advisory for a guided writer. The key includes the actual candidate version.
+    review_edit: Callable | None = None
 
 
 class Modules:
@@ -573,6 +575,7 @@ class Harness:
         context = {"engine": self.task.engine, "task_prompt": self.task.prompt, "handoff": handoff}
         prefix = [{"role": "system", "content": system}, {"role": "user", "content": encode(context)}]
         edit_guard = EditGuard() if writable and self.guided_repair and not self.single else None
+        reviewed = set()
         prior_candidate = handoff.get("reflection_subgoal", {}).get("candidate_revision") is not None
         waiting_for_edit = bool(self.guided_repair and editors and self.write_journal is not None
                                 and not prior_candidate and not self.write_journal.changed_paths)
@@ -590,6 +593,16 @@ class Harness:
                 if combined is not None:
                     spec = {**spec, "args": combined}
                     calibration = True
+            editor = self.modules.tools.get(spec["tool"])
+            if (permitted_write and self.guided_repair and spec["tool"] in editors
+                    and editor and editor.review_edit and turns_left > report_turns+1):
+                warning = editor.review_edit(self.workspace, deepcopy(spec["args"]))
+                if warning and warning[0] not in reviewed:
+                    key, reason = warning
+                    reviewed.add(key)
+                    self.log("edit_warning", tool=spec["tool"], reason=reason)
+                    return {"ok": False, "output": "Not applied. " + reason +
+                            " Revise the proposal or repeat it unchanged if the disconnection is intentional."}
             guard_write = edit_guard and permitted_write and spec["tool"] in editors
             if guard_write:
                 prior = edit_guard.check(spec)

@@ -64,7 +64,7 @@ const pretty=v=>{if(typeof v==="string"){try{v=JSON.parse(v)}catch{return v}}ret
 const labels={diagnose:"诊断",repair:"修复",review:"复核",reproduce:"复现",progression:"流程审计",checks:"检查",harness:"编排",
  baseline:"冻结基线",handoff:"交接报告",role_evidence:"图谱证据交接",candidate_checks:"候选复测",reflection_decision:"保留决策",protocol_error:"协议错误",
  attempt_start:"修复尝试",check_results:"检查结果",scene_trial:"场景试改",baseline_replan:"基线重测",localization:"定位",
- reverse_edit_warning:"反向写入待确认",edit_unchanged:"内容未变，保留证据",repair_checkpoint:"修复决策",
+ reverse_edit_warning:"反向写入待确认",edit_warning:"执行路径断开提示",edit_unchanged:"内容未变，保留证据",repair_checkpoint:"修复决策",
  source_guard_preflight:"回归条件预检",baseline_guard_mismatch:"原版回归条件未确认",
  startup_comparisons:"启动状态差异",startup_review:"启动字段复测",scene_discovery_reused:"复用场景调查",scene_discovery:"场景调查",
  reproduction:"输入复现",repair_loop:"修复循环",interaction_objective:"交互目标",scene_decision:"场景决策",probe_deferred:"预留复测",retry_deferred:"停止复修"};

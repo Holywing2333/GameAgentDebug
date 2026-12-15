@@ -16,6 +16,10 @@ from gameplay_agent_results import digest, read_official
 
 PLAN = json.loads(Path(__file__).with_name("three_arm.json").read_bytes())
 GRAPH_PLAN = json.loads(Path(__file__).with_name("four_arm.json").read_bytes())
+# v2 used C for the API baseline. Keep its ledger separate from v3.
+LEGACY_GRAPH_PLAN = dict(GRAPH_PLAN, protocol="gameplay-rsr-graph-v2",
+                         groups=dict(zip("ABCD", (GRAPH_PLAN["groups"][k] for k in "ABDC"))))
+STUDIES = {"three": PLAN, "four": GRAPH_PLAN, "four-v2": LEGACY_GRAPH_PLAN}
 ARMS = tuple(PLAN["groups"])
 ENVIRONMENTS = PLAN["order"]
 ROUNDS = PLAN["rounds"]
@@ -24,15 +28,16 @@ ROUNDS = PLAN["rounds"]
 def schedule(plan=PLAN, retain_api=()):
     """Rotate new generations within rounds. Position zero means an archived API run."""
     kept = set(retain_api)
-    require(not kept or "D" in plan["groups"], "Archived API runs require the four-arm study")
+    api, = (a for a, group in plan["groups"].items() if group["mode"] == "api")
+    require(not kept or len(plan["groups"]) == 4, "Archived API runs require the four-arm study")
     require(kept <= set(plan["order"]), "Unknown archived environment")
     for i, env in enumerate(plan["order"]):
-        arms = tuple(a for a in plan["groups"] if a != "C" or env not in kept)
+        arms = tuple(a for a in plan["groups"] if a != api or env not in kept)
         for r in range(1, plan["rounds"] + 1):
             offset = (r - 1 + i) % len(arms)
             sequence = arms[offset:] + arms[:offset]
             if env in kept:
-                sequence += ("C",)
+                sequence += (api,)
             for pos, arm in enumerate(sequence, 1):
                 yield (plan["protocol"], env, plan["environments"][env], r,
                        0 if pos > len(arms) else pos, arm, plan["groups"][arm]["mode"])
@@ -111,12 +116,12 @@ def summarize(rows, root, plan=PLAN, retain_api=()):
         require(key not in trials, f"Duplicate slot {key}")
         require(row["protocol"] == plan["protocol"] and row["model"] == plan["model"],
                 "Different protocol or model")
-        if "D" in arms:
-            pos, mode = slots[key]
+        pos, mode = slots[key]
+        if len(arms) == 4:
             require(row.get("retained") is (pos == 0), f"Incorrect archive flag for {key}")
             require(row.get("mode") == mode and type(row.get("position")) is int and row["position"] == pos,
                     f"Incorrect study mode or position for {key}")
-            if arm == "D":
+            if mode == "no_graph":
                 require(not row.get("queries") and not row.get("transfers"), "Disabled graph was used")
         run = row["trial_id"]
         require(isinstance(run, str) and run.strip() and run not in seen, "Missing or reused trial ID")
@@ -128,11 +133,11 @@ def summarize(rows, root, plan=PLAN, retain_api=()):
         require(len(set(tasks.values())) == len(tasks), "Task repeated under another environment")
         success = verdict(row, root, plan)
         counts = None
-        if arm != "C" and success is not None and row.get("trace_complete") is True:
+        if mode != "api" and success is not None and row.get("trace_complete") is True:
             path = checked_file(root, row, "events")
             with path.open(encoding="utf-8") as stream:
                 events = (json.loads(line) for line in stream)
-                counts = effort(events, graph_disabled=arm == "D")
+                counts = effort(events, graph_disabled=mode == "no_graph")
         trials[key] = success, counts
 
     result = {}
@@ -149,7 +154,7 @@ def summarize(rows, root, plan=PLAN, retain_api=()):
             groups[arm] = {
                 "successes": completed if paired else None, "n": len(paired),
                 "RSR_percent": 100 * completed / rounds if len(paired) == rounds else None,
-                "traces": len(valid) if arm != "C" else None,
+                "traces": len(valid) if plan["groups"][arm]["mode"] != "api" else None,
                 "AE": episodes / len(valid) if valid else None,
                 "AS": steps / episodes if episodes else None,
             }
@@ -167,13 +172,13 @@ def main():
     actions = parser.add_mutually_exclusive_group(required=True)
     actions.add_argument("--plan", action="store_true", help="Print scheduled slots as CSV")
     actions.add_argument("--summary", type=Path, metavar="LEDGER.jsonl", help="Read verified records only")
-    parser.add_argument("--study", choices=["three", "four"], default="three")
+    parser.add_argument("--study", choices=tuple(STUDIES), default="three")
     parser.add_argument("--retain-api", nargs="+", metavar="ENV", default=(),
                         help="Use previously verified API runs for these environments (four-arm only)")
     args = parser.parse_args()
-    plan = GRAPH_PLAN if args.study == "four" else PLAN
-    if args.retain_api and (args.study != "four" or not set(args.retain_api) <= set(plan["order"])):
-        parser.error("--retain-api requires --study four and valid environment IDs")
+    plan = STUDIES[args.study]
+    if args.retain_api and (args.study == "three" or not set(args.retain_api) <= set(plan["order"])):
+        parser.error("--retain-api requires a four-arm study and valid environment IDs")
     if args.plan:
         writer = csv.writer(sys.stdout, lineterminator="\n")
         writer.writerow(("protocol", "environment", "benchmark", "round", "position", "arm", "mode"))

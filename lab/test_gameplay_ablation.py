@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from gameplay_ablation import ARMS, PLAN, GRAPH_PLAN, schedule, summarize, verdict, effort
+from gameplay_ablation import ARMS, PLAN, GRAPH_PLAN, LEGACY_GRAPH_PLAN, schedule, summarize, verdict, effort
 from gameplay_agent_results import digest
 
 
@@ -50,12 +50,28 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual([s[1] for s in slots[::20]], [f"Env{i}" for i in range(1, 7)])
         self.assertEqual(sum(s[4] == 0 for s in slots), 20)
         for _, env, _, r, pos, arm, _ in slots:
-            self.assertEqual(pos == 0, env in keep and arm == "C")
-        self.assertEqual(GRAPH_PLAN["groups"]["D"],
+            self.assertEqual(pos == 0, env in keep and arm == "D")
+        self.assertEqual(GRAPH_PLAN["groups"]["C"],
                          dict(GRAPH_PLAN["groups"]["A"], mode="no_graph", evidence_graph=False))
         for plan, retained in ((GRAPH_PLAN, ["Env7"]), (PLAN, keep)):
             with self.assertRaises(ValueError):
                 list(schedule(plan, retained))
+
+    def test_api_and_ablation_follow_mode_across_protocols(self):
+        for plan, api, graph_off in ((GRAPH_PLAN, "D", "C"), (LEGACY_GRAPH_PLAN, "C", "D")):
+            keep = plan["order"]
+            slots = list(schedule(plan, keep))
+            self.assertEqual(Counter((a, m) for _, _, _, _, i, a, m in slots if not i),
+                             Counter({(api, "api"): 30}))
+            self.assertEqual(plan["groups"][graph_off]["mode"], "no_graph")
+            rows = [self.row(a, r, e, protocol=p, mode=m, position=i, retained=i == 0)
+                    for p, e, _, r, i, a, m in slots]
+            groups = summarize(rows, self.root, plan, keep)["environments"]["Env2"]["groups"]
+            self.assertIsNone(groups[api]["traces"])
+            self.assertEqual(groups[graph_off]["traces"], 0)
+            other = LEGACY_GRAPH_PLAN if plan is GRAPH_PLAN else GRAPH_PLAN
+            with self.assertRaises(ValueError):
+                summarize(rows, self.root, other, keep)
 
     def test_four_arm_pairing_and_provenance(self):
         keep = ["Env1"]
@@ -66,11 +82,11 @@ class ComparisonTests(unittest.TestCase):
         partial = summarize([row for row in rows if row["arm"] != "D"], self.root, GRAPH_PLAN, keep)
         self.assertEqual(partial["environments"]["Env1"]["paired_rounds"], [])
         self.assertIsNone(partial["macro_RSR_percent"]["A"])
-        d = next(row for row in rows if row["arm"] == "D")
+        ablation = next(row for row in rows if row["arm"] == "C")
         for updates in (dict(position=0), dict(retained=True), dict(mode="gameplay"),
                         dict(queries=1), dict(transfers=1)):
             with self.assertRaises(ValueError):
-                summarize([dict(d, **updates)], self.root, GRAPH_PLAN, keep)
+                summarize([dict(ablation, **updates)], self.root, GRAPH_PLAN, keep)
         with self.assertRaises(ValueError):
             summarize(rows, self.root, GRAPH_PLAN)
         with self.assertRaises(ValueError):

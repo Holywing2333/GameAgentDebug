@@ -1,5 +1,5 @@
 {
-  "protocol": "gameplay-rsr-graph-v2",
+  "protocol": "gameplay-rsr-graph-v3",
   "state": "offline",
   "rounds": 5,
   "order": [
@@ -34,17 +34,17 @@
       "evidence_graph": true
     },
     "C": {
-      "mode": "api",
-      "single": null,
-      "model_calls": 1,
-      "native_calls": 0
-    },
-    "D": {
       "mode": "no_graph",
       "single": false,
       "model_calls": 36,
       "native_calls": 12,
       "evidence_graph": false
+    },
+    "D": {
+      "mode": "api",
+      "single": null,
+      "model_calls": 1,
+      "native_calls": 0
     }
   },
   "model": "deepseek-flash",

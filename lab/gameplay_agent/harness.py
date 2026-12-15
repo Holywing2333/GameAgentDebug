@@ -452,6 +452,12 @@ class Harness:
                          "Keep the report short, explicitly state uncertainty, and omit tool actions.")
         if name == "interaction_objective" and isinstance(handoff.get("objectives"), dict):
             report_system += " Allowed objective values for this call: " + encode(list(handoff["objectives"]))
+            if self.guided_repair:
+                report_system += (" Cite the local rule and classify the interaction it requires. A rule may "
+                                  "require an action without specifying an exact parameter. A testable local "
+                                  "prerequisite can matter later in the progression even if it cannot explain "
+                                  "the initial symptom. Keep deliberate exceptions and abstain when the rule, "
+                                  "scope or evidence does not support any available experiment.")
         if name == "diagnose":
             report_system += (' Include summary, hypotheses, probes, and checks inside report. '
                               'Use [] for probes or checks without a grounded observation. '
@@ -550,6 +556,14 @@ class Harness:
                                 "\nCurrent scene decision handoff:\n" + encode(handoff)}
             turns_left = allowance - i
             report_only = turns_left <= report_turns
+            if (self.guided_repair and name == "reproduce" and not report_only
+                    and len(self.interactions) == 1 and self.scene_reservations
+                    and any(r.input_samples and not r.calibration and self._reserve_scene_probe(name, r.spec)
+                            for r in self.baseline_readbacks.values())):
+                # There is evidence to bind and no further replay would be
+                # admitted. Keep any remaining turns for correcting the report.
+                report_only = True
+                self.log("reproduction_checkpoint", native_calls=self.native_calls, turns_left=turns_left)
             replay_gate = pending_replay or (reserved_replay if turns_left <= report_turns + replay_turns else ())
             if report_only:
                 messages[0] = {"role": "system", "content": report_system}
@@ -907,7 +921,7 @@ class Harness:
                 or not getattr(self.task, "progression", ()) or not self.reflection_policy.audit_progression):
             return False
         if stage == "progression":
-            return bool(self.contrast_probes) and limit - self.native_calls <= 3
+            return bool(self.contrast_probes) and limit - self.native_calls <= 3 + self.verification_reserve()
         if stage not in ("diagnose", "reproduce") or limit < 10:
             return False
         scene = spec["args"].get("scene")
@@ -924,7 +938,12 @@ class Harness:
                 return False
             # One initial trajectory, one discovery and trajectory per sibling, then candidate checks.
             self.scene_reservations[tool] = min(2, len(siblings)) * 2 + 4
-        return limit - self.native_calls <= min(self.scene_reservations[tool], limit - 3)
+        # Once a real interaction exists, budget its eventual verification
+        # separately from the isolated edits. Never reserve on passive surveys.
+        verify = int(self.guided_repair and any(
+            row.spec["tool"] == tool and row.input_samples and not row.calibration
+            for row in self.baseline_readbacks.values()))
+        return limit - self.native_calls <= min(self.scene_reservations[tool] + verify, limit - 3)
 
     @phase("reproduction")
     def _reproduce(self, plan, before):

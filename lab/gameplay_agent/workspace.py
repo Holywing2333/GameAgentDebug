@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import fnmatch
 import hashlib
 import itertools
@@ -375,15 +376,33 @@ class WriteJournal:
     def restore(self):
         if not self.can_restore:
             raise WorkspaceError("The write journal cannot restore this attempt")
-        # Recheck all destinations before touching the workspace. Backups and
-        # candidate live in the same run, so each replacement is atomic.
+        # Recheck all destinations before touching the workspace. A staged
+        # workspace and its durable experiment log may be on different mounts.
         for path in self.paths:
             self.workspace.path(path, writing=True)
+        for dest, saved in self.files.items():
+            if saved is not None and self._digest(saved) != self.original_digests[dest]:
+                raise WorkspaceError("Cannot restore from a missing or changed journal backup")
         for dest, saved in self.files.items():
             if saved is None:
                 dest.unlink(missing_ok=True)
             else:
-                saved.replace(dest)
+                try:
+                    saved.replace(dest)
+                except OSError as exc:
+                    if exc.errno != errno.EXDEV and getattr(exc, "winerror", None) != 17:
+                        raise
+                    # Never copy over a live asset. Publish only the complete
+                    # copy, with the original permissions, by a local rename.
+                    with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as tmp:
+                        staged = Path(tmp.name)
+                    try:
+                        shutil.copy2(saved, staged)
+                        if self._digest(staged) != self.original_digests[dest]:
+                            raise WorkspaceError("Journal restore copy does not match the original")
+                        os.replace(staged, dest)
+                    finally:
+                        staged.unlink(missing_ok=True)
         for parent in sorted(self.created_parents, key=lambda path: len(path.parts), reverse=True):
             if parent.is_dir() and not any(parent.iterdir()):
                 parent.rmdir()

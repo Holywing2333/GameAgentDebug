@@ -1,11 +1,13 @@
+import errno
 import json
 import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
-from gameplay_agent.workspace import Workspace, WorkspaceError
+from gameplay_agent.workspace import Workspace, WorkspaceError, WriteJournal
 
 
 class WorkspaceTest(unittest.TestCase):
@@ -18,6 +20,41 @@ class WorkspaceTest(unittest.TestCase):
 
     def use(self, tool, **args):
         return self.ws.run(tool, args, writable=True)
+
+    def test_journal_across_devices_restores_original_bytes_and_new_paths(self):
+        journal = WriteJournal(self.ws, self.root.parent)
+        asset = self.root / "mesh"
+        original = b"\x00\xfforiginal"
+        asset.write_bytes(original)
+        journal.record("mesh", single_destination=True)
+        asset.write_bytes(b"changed")
+        journal.record("new/script", single_destination=True)
+        self.use("create", path="new/script", text="test")
+        with patch.object(Path, "replace", side_effect=OSError(errno.EXDEV, "mount boundary")):
+            journal.restore()
+        self.assertEqual(asset.read_bytes(), original)
+        self.assertEqual(list(self.root.iterdir()), [asset])
+        self.assertEqual(journal.changed_paths, [])
+
+    def test_journal_does_not_publish_an_incomplete_restore(self):
+        journal = WriteJournal(self.ws, self.root.parent)
+        asset = self.root / "mesh"
+        asset.write_bytes(b"original")
+        journal.record("mesh", single_destination=True)
+        asset.write_bytes(b"changed")
+        with patch.object(Path, "replace", side_effect=OSError(errno.EXDEV, "mount boundary")), \
+                patch("gameplay_agent.workspace.shutil.copy2", return_value=None):
+            with self.assertRaisesRegex(WorkspaceError, "does not match"):
+                journal.restore()
+        self.assertEqual(asset.read_bytes(), b"changed")
+        self.assertEqual(list(self.root.iterdir()), [asset])
+        with patch.object(Path, "replace", side_effect=PermissionError()):
+            with self.assertRaises(PermissionError):
+                journal.restore()
+        journal.files[asset].write_bytes(b"corrupt")
+        with self.assertRaisesRegex(WorkspaceError, "changed journal"):
+            journal.restore()
+        self.assertEqual(asset.read_bytes(), b"changed")
 
     def test_localization_and_context_edit(self):
         (self.root / "project.godot").touch()

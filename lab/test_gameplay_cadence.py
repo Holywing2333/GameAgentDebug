@@ -93,3 +93,25 @@ class TimingTests(unittest.TestCase):
         h._sample_structural_target([spec])
         self.assertEqual(h.native_calls, 1)
         self.assertFalse(h._preflight_checks([spec]))
+
+    def test_scene_reserve_distinguishes_observed_input_from_discovery(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        task = SimpleNamespace(engine="sample", progression=("chapter",))
+        h = Harness(task, Workspace(root), None, Modules(), Limits(native_calls=12), root,
+                    reflection_policy="interaction-review", guided_repair=True)
+        h.interactions = {"play": SimpleNamespace(contrast_scenes=True, trial_contrasts=True,
+                                                   context=lambda ws: {}, related_scenes=lambda *_: ["B", "C"])}
+        spec = {"tool": "play", "args": {"scene": "A"}}
+        h.native_calls = 3
+        reading = SimpleNamespace(spec=spec, input_samples={1}, calibration=True)
+        h.baseline_readbacks[1] = reading
+        self.assertFalse(h._reserve_scene_probe("reproduce", spec))
+        reading.calibration = False
+        self.assertTrue(h._reserve_scene_probe("reproduce", spec))
+        h.guided_repair = False
+        self.assertFalse(h._reserve_scene_probe("reproduce", spec))
+        h.guided_repair = True
+        reading.input_samples = set()
+        self.assertFalse(h._reserve_scene_probe("reproduce", spec))
+        h.native_calls = 4
+        self.assertTrue(h._reserve_scene_probe("reproduce", spec))

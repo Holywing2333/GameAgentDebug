@@ -518,6 +518,35 @@ class BlueprintPreflightTests(unittest.TestCase):
         self.asset.write_bytes(b"edited elsewhere")
         self.assertIsNone(self.bp.review_edit(self.ws, request))
 
+    def test_type_dependent_data_links_keep_endpoints_execution_slots_and_error_indices(self):
+        from copy import deepcopy
+        self.nodes[0]["pins"].append(dict(name="level", direction="out", type={"type":"integer"}, links=[]))
+        functions = [dict(id=k, function="/Script/Engine.Example:"+k) for k in ("Filter", "Select")]
+        entries = {n["function"]: dict(likely_in=["execute","Buffer","Scale","Base"],
+                                       likely_out=["then","Result"]) for n in functions}
+        self.bp.catalog.entries = entries
+        edges = [dict(from_node="Filter", from_pin="Result", to_node="Select", to_pin="Base"),
+                 dict(self.link, to_node="Select", to_pin="execute"),
+                 dict(self.link, from_pin="level", to_node="Filter", to_pin="Scale"),
+                 dict(self.link, from_pin="level", to_node="Select", to_pin="Scale"),
+                 dict(from_node="Filter",from_pin="Result",to_node="Light",to_pin="new")]
+        request = self.args(add_nodes=functions, add_links=edges)["patch"]
+        original = deepcopy(request)
+        def sequence(snapshot):
+            return blueprint_plan.addition_order(request, snapshot, self.bp.catalog)
+        self.assertEqual(sequence(self.snapshot), list(range(5)))
+        entries[functions[0]["function"]]["specializes_on_connection"] = True
+        self.assertEqual(sequence(None), list(range(5)))
+        order = sequence(self.snapshot)
+        self.assertEqual(order, [2,1,3,0,4])
+        self.assertEqual(request, original)
+        error = dict(kind="link_rejected", op="add_links", index=3, target_pins=[])
+        message = blueprint_plan.rejection_message(error, request, self.bp.catalog, order)
+        self.assertIn("add_links[0]", message)
+        self.assertIn("Base", message)
+        edges.append(dict(edges[3], to_pin="Base"))
+        self.assertEqual(sequence(self.snapshot), list(range(6)))
+
     def test_unwired_side_effect_is_warned_once_and_a_real_reroute_is_allowed(self):
         pin = self.nodes[0]["pins"][0]
         pin["links"].append({"node": "Light", "pin": "enable"})

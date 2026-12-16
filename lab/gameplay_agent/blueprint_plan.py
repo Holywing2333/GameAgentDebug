@@ -409,7 +409,44 @@ def validate_patch(patch, current=None):
                          "Only disconnect the endpoints whose final connection should actually disappear.")
 
 
-def rejection_message(error, patch, catalog):
+def addition_order(patch, current, catalog):
+    """Bind concrete inputs before interconnecting new type-dependent operations.
+
+    Only permute data requests into new nodes. Preserve the request's indices for
+    diagnostics, and leave ambiguous, competing or executable links in place.
+    """
+    links = patch["add_links"]
+    order = list(range(len(links)))
+    if not current or not patch["add_nodes"] or len(links) < 2:
+        return order
+    graph = next((g for g in current["graphs"] if g["name"] == patch["graph"]), None)
+    if not graph or graph.get("error"):
+        return order
+    sdk = {n["id"]: catalog.entries.get(n["function"], {}) for n in patch["add_nodes"]}
+    if not any(row.get("specializes_on_connection") for row in sdk.values()):
+        return order
+    typed = {(node["id"], p["name"]) for node in graph["nodes"] for p in node["pins"]
+             if p["direction"] == "out" and _kind(p) in
+             ("integer", "number", "boolean", "string", "array", "object")}
+    seen, anchors, internal = set(), [], []
+    for i, edge in enumerate(links):
+        dest, pin = edge["to_node"], edge["to_pin"]
+        if pin == "execute" or pin not in sdk.get(dest, {}).get("likely_in", ()):
+            continue
+        if (dest, pin) in seen:
+            return order
+        seen.add((dest, pin))
+        src, output = edge["from_node"], edge["from_pin"]
+        if (src, output) in typed:
+            anchors.append(i)
+        elif output != "then" and output in sdk.get(src, {}).get("likely_out", ()):
+            internal.append(i)
+    for index, request in zip(sorted(anchors + internal), anchors + internal):
+        order[index] = request
+    return order
+
+
+def rejection_message(error, patch, catalog, addition_order=None):
     kind = error["kind"]
     if kind == "graph_missing":
         return "Graph not found. Use bp_graph to list the asset's graphs."
@@ -420,6 +457,8 @@ def rejection_message(error, patch, catalog):
         return f"Invalid node alias or function declaration: {new['id'][:100]}."
     if kind in {"node_missing", "link_rejected"}:
         op, index = error["op"], error["index"]
+        if op == "add_links" and addition_order is not None:
+            index = addition_order[index]
         link = patch[op][index]
         info = {field: error[field] for field in ("source_pins", "target_pins") if field in error}
         return (f"{op}[{index}] {kind}: {json.dumps(link, ensure_ascii=False)[:300]}. "

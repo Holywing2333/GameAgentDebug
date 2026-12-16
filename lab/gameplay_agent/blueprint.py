@@ -262,8 +262,9 @@ class Blueprint:
                 if edit and expected == edges and expected.is_file():
                     receipt = json.loads(expected.read_text(encoding="utf-8"))
                     if "error" in receipt:
-                        reason = blueprint_plan.rejection_message(receipt["error"], normalized, self.catalog)
-                        if receipt["error"]["kind"] in {"invalid_node", "function_unavailable", "node_missing"}:
+                        reason = blueprint_plan.rejection_message(receipt["error"], normalized, self.catalog, order)
+                        if receipt["error"]["kind"] in {"invalid_node", "function_unavailable", "node_missing",
+                                                       "link_rejected"}:
                             self.rejections[edit_key] = reason
                         raise ValueError("Scratch edit discarded. " + reason)
                 if result.returncode or not expected.is_file():
@@ -271,8 +272,13 @@ class Blueprint:
                 return json.loads(expected.read_text(encoding="utf-8"))
 
             if edit:
-                patch.write_text(json.dumps(normalized), encoding="utf-8")
+                current = cached[1] if cached and cached[0] == signature else None
+                order = blueprint_plan.addition_order(normalized, current, self.catalog)
+                scheduled = dict(normalized, add_links=[normalized["add_links"][i] for i in order])
+                patch.write_text(json.dumps(scheduled), encoding="utf-8")
                 receipt = execute("bp_apply_agent_patch.py", edges)
+                if order != list(range(len(order))):
+                    receipt["addition_order"] = order
             # Reopen the saved asset in a fresh editor process to verify persistent links.
             graph = execute("bp_ir_dump.py", ir)
             if edit:

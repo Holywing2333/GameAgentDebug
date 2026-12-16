@@ -134,7 +134,9 @@ python -m gameplay_agent.trajectory "$run" --out ..\outputs\review
 
 对需要按键、跳跃、拾取或操作机关的缺陷，可用 `--reflection-policy interaction-review`。Godot 需要配置原生重放适配器。用 `{"input":["jump","move_right"],"frames":16}` 可同时按住工程声明的动作，推进物理帧并释放。角色可以用 `Player:is_on_floor()` 和 `Player:get_platform_velocity().x` 获取 CharacterBody2D 或 CharacterBody3D 的只读状态，再用工程提供的携带、交付或开关值验证结果。自动运行的设备和待机行为可用 `replay-review`。 [Godot 输入](https://docs.godotengine.org/en/stable/classes/class_input.html#class-input-method-parse-input-event) · [CharacterBody2D](https://docs.godotengine.org/en/stable/classes/class_characterbody2d.html) · [CharacterBody3D](https://docs.godotengine.org/en/stable/classes/class_characterbody3d.html)
 
-`events.jsonl` 保存原生输入步骤和物理帧。复现报告按样本索引绑定检查，Harness 在修复后复用同一输入序列。其他引擎可通过注册 `Tool.interaction` 接入同样的流程。适配器未提供输入证据时，`usage.json` 记录 `input_evidence: unavailable`，通用重放复核继续运行。
+使用 `--guided-repair --reflection-policy interaction-review` 启用 0.8.0 的公开依据核验、按需复核和证据分级。Godot 支持长按、条件、跨场景读数和二维方向控制。参阅[配置与完整示例](behavior-verification.md)。
+
+`events.jsonl` 保存原生输入步骤和物理帧。复现报告按样本索引绑定检查，Harness 在修复后执行同一输入计划。策略依赖场景时须另核对实际按键摘要。其他引擎可通过注册 `Tool.interaction` 接入同样的流程。适配器未提供输入证据时，`usage.json` 记录 `input_evidence: unavailable`，通用重放复核继续运行。
 
 `interaction_calibration` 事件记录基于公开故障描述触发的短输入校准。角色可用该事件找到可交互对象及其运行时状态，再提出独立的故障重放。校准样本只用于定位输入和观测入口。
 
@@ -158,7 +160,7 @@ python -m gameplay_agent.trajectory "$run" --out ..\outputs\review
 
 追加诊断优先调用已启用的引擎重放。实际读数随诊断交接，即使这次重放未能形成冻结检查。复核可以提交结构化报告，也可以提交文字报告与明确的布尔型 `revise`。两种形式都保留复核意见供复修使用。
 
-- `experiment.json` 的 `candidate` 指向候选工程。`checks_passed` 要求至少一条冻结目标检查在修复前失败、在保存后的候选上通过，并且目标和回归检查全部通过。`checks_failed` 表示实测有失败，`inconclusive` 表示证据不足，`no_changes` 表示游戏文件与初始输入一致。评测入口仍能为无改动候选记录官方成绩。
+- `experiment.json` 的 `candidate` 指向候选工程。引导式交互复核中，`checks_passed` 要求可信目标恢复且全部适用的可信及派生检查通过。`local_only` 表示仅有局部支持，`inconclusive` 表示未决，`checks_failed` 表示保留版本存在回归。`no_changes` 单列无变化情形。其他策略仍按原冻结检查判定。外部成绩由独立评测产生。
 - `changes.json` 列出新增、修改、移除的文件和修改前后 SHA-256。记录基于暂存后的源工程副本。
 - `diagnosis_and_repair.json` 记录定位假设、检查、复核意见及所保留的候选。`evidence_graph.json` 与 `events.jsonl` 可追到原生读取和具体编辑。`usage.json` 保存调用数、用量和耗时。
 - `events.jsonl` 记录报告轮次、回复截断、基线重测、阶段耗尽和每轮复修的预算分配。诊断缺少有效报告时，已取得的工具读数仍可进入修复阶段，交接状态标为 `observations_only`。`reflection.attempts` 分别记录尝试写入的路径和实际字节发生变化的路径。

@@ -252,7 +252,8 @@ def _commit_trial(harness, item, edit, digest, report):
         return {"status": "rejected", "reason": output[:200]}
     if hashlib.sha256(source.read_bytes()).hexdigest() != report["tested_sha256"]:
         return {"status": "superseded", "reason": "Saved content differs from the isolated trial."}
-    return {"status": "retained", "write_event": harness.observation_id}
+    return {"status": "retained", "scope": "local", "candidate_role": "proposal",
+            "write_event": harness.observation_id}
 
 
 def _decide(harness, item, edit, timing, digest, context, excerpts, report, allowance):

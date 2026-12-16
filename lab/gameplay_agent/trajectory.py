@@ -75,10 +75,14 @@ def _issue(event):
         return "输出达到上限"
     if kind == "baseline_replan" and event.get("adopted") is False:
         return "复现未得到失败目标"
+    if kind in ("behavior_retry", "unqualified_target"):
+        rows = event.get("gaps") or event.get("assessments") or [{}]
+        return "证据待补充 · " + rows[0].get("reason", "unobserved")
     if kind in ("replay_checks_skipped", "diagnostic_checks_skipped", "diagnostic_probes_skipped"):
         return "未采用部分检查或探针"
     if kind in ("baseline", "candidate_checks"):
-        checks = event.get("checks", [])
+        checks = [row for row in event.get("checks", [])
+                  if row.get("assessment", {}).get("authority") != "diagnostic"]
         if kind == "baseline":
             targets = [r for r in checks if r["check"]["purpose"] == "target"]
             if not targets:
@@ -92,6 +96,8 @@ def _issue(event):
                 return f"失败 {failed} · 未测得 {missing}"
     if kind == "reflection_decision" and event.get("rolled_back"):
         return "已回滚 · " + event["route"]
+    if kind == "reflection_decision" and event.get("diagnostic_conflicts"):
+        return "诊断读数冲突，需独立核查"
     if kind == "reflection_decision" and event.get("route") == "persist_repair":
         return "未检测到持久化修改"
     if kind == "handoff" and event.get("stage") == "review" and event.get("report", {}).get("revise"):
@@ -115,6 +121,8 @@ def _investigate(row, reason):
         return "replay_review.py · _bound_check", "核对原始输入、物理帧、样本编号和读数类型。标量、区间与数组不能互换。"
     if kind == "baseline" and not row["data"].get("checks"):
         return "harness.py · execute", "本轮没有冻结任何检查。查看诊断报告和预检反馈，区分持久化修改与独立验收。"
+    if kind in ("behavior_retry", "unqualified_target"):
+        return "behavior.py · assess", "核对公开依据、真实动作、前置事件和有效时长，缺测与行为失败分开处理。"
     if kind in ("baseline", "baseline_replan", "replay_checks_skipped"):
         return "harness.py · _reproduce", "先核对原工程是否实际执行了输入，再查提交的目标样本是否绑定到对应读数。"
     if kind == "candidate_checks":

@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
 
+from . import behavior
 from .evidence import replay_match
 from .evidence_graph import request_key
 from .replay import coordinate, observation_index, samples, scene_path
@@ -16,10 +17,24 @@ from .workspace import IGNORED, Workspace
 
 DESCRIPTION = (
     'args {check_index,path,change:{tool:"set_observed_value" or "ue_set_level_value",args:{path,...}}}. '
-    'Run the frozen failed target on a separate candidate, try one declared edit and replay again. '
+    'Run a trusted failed target on a separate candidate, try one declared edit and replay again. '
     'Promote the verified file only if the aligned target passes and previously passing or observed peer '
     'checks are preserved. The original source and rejected files are untouched.'
 )
+
+
+def _trusted(harness, index):
+    authority = getattr(harness, "check_authority", None)
+    return authority is None or authority[index] in ("hard", "behavior")
+
+
+def _applicable(harness, index, spec, output):
+    if not harness.target_measured(spec, output):
+        return False
+    contract = getattr(harness, "contract", None)
+    if contract and harness.check_authority[index] == "behavior" and spec["tool"] in harness.interactions:
+        return behavior.assess(contract, spec, output, aligned=True)["authority"] == "behavior"
+    return True
 
 
 def opportunities(harness, rows):
@@ -36,7 +51,7 @@ def opportunities(harness, rows):
     for i, row in enumerate(rows):
         spec = row["check"]
         name = spec["tool"]
-        if (row["matched"] is not False or spec["purpose"] != "target"
+        if (row["matched"] is not False or spec["purpose"] != "target" or not _trusted(harness, i)
                 or observation_index(spec) is None or name not in registry.replay_tools
                 or name in registry.disabled or name not in registry.tools):
             continue
@@ -87,10 +102,13 @@ def measure_guards(guards, outputs, observe):
 
 def _protect(harness, spec, before, target):
     key = request_key(spec)
-    related = [row for row in harness.frozen_checks if request_key(row) == key]
-    covered = {observation_index(row) for row in related}
+    related = [(i, row) for i, row in enumerate(harness.frozen_checks) if request_key(row) == key]
+    # A diagnostic threshold must not re-enter as an inferred peer constraint.
+    covered = {observation_index(row) for _, row in related}
     guards = [guard for (request, _), guard in harness.guards.items() if request == key]
-    for row in related:
+    for i, row in related:
+        if not _trusted(harness, i):
+            continue
         index = observation_index(row)
         if (index is not None and index < len(before) and "value" in before[index]
                 and replay_match(before[index]["value"], row["expect"]) is True):
@@ -128,6 +146,8 @@ def verify_owner_edit(harness, args, _timeout):
             or not editor or not editor.writable or not editor.single_destination or editor.contextual):
         raise ValueError("Select a frozen target and an enabled single-declaration trial editor")
     spec = harness.frozen_checks[index]
+    if not _trusted(harness, index):
+        raise ValueError("A diagnostic observation cannot authorize promotion of an owner edit")
     target_index = observation_index(spec)
     replay_tool = harness.modules.tools.get(spec["tool"])
     if (spec["tool"] not in harness.modules.replay_tools or spec["tool"] in harness.modules.disabled
@@ -162,7 +182,7 @@ def verify_owner_edit(harness, args, _timeout):
             raise ValueError("The selected target index is outside the replay result")
         target = before[target_index]
         if (target["physics_tick"] is None or "value" not in target
-                or not harness.target_measured(spec, before_output)
+                or not _applicable(harness, index, spec, before_output)
                 or replay_match(target["value"], spec["expect"]) is not False):
             return json.dumps({**receipt, "status": "inconclusive", "reason": "Target was not measured failing at a known tick"})
         guard_specs, derived = _protect(harness, spec, before, target)
@@ -187,7 +207,7 @@ def verify_owner_edit(harness, args, _timeout):
         ])
         target_match = replay_match(observed["value"], spec["expect"]) if observed and "value" in observed else None
         if (target_match is None or coordinate(target) != coordinate(observed)
-                or not harness.target_measured(spec, after_output)
+                or not _applicable(harness, index, spec, after_output)
                 or any(row["matched"] is None for row in guard_results)):
             return json.dumps({**receipt, "status": "inconclusive"})
         if not target_match or any(row["matched"] is False for row in guard_results):

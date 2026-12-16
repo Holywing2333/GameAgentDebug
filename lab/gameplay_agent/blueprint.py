@@ -23,6 +23,14 @@ PATCH_FIELDS = {
 }
 
 
+def directed_edge_check(spec):
+    """Only a typed query on a fully specified edge verifies that connection."""
+    args = spec["args"]
+    return (spec.get("select") == "/connected" and type(spec["expect"]) is bool
+            and bool(args.get("graph")) and "node" not in args and "offset" not in args
+            and isinstance(args.get("edge"), dict) and args["edge"].keys() == PATCH_FIELDS["add_links"])
+
+
 class Blueprint:
     def __init__(self, root, run):
         self.editor = root / "Engine/Binaries/Win64/UnrealEditor-Cmd.exe"
@@ -186,9 +194,7 @@ class Blueprint:
         hint = ("A graph page is an array, e.g. /0/title or /0/pins/0/0. For wiring use graph and "
                 "edge:{from_node,from_pin,to_node,to_pin} without node or offset, select /connected, boolean expect.")
         if "edge" in args:
-            if (pointer != "/connected" or type(spec["expect"]) is not bool or not args.get("graph")
-                    or "node" in args or "offset" in args or not isinstance(args["edge"], dict)
-                    or args["edge"].keys() != PATCH_FIELDS["add_links"]):
+            if not directed_edge_check(spec):
                 raise ValueError(hint)
         elif not pointer.split("/")[1].isdecimal():
             raise ValueError(hint)
@@ -333,7 +339,7 @@ class Blueprint:
             'Check the desired connection with select "/connected" and boolean expect. '
             "Pin names alone cannot distinguish a wired input from an unused one.",
             False, self.invoke, native=True, requires_engine=self._graph_requires_engine,
-            require_target_selector=True, validate_check=self.validate_check)
+            require_target_selector=True, validate_check=self.validate_check, structural_predicate=directed_edge_check)
         modules.tools["bp_edit"] = Tool(
             "args {path, patch:{graph,add_nodes?,remove_links?,add_links?}}. Omitted operation lists are empty. "
             "Optional add_nodes uses [{id,function}]. Only add nodes that the actual gameplay fix needs. "

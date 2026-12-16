@@ -57,6 +57,13 @@ class ReaderTests(unittest.TestCase):
         self.source.write_text(SOURCE.replace("0.5", "0.75"))
         self.assertIsNone(plan(self.ws, self.args, self.item))
 
+    def test_single_use_alias_keeps_the_edit_on_its_definition(self):
+        source = SOURCE.replace("return temperature(x * 0.5) >=", "var sample := temperature(x * 0.5)\n    return sample >=")
+        item = paired_readers(source, {"phase": 0.0})
+        self.assertEqual(item["new"].strip(), "var sample := temperature(x)")
+        self.assertIsNone(paired_readers(source.replace("return sample", "emit(sample)\n    return sample"),
+                                         {"phase": 0.0}))
+
     def test_abstain_on_side_effects_unrelated_readers_and_correct_input(self):
         for src in (SOURCE.replace("x * 0.5", "x"),
                     SOURCE.replace("temperature(phase)", "temperature(other)"),

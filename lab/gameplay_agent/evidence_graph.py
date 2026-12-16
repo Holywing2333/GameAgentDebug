@@ -224,10 +224,10 @@ class EvidenceGraph:
             self.counts["compacted_result_chars"] += len(content) - len(summary)
             message["content"] = summary
 
-    def changes(self, checkpoint, indices):
-        """Find the first measured change for each focused subject on the same trace."""
-        changes = []
-        for index in indices[:2]:
+    def compare_changes(self, checkpoint, indices):
+        """Separate the exact checked sample from the first divergence on its subject."""
+        first, triggers = [], []
+        for index in indices:
             old_check, new_check = checkpoint.checks.get(index), self.checks.get(index)
             if old_check is None or new_check is None:
                 continue
@@ -239,22 +239,34 @@ class EvidenceGraph:
             if focus is None or focus.kind != "observation":
                 continue
 
-            def aligned(batch):
-                return {(n.data["step"], n.data["property"]): n.data for n in batch.nodes.values()
-                        if n.kind == "observation" and n.data["object"] == focus.data["object"]
-                        and n.data["path"] == focus.data["path"]}
-
-            before, after = aligned(old), aligned(new)
-            for step, prop in sorted(before.keys() & after.keys()):
-                key = (step, prop)
-                a, b = before[key], after[key]
-                point = coordinate(a)
-                if point is not None and point == coordinate(b) and _encode(a["value"]) != _encode(b["value"]):
-                    changes.append({"check_index": index, "object": focus.data["object"], "step": step,
-                                    "property": prop, "before": a["value"], "after": b["value"],
-                                    "before_event": old.event, "after_event": new.event})
+            # Selectors follow replay order, including repeated reads of the same
+            # property in one step. Never attribute a later change to this check.
+            earliest = None
+            for selector, key in new.selectors.items():
+                left, right = old.nodes.get(old.selectors.get(selector)), new.nodes.get(key)
+                if left and right and left.kind == right.kind == "observation":
+                    a, b = left.data, right.data
+                    if (a["object"] == b["object"] == focus.data["object"]
+                            and a["path"] == b["path"] == focus.data["path"]
+                            and a["step"] == b["step"] and a["property"] == b["property"]
+                            and coordinate(a) is not None and coordinate(a) == coordinate(b)
+                            and _encode(a["value"]) != _encode(b["value"])):
+                        delta = {"check_index": index, "object": b["object"], "step": b["step"],
+                                 "property": b["property"], "before": a["value"], "after": b["value"],
+                                 "before_event": old.event, "after_event": new.event, "select": selector,
+                                 "before_tick": a["physics_tick"], "after_tick": b["physics_tick"]}
+                        earliest = earliest or delta
+                        if key == new_check.destination and left.id == old_check.destination:
+                            triggers.append(delta)
+                if key == new_check.destination:
                     break
-        return changes
+            if earliest:
+                first.append(earliest)
+        return first, triggers
+
+    def changes(self, checkpoint, indices):
+        """Return the earliest aligned change for callers requesting only context."""
+        return self.compare_changes(checkpoint, indices)[0]
 
     def _view(self):
         nodes, links = {}, []

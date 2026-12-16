@@ -13,9 +13,8 @@ ASSIGN = re.compile(r"\b([A-Za-z_]\w*)\s*(?:[-+*/|&^]?=(?!=)|\+\+|--)")
 
 SOURCE_GUIDANCE = (
     "The prior diagnosis is a hypothesis. Inspect the supplied numbered source before repeating a read. "
-    "Follow the actual update order across callbacks, including all writers of a branch condition. "
-    "A prior update may already make a later comparison false. Check that the proposed fix executes "
-    "on the failing path and preserves other paths. Prefer one authoritative state calculation. "
+    "Compare the actual execution order with the required transitions. Identify where competing "
+    "explanations predict different effects. Check affected and unaffected paths separately. "
     "Line numbers and the first space following the colon are display prefixes."
 )
 GRAPH_GUIDANCE = (
@@ -41,8 +40,8 @@ def graph_assignment(stage):
                 "Follow next_offset until both ends of each relevant connection are visible. "
                 "Hand off observed source and destination pins for each affected edge. "
                 "Use separate desired edge checks with select /connected and boolean expect for each "
-                "changed branch. For a reversible or repeated interaction, check both directions including "
-                "a transition that starts partway through another one. A regression must already pass on "
+                "changed branch. Derive the relevant transitions and exclusions from the task, including "
+                "the conditions under which each can occur. A regression must already pass on "
                 "the original graph and represent behavior that should remain unchanged. Prefer a separate "
                 "unaffected connection over the complementary input of the operation under investigation.")
     if stage == "repair":
@@ -54,10 +53,8 @@ def graph_assignment(stage):
                 "does not establish a correct value. When needed, look up an actual SDK function using "
                 "bp_functions if available. Use planning.sdk_shape_matches to reuse operations already seen "
                 "elsewhere in this asset. For divergent behavior on paths with convergent_exec, trace each "
-                "path's inputs, transformations, writes and subsequent side effects. A shared write with a "
-                "single data input cannot choose different input values by execution pin alone. If only one "
-                "path needs a different write, consider keeping the shared operation intact for the other "
-                "path and redirecting just the affected output to a separate call. Compare execution_successors "
+                "path's inputs, transformations, writes and subsequent side effects. Shared destinations "
+                "can be intentional. Justify each proposed edit from required behavior. Compare execution_successors "
                 "for each path. Derive the meaning of each output from branch_inputs. Leave unchanged edges "
                 "out of both removal and addition lists. A function with execution_pins:[] only supplies data. Bind generic "
                 "container or object pins before dependent pins. Wire new nodes by alias within the same patch.")
@@ -337,17 +334,23 @@ def _state_carryover(sources, focus):
 def _inverted_cache_hit(guard, before, new, field):
     """Recognize a simple inverse comparison that still returns the same stale field."""
     identifier = r"(?:(?:self|this)(?:\.|->))?\w+"
-    comparison = re.compile(r"if\s*\(?\s*("+identifier+r")\s*(!=|==)\s*("+identifier+r")\s*\)?\s*[:{]?")
-    test = comparison.fullmatch(guard)
+    comparison = re.compile(r"if\s*\(?\s*(?:(not\b|!)\s*\(\s*)?("+identifier+r")\s*(!=|==)\s*("+identifier+r")\s*\)?\s*\)?\s*[:{]?")
+
+    def condition(line):
+        match = comparison.fullmatch(line)
+        if match:
+            negate, left, op, right = match.groups()
+            return frozenset((left, right)), (op == "==") != bool(negate)
+
+    test = condition(guard)
     if not test or not before or not any(field in ASSIGN.findall(line) for line in before[1]):
         return False
     lines = new.splitlines()
     at = len(before[0])-1
     if lines[:at] != before[0][:at] or len(lines) <= at+1:
         return False
-    opposite = comparison.fullmatch(lines[at].strip())
-    if (not opposite or opposite[2] == test[2]
-            or {test[1], test[3]} != {opposite[1], opposite[3]}):
+    opposite = condition(lines[at].strip())
+    if not opposite or opposite[0] != test[0] or opposite[1] == test[1]:
         return False
     body = [line.strip() for line in lines[at+1:] if line.strip() not in ("", "{")]
     return bool(body and re.fullmatch(r"return\s+(?:(?:self|this)(?:\.|->))?"+re.escape(field)+r"\s*;?",

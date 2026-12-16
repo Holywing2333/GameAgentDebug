@@ -7,7 +7,7 @@
 <polygon fill="#000" points="400.00,147.00 394.82,135.08 405.18,135.08"/>
 <polyline fill="none" stroke="#000" stroke-width="2" points="68.00,147.00 732.00,147.00 732.00,241.00 68.00,241.00 68.00,147.00"/>
 <text x="400" y="185.84" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="24">观测事件</text>
-<text x="400" y="218.48" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="24">步骤、相位、相对物理步号、读数</text>
+<text x="400" y="218.48" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="24">场景、相位、物理步号与读数</text>
 <polyline fill="none" stroke="#000" stroke-width="2" points="400.00,241.00 400.00,283.00"/>
 <polyline fill="none" stroke="#000" stroke-width="2" points="197.00,283.00 603.00,283.00"/>
 <polyline fill="none" stroke="#000" stroke-width="2" points="197.00,283.00 197.00,330.00"/>
@@ -29,7 +29,7 @@
 <text x="197" y="593.46" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="23">实例、模板或脚本</text>
 <polyline fill="none" stroke="#000" stroke-width="2" points="436.00,515.00 770.00,515.00 770.00,625.00 436.00,625.00 436.00,515.00"/>
 <text x="603" y="562.18" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="23">保护项提取</text>
-<text x="603" y="593.46" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="23">已有检查与派生检查</text>
+<text x="603" y="593.46" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="23">可信检查与派生保护</text>
 <polyline fill="none" stroke="#000" stroke-width="2" points="197.00,625.00 197.00,700.00"/>
 <polygon fill="#000" points="197.00,700.00 191.82,688.08 202.18,688.08"/>
 <polyline fill="none" stroke="#000" stroke-width="2" points="603.00,625.00 603.00,700.00"/>

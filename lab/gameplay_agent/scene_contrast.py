@@ -111,7 +111,7 @@ def _motion(actor, readings):
     for field, series in traces.items():
         values = [value for _, value in series]
         extent = max(values) - min(values)
-        if len(series) == 9 and extent > span:
+        if len(series) >= 5 and extent > span:
             best = {"axis": field, "tick_value": series}
             span = extent
     return best
@@ -128,7 +128,7 @@ def _motion_matches(subject, other):
     spans = []
     for item in (subject, other):
         trace = item.get("tick_value", [])
-        if len(trace) != 9 or any(b[0] <= a[0] for a, b in zip(trace, trace[1:])):
+        if len(trace) < 5 or any(b[0] <= a[0] for a, b in zip(trace, trace[1:])):
             return False
         values = [value for _, value in trace]
         if not all(math.isfinite(value) for value in values):

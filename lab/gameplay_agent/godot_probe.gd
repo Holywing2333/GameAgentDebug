@@ -1,11 +1,21 @@
 extends SceneTree
-## Short public gameplay experiment. Scene and actions come from a JSON file.
+## One continuous public gameplay route. All limits are checked before launch.
 
 const COMPONENTS := {
 	TYPE_VECTOR2: "xy", TYPE_VECTOR2I: "xy",
 	TYPE_VECTOR3: "xyz", TYPE_VECTOR3I: "xyz",
 	TYPE_VECTOR4: "xyzw", TYPE_VECTOR4I: "xyzw", TYPE_COLOR: "rgba",
 }
+
+var _origin_tick: int
+var _game_seconds := 0.0
+var _paused_ticks := 0
+var _scene_epoch := 0
+var _scenes := []
+var _held := {}
+var _stream := []
+var _monitors := {}
+var _known_nodes := {}
 
 
 class PhysicsRay extends Node:
@@ -97,6 +107,8 @@ func _input_actions() -> PackedStringArray:
 
 
 func _scene_nodes(limit: int = 64) -> Array[Node]:
+	if current_scene == null:
+		return []
 	var pending: Array[Node] = [current_scene]
 	var cursor := 0
 	while cursor < pending.size() and pending.size() < limit:
@@ -556,7 +568,8 @@ func _sprite_span(node: Node, axis: String) -> Array:
 
 
 func _read_property(node: Node, property_name: String) -> Dictionary:
-	var parts := property_name.split(".", false, 1)
+	var dictionary := property_name.contains("/")
+	var parts := property_name.split("/" if dictionary else ".", false, 1)
 	var member := parts[0]
 	var value: Variant
 	var getter := member.trim_suffix("()")
@@ -578,6 +591,10 @@ func _read_property(node: Node, property_name: String) -> Dictionary:
 			var hint := "" if fields.is_empty() else " (script properties: " + ", ".join(fields) + ")"
 			return {"error": "Missing property: " + property_name + hint}
 		value = node.get(StringName(member))
+	if dictionary:
+		if not value is Dictionary or not value.has(parts[1]):
+			return {"error": "Missing dictionary key: " + property_name}
+		return {"value": _value(value[parts[1]])}
 	if parts.size() == 2:
 		var axes: String = COMPONENTS.get(typeof(value), "")
 		var component := axes.find(parts[1])
@@ -587,10 +604,92 @@ func _read_property(node: Node, property_name: String) -> Dictionary:
 	return {"value": _value(value)}
 
 
-func _wait_frames(count: int) -> void:
-	for tick in range(count):
-		await physics_frame
-	await process_frame
+func _tick() -> int:
+	return Engine.get_physics_frames() - _origin_tick
+
+
+func _clock() -> void:
+	if paused:
+		_paused_ticks += 1
+	else:
+		_game_seconds += Engine.time_scale / Engine.physics_ticks_per_second
+
+
+func _scene_path() -> String:
+	return current_scene.scene_file_path if current_scene != null else ""
+
+
+func _stamp() -> Dictionary:
+	return {"physics_tick": _tick(), "game_seconds": _game_seconds, "paused": paused,
+		"scene": _scene_path(), "scene_epoch": _scene_epoch}
+
+
+func _transition() -> void:
+	_scene_epoch += 1
+	_known_nodes.clear()
+	if _scenes.size() == 16:
+		_scenes.remove_at(1)
+	_scenes.append(_stamp())
+	# Some scene changes release inputs. Restore only a missing press, never re-trigger a held action.
+	var resume := []
+	for action in _held:
+		if InputMap.has_action(action) and not Input.is_action_pressed(action):
+			resume.append(action)
+	if not resume.is_empty():
+		_dispatch(resume, true, -1)
+
+
+func _read(address: String, field: String, condition := false, hint := true) -> Dictionary:
+	match field:
+		"@scene": return {"value": _scene_path()}
+		"@paused": return {"value": paused}
+		"@game_seconds": return {"value": _game_seconds}
+		"@physics_tick": return {"value": _tick()}
+	var node: Node
+	if address.begins_with("@autoload/"):
+		var name := address.trim_prefix("@autoload/")
+		if ProjectSettings.has_setting("autoload/" + name):
+			node = root.get_node_or_null(NodePath(name))
+		if node == null:
+			return {"error": "Missing project autoload: " + name}
+	elif current_scene == null:
+		return {"error": "Scene transition in progress"}
+	else:
+		node = current_scene.get_node_or_null(NodePath(address))
+		if node == null:
+			if _known_nodes.has(address):
+				return {"error": "Previously observed node left the scene: " + address}
+			if ProjectSettings.has_setting("autoload/" + address):
+				return {"error": "Use @autoload/" + address + " for this project singleton"}
+			var label := "Missing condition node: " if condition else "Missing node: "
+			return {"error": label + address + (_node_hint(address) if hint else "")}
+		_known_nodes[address] = true
+	return _read_property(node, field)
+
+
+func _monitor() -> void:
+	# Keep the first sample, first change and a short tail independently for each field.
+	for address in _monitors:
+		var state: Dictionary = _monitors[address]
+		var parts := str(address).split(":", true, 1)
+		var value := _read(parts[0] if parts.size() == 2 else ".", parts[-1], false, false)
+		var point := {"physics_tick": _tick(), "scene_epoch": _scene_epoch}
+		if value.has("error"):
+			if not state.has("first_error"):
+				point["error"] = str(value.error).left(160)
+				state["first_error"] = point
+			continue
+		point["value"] = value.value
+		if not state.has("first"):
+			state["first"] = point
+		elif state.last.value != value.value:
+			state.changes += 1
+			if state.changes == 1:
+				state["first_change"] = point
+			if state.recent.size() == 3:
+				state.recent.pop_front()
+			state.recent.append(point)
+		state["last"] = point
 
 
 func _condition_match(value: Variant, expected: Variant) -> Variant:
@@ -603,52 +702,90 @@ func _condition_match(value: Variant, expected: Variant) -> Variant:
 	return null
 
 
-func _wait_until(step: Dictionary, count: int, index: int, start_tick: int) -> Dictionary:
-	if not step.has("until"):
-		await _wait_frames(count)
-		return {}
-	var condition: Dictionary = step.until
-	var node_path := str(condition.get("node", "."))
-	var property_name := str(condition.observe)
-	var observed: Variant
-	var met := false
-	var unavailable := ""
-	for frame in range(count):
+func _test(condition: Dictionary) -> Dictionary:
+	var reading := _read(condition.get("node", "."), condition.observe, true)
+	if reading.has("error"):
+		return reading
+	var matches: Variant = _condition_match(reading.value, condition.expect)
+	if matches == null:
+		return {"error": "Incompatible condition value for " + condition.observe}
+	return {"value": matches, "observed": reading.value}
+
+
+func _wait_until(step: Dictionary, count: int) -> Dictionary:
+	var result := {}
+	var deadline := _tick() + count
+	while _tick() < deadline:
 		await physics_frame
 		await process_frame
-		var node := current_scene.get_node_or_null(NodePath(node_path)) if current_scene != null else null
-		if node == null:
-			unavailable = "Missing condition node: " + node_path + _node_hint(node_path)
-			break
-		var reading := _read_property(node, property_name)
-		if reading.has("error"):
-			unavailable = reading.error
-			break
-		observed = reading.value
-		var matches: Variant = _condition_match(observed, condition.expect)
-		if matches == null:
-			unavailable = "Incompatible condition value for " + property_name
-			break
-		met = matches
-		if met:
-			break
-	var row := {"step": index, "node": node_path, "property": "until(" + property_name + ")",
-		"physics_tick": Engine.get_physics_frames() - start_tick}
-	if unavailable.is_empty():
-		row.merge({"value": met, "observed": observed})
-	else:
-		row["error"] = unavailable
-	return row
+		if step.has("until") and current_scene != null:
+			result = _test(step.until)
+			if result.get("value", false) or result.has("error"):
+				break
+	if step.has("until") and current_scene == null:
+		result = {"error": "Scene transition in progress at deadline"}
+	return result
 
 
-func _send_inputs(actions: Array, pressed: bool) -> void:
+func _dispatch(actions: Array, pressed: bool, step: int) -> void:
+	_stream.append({"step": step, "actions": actions, "pressed": pressed, "physics_tick": _tick()})
 	for action in actions:
+		if pressed:
+			_held[action] = true
+		else:
+			_held.erase(action)
 		var event := InputEventAction.new()
 		event.action = action
 		event.pressed = pressed
 		event.strength = 1.0 if pressed else 0.0
 		Input.parse_input_event(event)
 	Input.flush_buffered_events()
+
+
+func _steer(step: Dictionary, index: int, events: Array) -> Dictionary:
+	# Straight-line feedback on two explicitly addressed visible actors. Only ordinary input changes.
+	var policy: Dictionary = step.steer
+	var end := _tick() + int(step.frames)
+	var active := []
+	var epoch := _scene_epoch
+	var changes := 0
+	var reason := "deadline"
+	while _tick() < end:
+		if current_scene == null or epoch != _scene_epoch:
+			reason = "scene_changed"
+			break
+		var actor := current_scene.get_node_or_null(NodePath(policy.actor)) as Node2D
+		var target := current_scene.get_node_or_null(NodePath(policy.target)) as Node2D
+		if actor == null or target == null or not actor.is_visible_in_tree() or not target.is_visible_in_tree():
+			reason = "visible_nodes_required"
+			break
+		var difference := target.global_position - actor.global_position
+		var wanted := []
+		if absf(difference.x) > float(policy.tolerance):
+			wanted.append(policy.x[int(difference.x > 0)])
+		if absf(difference.y) > float(policy.tolerance):
+			wanted.append(policy.y[int(difference.y > 0)])
+		if wanted.is_empty():
+			reason = "within_tolerance"
+			break
+		if active != wanted:
+			if changes >= 8:
+				reason = "direction_change_limit"
+				break
+			changes += 1
+			var release := active.filter(func(a): return a not in wanted)
+			var press := wanted.filter(func(a): return a not in active)
+			if not release.is_empty():
+				_dispatch(release, false, index)
+			if not press.is_empty():
+				events.append({"step": index, "actions": press, "physics_tick": _tick()})
+				_dispatch(press, true, index)
+			active = wanted
+		await physics_frame
+		await process_frame
+	if not active.is_empty():
+		_dispatch(active, false, index)
+	return {"step": index, "reason": reason, "physics_tick": _tick(), "changes": changes}
 
 
 func _replay() -> void:
@@ -665,19 +802,40 @@ func _replay() -> void:
 		_fail("Could not load scene")
 		return
 	await scene_changed
-	var start_tick := Engine.get_physics_frames()
+	_origin_tick = Engine.get_physics_frames()
+	physics_frame.connect(_clock)
+	_scenes.append(_stamp())
+	scene_changed.connect(_transition)
+	for address in spec.get("monitor", []):
+		_monitors[address] = {"changes": 0, "recent": []}
+	if not _monitors.is_empty():
+		_monitor()
+		process_frame.connect(_monitor)
 	var input_actions := _input_actions()
 	var scene_methods := _scene_methods()
 	var observations := []
 	var input_events := []
+	var skipped_steps := []
+	var steering := []
 	var sample_bodies: bool = spec.get("sample_bodies", false)
 	var start_bodies := _body_positions() if sample_bodies else {}
 	var context := _scene_context() if sample_bodies else {}
 	for index in range(spec.steps.size()):
 		var step: Dictionary = spec.steps[index]
 		var condition_result: Dictionary = {}
+		if step.has("when"):
+			var gate := _test(step.when)
+			if not gate.get("value", false):
+				gate.merge({"step": index, "physics_tick": _tick()})
+				skipped_steps.append(gate)
+				if step.has("until"):
+					var skipped := _stamp()
+					skipped.merge({"step": index, "node": step.until.get("node", "."),
+						"property": "until(" + step.until.observe + ")", "error": "Step skipped by when"})
+					observations.append(skipped)
+				continue
 		if step.has("wait"):
-			condition_result = await _wait_until(step, int(step.wait), index, start_tick)
+			condition_result = await _wait_until(step, int(step.wait))
 		elif step.has("ray"):
 			var ray := await _ray(step.ray)
 			if ray.has("error") and not spec.get("allow_partial", false):
@@ -687,9 +845,15 @@ func _replay() -> void:
 			if measure == "hit" and ray.has("value"):
 				ray["distance"] = ray.value
 				ray["value"] = ray.distance != null
-			ray.merge({"step": index, "node": str(step.ray.origin), "property": "ray_" + measure,
-				"physics_tick": Engine.get_physics_frames() - start_tick})
+			ray.merge({"step": index, "node": str(step.ray.origin), "property": "ray_" + measure})
+			ray.merge(_stamp())
 			observations.append(ray)
+		elif step.has("steer"):
+			for action in step.steer.x + step.steer.y:
+				if not InputMap.has_action(action):
+					_fail("Unknown steering action: " + str(action))
+					return
+			steering.append(await _steer(step, index, input_events))
 		elif step.has("action") or step.has("input"):
 			var actions: Array = step.input if step.has("input") else [step.action]
 			for action in actions:
@@ -697,18 +861,18 @@ func _replay() -> void:
 					_fail("Unknown InputMap action: " + str(action) + ". Available: " + ", ".join(input_actions))
 					return
 			var press: bool = step.get("pressed", true)
-			var tick := Engine.get_physics_frames() - start_tick
-			_send_inputs(actions, press)
+			var tick := _tick()
+			_dispatch(actions, press, index)
 			if press:
 				input_events.append({"step": index, "actions": actions, "physics_tick": tick})
 			if step.has("input"):
-				condition_result = await _wait_until(step, int(step.frames), index, start_tick)
-				_send_inputs(actions, false)
+				condition_result = await _wait_until(step, int(step.frames))
+				_dispatch(actions, false, index)
 		else:
-			if current_scene == null:
-				_fail("Scene has exited")
-				return
 			if step.has("call"):
+				if current_scene == null:
+					_fail("Scene has exited")
+					return
 				var node_path := str(step.get("node", "."))
 				var node := current_scene.get_node_or_null(NodePath(node_path))
 				if node == null:
@@ -729,9 +893,8 @@ func _replay() -> void:
 					if reading.is_empty():
 						_fail("Missing or non-scalar value at capture pointer: " + pointer)
 						return
-					reading.merge({"step": index, "node": node_path,
-						"property": str(step["call"]) + "()" + pointer,
-						"physics_tick": Engine.get_physics_frames() - start_tick})
+					reading.merge({"step": index, "node": node_path, "property": str(step["call"]) + "()" + pointer})
+					reading.merge(_stamp())
 					observations.append(reading)
 			else:
 				var properties: Array = step.observe if step.observe is Array else [step.observe]
@@ -739,25 +902,35 @@ func _replay() -> void:
 					var address := str(member).split(":", true, 1)
 					var node_path := address[0] if address.size() == 2 else str(step.get("node", "."))
 					var property_name := address[-1]
-					var node := current_scene.get_node_or_null(NodePath(node_path))
-					var reading := _read_property(node, property_name) if node != null else {
-						"error": "Missing node: " + node_path + _node_hint(node_path)
-					}
+					var reading := _read(node_path, property_name)
 					if reading.has("error") and not spec.get("allow_partial", false):
 						_fail(reading.error)
 						return
-					reading.merge({"step": index, "node": node_path, "property": property_name,
-						"physics_tick": Engine.get_physics_frames() - start_tick})
+					reading.merge({"step": index, "node": node_path, "property": property_name})
+					reading.merge(_stamp())
 					observations.append(reading)
 		if not condition_result.is_empty():
 			if condition_result.has("error") and not spec.get("allow_partial", false):
 				_fail(condition_result.error)
 				return
+			condition_result.merge({"step": index, "node": step.until.get("node", "."),
+				"property": "until(" + step.until.observe + ")"})
+			condition_result.merge(_stamp())
 			observations.append(condition_result)
+	if not _held.is_empty():
+		_dispatch(_held.keys(), false, spec.steps.size())
 	var result := {
 		"observations": observations, "input_actions": input_actions, "input_events": input_events,
-		"scene_methods": scene_methods,
+		"scene_methods": scene_methods, "action_stream": _stream, "scene_events": _scenes,
+		"replay_timing": {"physics_ticks": _tick(), "ticks_per_second": Engine.physics_ticks_per_second,
+			"game_seconds": _game_seconds, "paused_ticks": _paused_ticks},
 	}
+	if not _monitors.is_empty():
+		result["monitors"] = _monitors
+	if not skipped_steps.is_empty():
+		result["skipped_steps"] = skipped_steps
+	if not steering.is_empty():
+		result["steering"] = steering
 	if sample_bodies:
 		result["body_motion"] = {"before": start_bodies, "after": _body_positions()}
 		result.merge(context)

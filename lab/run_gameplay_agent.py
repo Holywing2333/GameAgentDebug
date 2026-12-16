@@ -96,6 +96,8 @@ def parser(*, project_only=False):
                    help="Include exact model input messages in local logs and reports (may contain private source)")
     p.add_argument("--no-scene-contrast", action="store_true", help="Disable cross-scene motion and support probes")
     p.add_argument("--no-scene-trials", action="store_true", help="Keep the contrasts but skip isolated proposal trials")
+    p.add_argument("--no-component-trials", action="store_true",
+                   help="Keep component observations but skip proposals from the built-in component adapter")
     p.add_argument("--no-interaction-objectives", action="store_true",
                    help="Let scene reviewers select controls directly without a separate objective")
     p.add_argument("--probe-policy", default="adaptive", help="adaptive, fixed, off or a registered plugin policy")
@@ -161,7 +163,7 @@ def assemble(args, run):
                                           spatial_probe=spatial_readers.probe,
                                           counter_uses=transition_window.external_uses,
                                           exploratory_read=exploratory_read,
-                                          trial_components=trial_components,
+                                          trial_components=None if args.no_component_trials else trial_components,
                                           related_scenes=replay.related_scenes, discover_scene=replay.discover_scene,
                                           contrast_scope=replay.contrast_scope,
                                           trial_slots=trial_slots,
@@ -264,6 +266,9 @@ def run_cell(args):
                                                    and tool.interaction.contrast_scenes)
         receipt["scene_trials"] = bool(receipt["scene_contrast_adapters"] and not args.no_scene_trials
                                        and not args.no_ownership and args.reflection_policy == "interaction-review")
+        receipt["component_trial_adapters"] = sorted(name for name, tool in modules.tools.items()
+                                                     if name not in modules.disabled and tool.interaction
+                                                     and tool.interaction.trial_components)
         developer_checks = []
         if args.checks:
             developer_checks, receipt["developer_checks"] = read_developer_checks(args.checks, modules)
@@ -320,6 +325,13 @@ def run_cell(args):
         verified = [*state["after"], *state.get("derived_regressions", [])]
         receipt["verification"] = {**evidence.verification(verified, before=state["before"]),
                                    "review_requested_changes": state.get("review", {}).get("revise")}
+        if harness.check_authority is not None:
+            receipt["verification"]["check_authority"] = list(harness.check_authority)
+            outcome = state.get("reflection", {}).get("outcome", "unresolved")
+            receipt["verification"]["outcome"] = outcome
+            receipt["verification"]["status"] = {
+                "verified": "checks_passed", "local": "local_only", "unresolved": "inconclusive",
+                "regression": "checks_failed"}[outcome]
         if before_files is not None:
             if bugfix_package and "game/project.godot" in before_files:
                 # Compare the delivered game rather than the surrounding task material.

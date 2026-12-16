@@ -6,12 +6,14 @@
 
 [快速开始](#快速开始) · [使用指南](docs/project-guide.md) · [架构与流程](docs/gameplay-agent-architecture.md) · [知识图谱消融](docs/four-arm-study.md)
 
+**0.8.0** 支持连续输入、跨场景观测和分级核验。启用 `--guided-repair --reflection-policy interaction-review` 后，局部提案与普通编辑接受同一组复测。详见[运行方式、证据等级及边界](docs/behavior-verification.md)。本版尚未进行新一轮官方评测。
+
 ## 快速开始
 
 需要 Python **3.11 或更新版本**。从干净克隆运行自带门体工程的预检。预检只准备候选副本和运行凭据，无需密钥或引擎。
 
 ~~~sh
-git clone https://github.com/Holywing2333/GameAgentDebug.git
+git clone --branch codex/trajectory-guided-repair https://github.com/Holywing2333/GameAgentDebug.git
 cd GameAgentDebug
 python -B gameagentdebug.py --source lab/door/godot --task-prompt lab/door/godot/README.md --dry-run
 ~~~
@@ -42,7 +44,7 @@ flowchart TB
         subgraph TEAM["角色协作"]
             direction LR
             DIAG["定位 Agent<br/>只读"] -->|假设与检查| FIX["修复 Agent<br/>候选写入"]
-            FIX -->|候选与读数| REVIEW["复核 Agent<br/>只读"]
+            FIX -->|按需交接候选与读数| REVIEW["复核 Agent<br/>只读"]
         end
         MEMORY["共享证据图<br/>冻结检查与版本"]
         ROUTER["反思控制<br/>复修子目标与回退"]
@@ -89,8 +91,8 @@ python -B lab/gameplay_ablation.py --study four --plan
 
 - **按区分力选择探针。** 先记录各个假设对同一探针的不同预测，优先执行能区分最多候选原因对的探针。相同的玩法症状可以继续追到脚本条件、共享资源或局部实例。
 - **让读数指向持久化编辑位置。** 证据图连接运行状态、场景对象、属性声明及原生引脚。查询只展开局部路径，每个候选都能追溯到原始读取。
-- **用对齐重放验证一个声明。** 同一动作阶段和相对帧的读数才进入差分。Agent 可先在隔离副本中试改一个声明，只有目标恢复且同相位的邻近玩法保留时，才把该资产写入正式候选。
-- **用冻结检查保护正常玩法。** 在写入前记录目标和回归，候选改动后用同一组检查复测。可逆改动触发新回归时，文件和证据版本一起恢复，后续修复围绕实测分歧继续。
+- **用对齐重放验证一个声明。** 同场景、同一动作阶段和可比采样点的读数才进入差分。Agent 可先在隔离副本中试改一个声明，只有目标恢复且同相位的邻近玩法保留时，才把该资产写入正式候选。
+- **用冻结检查保护正常玩法。** 引导式交互复核区分可信要求和诊断猜测。可信项退化且写入可撤销时，恢复文件和证据图。未经核实的读数变化交给复核者。
 - **把长上下文变成按需检索。** 同一候选的多个检查可共享一次重放。重复回放参数用引用交接，旧工具输出保留简短摘录与证据编号。
 
 ## 引擎工具覆盖

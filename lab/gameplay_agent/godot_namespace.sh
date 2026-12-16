@@ -6,6 +6,7 @@ project=$2
 engine=$3
 driver=$4
 spec=$5
+fps=$6
 
 mount -t tmpfs -o size=1G,nosuid,nodev tmpfs "$root"
 mkdir -p "$root"/usr "$root"/etc "$root"/dev "$root"/proc "$root"/tmp "$root"/candidate
@@ -59,5 +60,5 @@ exec chroot "$root" /usr/bin/setpriv --no-new-privs --bounding-set=-all --inh-ca
     chmod -R u+w /tmp/project
     cd /tmp/project
     /godot --headless --path . --import
-    exec /godot --headless --fixed-fps 60 --path . --script /probe.gd -- /spec.json
-'
+    exec /godot --headless --fixed-fps "$1" --path . --script /probe.gd -- /spec.json
+' replay "$fps"

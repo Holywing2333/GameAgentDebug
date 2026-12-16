@@ -11,6 +11,7 @@
 
 /docs/*
 !/docs/gameplay-agent-architecture.md
+!/docs/behavior-verification.md
 !/docs/project-guide.md
 !/docs/three-arm-study.md
 !/docs/four-arm-study.md

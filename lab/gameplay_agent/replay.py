@@ -4,6 +4,8 @@ import json
 from pathlib import PurePosixPath
 import re
 
+MAX_STEP_FRAMES = 7200
+
 
 def observation_index(spec):
     """Return the slot selected by a native scalar check."""
@@ -107,9 +109,9 @@ def normalize_steps(steps):
         if (set(step) != {"watch"} or not isinstance(watch, dict)
                 or watch.keys() - {"node", "observe", "every", "count"}
                 or "observe" not in watch or type(watch.get("every")) is not int
-                or not 1 <= watch["every"] <= 240 or type(watch.get("count")) is not int
+                or not 1 <= watch["every"] <= MAX_STEP_FRAMES or type(watch.get("count")) is not int
                 or not 2 <= watch["count"] <= 16):
-            raise ValueError("watch needs observe, every (1-240 frames), count (2-16), and an optional node.")
+            raise ValueError(f"watch needs observe, every (1-{MAX_STEP_FRAMES} frames), count (2-16), and an optional node.")
         observed = normalize_step({k: v for k, v in watch.items() if k in {"node", "observe"}})
         expanded.append(observed)
         for _ in range(watch["count"] - 1):
@@ -181,7 +183,11 @@ def coordinate(sample):
     """A read-only batch can share a phase; any action or wait opens a new phase."""
     tick = sample.get("physics_tick")
     if "phase" in sample and tick is not None:
-        return sample["phase"], sample.get("checkpoint", tick)
+        position = sample["phase"], sample.get("checkpoint", tick)
+        # The same node address can refer to an entirely different actor after a scene switch.
+        if "scene" in sample:
+            return (*position, sample["scene"], sample.get("scene_epoch", 0))
+        return position
 
 
 def observed_after_step(args, output):

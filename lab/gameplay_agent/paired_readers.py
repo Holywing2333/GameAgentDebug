@@ -1,6 +1,6 @@
 """Contrast a displayed quantity and a threshold decision over a shared input.
 
-Only consider single-return readers. A shifted input can be intentional. A
+Consider direct returns and a single, non-escaping local. A shifted input can be intentional. A
 disagreement is evidence for a review, never permission to change a predicate.
 """
 
@@ -19,7 +19,7 @@ _TICKS = (0, 5, 11, 18, 26, 35, 45, 56, 68, 81, 95, 110, 126, 143, 161, 180, 200
 
 
 def _single_returns(source):
-    """Exclude additional statements, complex bodies, duplicate methods and private calls."""
+    """Resolve an optional single-use local without losing its source coordinates."""
     bodies = {}
     current = None
     for number, line in enumerate(source.splitlines(), 1):
@@ -33,13 +33,29 @@ def _single_returns(source):
         elif current:
             bodies[current].append((line, number))
     for name, body in bodies.items():
-        if len(body) != 2:
+        if len(body) not in (2, 3):
             continue
-        (param, _), (line, num) = body
-        if not line.strip().startswith("return ") or len(line) > 300 or not line.isascii() or "#" in line:
+        param = body[0][0]
+        line, num = body[-1]
+        if not line or not line.strip().startswith("return ") or len(line) > 300 or not line.isascii() or "#" in line:
             continue
         try:
             expr = ast.parse(line.strip()[7:].strip(), mode="eval").body
+            if len(body) == 3:
+                assignment, at = body[1]
+                if not assignment or not assignment.isascii() or len(assignment) > 300 or "#" in assignment:
+                    continue
+                local = re.fullmatch(r"\s+var\s+(\w+)\s*(?::\s*\w*\s*)?=\s*(.+)", assignment)
+                if not local or local[1] == param:
+                    continue
+                rhs = ast.parse(local[2], mode="eval").body
+                if not (isinstance(expr, ast.Compare) and isinstance(expr.left, ast.Name)
+                        and expr.left.id == local[1] and _unary(rhs)):
+                    continue
+                if any(isinstance(n, ast.Name) and n.id == local[1] for n in ast.walk(rhs)):
+                    continue
+                expr.left = rhs
+                line, num = assignment, at
         except (SyntaxError, RecursionError, ValueError):
             continue
         yield name, (param, expr, num, line)
@@ -93,7 +109,8 @@ def paired_readers(source, fields):
         if (not read or read == check or not variable or not _arithmetic(formula, variable, _MATH)
                 or not isinstance(transform, ast.BinOp) or not _arithmetic(transform, param, set())):
             continue
-        start = line.index(line.strip()[7:].strip())
+        start = (line.index(line.strip()[7:].strip()) if line.lstrip().startswith("return ")
+                 else re.search(r"=\s*", line).end())
         left, right = start + transform.col_offset, start + transform.end_col_offset
         return {"field": field, "quantity": read, "decision": check, "absolute": magnitude,
                 "lower": isinstance(expr.ops[0], (ast.Lt, ast.LtE)), "line": number,

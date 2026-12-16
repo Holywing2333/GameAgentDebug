@@ -93,7 +93,8 @@ def _trial(harness, lead, change, probe, control):
         ok, result = harness.observe(change, writable=True)
         if not ok:
             return {"status": "rejected", "reason": result[:300]}
-        return {"status": "retained", "local_effect": effect, "write_event": harness.observation_id,
+        return {"status": "retained", "scope": "local", "candidate_role": "proposal",
+                "local_effect": effect, "write_event": harness.observation_id,
                 "tested_sha256": tested_digest}
 
 
@@ -157,7 +158,7 @@ def _single_hypothesis(lead, motions, source, *, guided=False):
             continue
         values = row["tick_value"]
         hz = row.get("ticks_per_second", 0)
-        if hz <= 0 or len(values) != 9:
+        if hz <= 0 or len(values) < 5:
             continue
         elapsed = (values[-1][0] - values[0][0]) / hz
         cycles = [v for key, v in row["values"].items() if key in ("period", "cycle_seconds", "cycle_duration")]
@@ -335,13 +336,14 @@ def _candidate(lead, decision, control=None):
     if not isinstance(value, str) or len(value) > 150:
         return None
     if "sensor" not in lead:
-        if not re.search(r"period|phase|duration|delay|cycle|speed|frequency", lead["property"], re.I):
+        measured_origin = control and "origin_test" in control
+        if not measured_origin and not re.search(r"period|phase|duration|delay|cycle|speed|frequency", lead["property"], re.I):
             return None
         number = float(value)
         if not math.isfinite(number):
             return None
         if not min(lead["peer_values"]) <= number <= max(lead["peer_values"]):
-            if (not control or not ({"reference_span_per_second", "margin_model"} & control.keys())
+            if (not control or not ({"reference_span_per_second", "margin_model", "origin_test"} & control.keys())
                     or control != _selected_control(lead, decision)):
                 return None
     return {"tool": "set_observed_value", "args": {"path": lead["path"], "value": value,
@@ -355,19 +357,30 @@ def _eligible_leads(harness, contrast):
             or "set_observed_value" in harness.modules.disabled or "scene_decision" not in harness.modules.roles
             or not harness.modules.roles["repair"].writable):
         return {}
-    return {row["path"]: row for row in contrast["leads"] if row.get("declaration", {}).get("anchor")
-            and row["observation_id"] in harness.contrast_probes and harness.task.writable(row["path"])}
+    # Prioritize independent observations over file names. A solitary actionable
+    # lead can still be supported by several comparison actors.
+    def support(row):
+        motion = row.get("motion_match", {})
+        peers = max((c.get("peer_count", 0) for c in row.get("supported_controls", [])), default=0)
+        return len(set(motion.get("observations", ()))), peers
+
+    leads = {}
+    for row in sorted(contrast["leads"], key=support, reverse=True):
+        if (row.get("declaration", {}).get("anchor") and row["observation_id"] in harness.contrast_probes
+                and harness.task.writable(row["path"])):
+            leads.setdefault(row["path"], row)
+    return leads
 
 
 def trial_slots(harness, contrast):
     count = len(_eligible_leads(harness, contrast))
-    return min(count, 3) if count >= 2 else 0
+    return min(count, 3)
 
 
 def trial_contrasts(harness, contrast, allowance):
     """At most one judgment per asset. A later edit invalidates its earlier anchor."""
     leads = _eligible_leads(harness, contrast)
-    if len(leads) < 2 or not harness.write_journal:
+    if not leads or not harness.write_journal:
         return []
     checks = [request_key(row) for row in harness.frozen_checks if row["tool"] in harness.modules.replay_tools]
     reserve = len(set(checks)) if harness.reflection_policy.share_observations else len(checks)
@@ -375,7 +388,7 @@ def trial_contrasts(harness, contrast, allowance):
         reserve = max(reserve, harness.verification_reserve())
     results = []
     document, lines = _requirements(harness) if allowance > 0 else ({}, [])
-    for path in sorted(leads)[:min(3, allowance)]:
+    for path in list(leads)[:min(3, allowance)]:
         lead = leads[path]
         probe = harness.contrast_probes.get(lead["observation_id"])
         report = {key: lead[key] for key in ("path", "object", "property", "observation_id")}

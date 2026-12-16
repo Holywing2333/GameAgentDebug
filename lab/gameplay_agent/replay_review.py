@@ -2,9 +2,10 @@
 
 import json
 from dataclasses import dataclass
+from itertools import combinations
 from typing import Callable
 
-from . import evidence
+from . import behavior, evidence
 from .evidence_graph import request_key
 from .replay import coordinate, samples, scene_path
 
@@ -105,11 +106,11 @@ class Readback:
             if self.input_samples:
                 fired = sorted(self.input_samples)
                 indices = sorted(set(indices[:2] + fired[:3] + fired[-3:]))
-        fields = ("step", "physics_tick", "node", "property", "value", "distance", "hit_node")
+        fields = ("step", "physics_tick", "game_seconds", "scene", "scene_epoch", "node", "property", "value", "distance", "hit_node")
         output = json.loads(self.output)
         context = {key: output[key] for key in ("input_actions", "scene_methods", "body_motion",
                                                "scene_landmarks", "setup_signatures", "scene_properties",
-                                               "startup_comparisons") if key in output}
+                                               "startup_comparisons", "replay_timing", "scene_events") if key in output}
         summary = {"observation_id": self.event, "tool": self.spec["tool"], **context, "samples": [
             {"sample": i, **{field: self.samples[i][field] for field in (*fields, "checkpoint", "observed")
                              if field in self.samples[i]}} for i in indices
@@ -120,7 +121,72 @@ class Readback:
                 row["after_input"] = row["sample"] in self.input_samples
         if self.calibration:
             summary["calibration"] = True
+        if contrasts := monitor_contrasts(output.get("monitors", {})):
+            summary["diagnostic_contrasts"] = contrasts
         return summary
+
+
+def monitor_contrasts(monitors):
+    """Find a broken co-movement in sparse samples, without inferring causality.
+
+    Never carry an old value forward to fill a missing point. The first
+    observed difference is an upper bound on when the separation happened.
+    """
+    traces = {}
+    for name, span in monitors.items():
+        readings = [span.get("first"), span.get("first_change"), *span.get("recent", []), span.get("last")]
+        traces[name] = {(r["scene_epoch"], r["physics_tick"]): r["value"] for r in readings
+                        if r and "physics_tick" in r and "scene_epoch" in r and evidence._number(r.get("value"))}
+    results = []
+    for left, right in combinations(sorted(traces), 2):
+        a, b = traces[left], traces[right]
+        previous, distinct = None, set()
+        for point in sorted(a.keys() & b.keys()):
+            if previous and previous[0] != point[0]:
+                distinct.clear()
+            if a[point] == b[point]:
+                distinct.add(a[point])
+                previous = point
+            elif len(distinct) >= 2:
+                results.append({"signals": [left, right], "scene_epoch": point[0],
+                                "last_equal_tick": previous[1], "last_equal_value": a[previous],
+                                "different_by_tick": point[1], "values": [a[point], b[point]]})
+                break
+            else:
+                distinct.clear()
+        if len(results) == 4:
+            break
+    return results
+
+
+def compact_result(output):
+    """Shorten the model view only. Never renumber slots in the source JSON."""
+    try:
+        data = json.loads(output)
+    except ValueError:
+        return output[:8500]
+    if not isinstance(data, dict) or not isinstance(data.get("observations"), list):
+        return output[:8500]
+    rows = data["observations"]
+    view = {k: data[k] for k in ("input_actions", "replay_timing", "action_stream_sha256",
+                                 "resolved_scene", "scene_events", "monitors", "skipped_steps") if k in data}
+    view["dispatched"] = sorted({a for e in data.get("input_events", []) for a in e["actions"]})
+    view["sample_count"] = len(rows)
+    view["excerpt_by_original_slot"] = {
+        i: {k: row[k] for k in ("node", "property", "value", "error", "physics_tick", "game_seconds", "scene")
+            if k in row} for i, row in enumerate(rows) if i < 4 or i >= len(rows) - 12}
+    for key in ("scene_events", "skipped_steps", "monitors"):
+        if len(json.dumps(view, ensure_ascii=False)) > 8500:
+            view.pop(key, None)
+    return json.dumps(view, ensure_ascii=False, separators=(",", ":"))
+
+
+def input_comparison(before, after):
+    """Same policy does not imply the same executed controls."""
+    a, b = (json.loads(row.output).get("action_stream_sha256") for row in (before, after))
+    if not a or not b:
+        return "unrecorded"
+    return "identical" if a == b else "different"
 
 
 def compare_inputs(before, after):
@@ -134,6 +200,7 @@ def compare_inputs(before, after):
                 return []
         except (AttributeError, TypeError, ValueError):
             return []
+    stream = input_comparison(before, after)
     rows = []
     for index in sorted(before.input_samples & after.input_samples):
         initial, candidate = before.samples[index], after.samples[index]
@@ -151,6 +218,8 @@ def compare_inputs(before, after):
                 "before_tick": initial["physics_tick"], "after_tick": candidate["physics_tick"], "changed": not match}
         if is_ray:
             pair.update(before_hit=initial.get("hit_node"), after_hit=candidate.get("hit_node"))
+        if stream != "unrecorded":
+            pair["action_stream"] = stream
         rows.append(pair)
     # Surface changed rows without dropping their schema or pointer.
     return sorted(rows, key=lambda entry: not entry["changed"])[:8]
@@ -179,7 +248,7 @@ def input_evidence(readbacks):
 
 def _bound_check(row, readbacks, *, require_input):
     fields = {"observation_id", "sample", "purpose", "expect"}
-    if (not isinstance(row, dict) or row.keys() != fields or type(row["observation_id"]) is not int
+    if (not isinstance(row, dict) or row.keys() - {"basis"} != fields or type(row["observation_id"]) is not int
             or type(row["sample"]) is not int):
         raise ValueError("A replay check needs an observation_id, sample, purpose and expected scalar.")
     readback = readbacks.get(row["observation_id"])
@@ -196,6 +265,9 @@ def _bound_check(row, readbacks, *, require_input):
             raise ValueError("Choose a target sample taken after a step that can produce the reported outcome.")
     spec = {**readback.spec, "purpose": row["purpose"], "expect": row["expect"],
             "select": f"/observations/{row['sample']}/value"}
+    if "basis" in row:
+        behavior.validate_basis(row["basis"], row["sample"])
+        spec["basis"] = row["basis"]
     evidence.validate_checks([spec])
     if evidence.replay_match(readback.samples[row["sample"]]["value"], row["expect"]) is None:
         raise ValueError("Use a compatible scalar or numeric interval for the measured replay value.")

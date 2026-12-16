@@ -10,7 +10,7 @@ import re
 import time
 from typing import Callable
 
-from . import evidence, reflection, replay_review, role_handoff
+from . import behavior, evidence, reflection, replay_review, role_handoff
 from .edit_delta import EditGuard
 from .evidence_graph import compact_arguments, request_key
 from .graph_sources import EXTRACTORS, relative
@@ -71,6 +71,8 @@ class Tool:
     validate_check: Callable | None = None
     # Pure, optional advisory for a guided writer. The key includes the actual candidate version.
     review_edit: Callable | None = None
+    # A checked structural fact, as distinct from an arbitrary field on a page.
+    structural_predicate: Callable | None = None
 
 
 class Modules:
@@ -115,6 +117,10 @@ class Harness:
         self.observation_id = 0
         self.write_journal = None
         self.frozen_checks = ()
+        self.pending_checks = ()
+        self.check_authority = None
+        self.graded = guided_repair and self.reflection_policy.input_reproduction
+        self.contract = behavior.Contract.for_task(task) if self.graded and self.interactions else None
         self.guards = {}
         self.guard_results = []
         self.reflection_usage = {"policy": reflection_policy, "shared_check_reads": 0,
@@ -142,6 +148,8 @@ class Harness:
         self.baseline_replay_failure = None
         self.stage_error = None
         self.shared = []
+        self.solver_history = []
+        self.simulation = {"physics_ticks": 0, "game_seconds": 0.0, "elapsed_wall_seconds": 0.0}
         self.started = time.monotonic()
         self.trace = Trace(run, self.started, trace_prompts)
         self.guided_repair = guided_repair
@@ -196,7 +204,7 @@ class Harness:
         if not self.guided_repair or self.limits.native_calls is None:
             return 0
         keys = []
-        for spec in self.frozen_checks:
+        for spec in self.frozen_checks or self.pending_checks:
             tool = self.modules.tools.get(spec["tool"])
             if tool and tool.native and spec["tool"] not in self.modules.disabled:
                 keys.append(request_key(spec))
@@ -260,7 +268,22 @@ class Harness:
         except (ValueError, TypeError, KeyError, OSError) as exc:
             ok, output = False, str(exc)
         self.remaining()
-        if len(output) > 20000:
+        if ok and name in self.modules.replay_tools:
+            # A truncated JSON document destroys all observation pointers. Budget
+            # the dialogue separately from the actual evidence used for checks.
+            if len(output) > 65536:
+                ok, output = False, "Replay result exceeds 65536 characters. Reduce optional discovery or monitoring."
+            else:
+                try:
+                    data = json.loads(output)
+                except ValueError:
+                    data = None
+                if engine_call and isinstance(data, dict) and isinstance(data.get("replay_timing"), dict):
+                    for key in self.simulation:
+                        value = data["replay_timing"].get(key)
+                        if evidence._number(value):
+                            self.simulation[key] += value
+        elif len(output) > 20000:
             output = output[:20000] + "\n[truncated]"
         self.observation_id += 1
         provenance = {"scope": "owner_trial"} if trial_workspace is not None else {"observation_id": self.observation_id}
@@ -275,6 +298,8 @@ class Harness:
 
     def _remember_diagnostic_read(self, spec, output):
         """Retain the read location even if its provisional assertion is withdrawn."""
+        if spec["tool"] in self.interactions and len(output) > 8500:
+            output = replay_review.compact_result(output)
         location = {field: value for field, value in spec["args"].items()
                     if field in ("path", "start", "query", "scene", "object", "property", "graph", "node")}
         self.diagnostic_observations.append({"observation_id": self.observation_id, "tool": spec["tool"],
@@ -439,13 +464,12 @@ class Harness:
             instruction += (" Use the declared actions listed in input_context. Baseline targets must use samples "
                             "marked after_input. Measure the reported outcome and a nearby passing interaction. "
                             "When a calibration started elsewhere in the scene, locate the reported interaction "
-                            "and use a verified local setup or play the approach. For longer routes, sample the "
+                            "and play the approach. For longer routes, sample the "
                             "important transitions as well as the final result.")
         if name in ("repair", "review") and handoff.get("diagnosis", {}).get("reader_consistency"):
             instruction += (" Compare reader_consistency with the cited public requirement. A retained shared_input "
                             "trial changed the decision but preserved the scalar at every sampled tick. Respect "
-                            "explicit offsets or lookahead and retain a supported change unless contrary evidence "
-                            "or a regression is measured. The samples are not a player-facing check.")
+                            "explicit offsets or lookahead. Test the proposal against an independent outcome.")
         if name in ("repair", "review") and handoff.get("diagnosis", {}).get("spatial_consistency"):
             instruction += (" Compare spatial_consistency with the public interaction rule. Confirm that the "
                             "sibling distance and the placement use the same origin. A retained spatial_origin "
@@ -473,8 +497,8 @@ class Harness:
                                 "cannot justify a change. Require an explicit public origin and check restart behavior. "
                                 "Preserve the specified durations. Never infer player success from a setup call.")
             if handoff.get("component_trials"):
-                instruction += (" Examine component_trials first. A retained isolated experiment is already "
-                                "saved. Check the live source before further edits. Address any remaining "
+                instruction += (" Local component proposals can be changed or rejected. Check the live "
+                                "source and judge all edits by the same evidence. Address any remaining "
                                 "prerequisite separately. Do not bypass an activation condition to simulate success.")
         if name in ("repair", "review") and self.guided_repair and handoff.get("diagnosis", {}).get("unconfirmed_guards"):
             instruction += (" The zero-based unconfirmed_guards already failed or lacked readings before any edit. "
@@ -506,13 +530,12 @@ class Harness:
                             "Check whether that sequence reached the reported interaction. Follow the publicly "
                             "required progression beyond the local repair when the task calls for end-to-end play.")
         if handoff.get("scene_trials"):
-            instruction += (" Review scene_trials before editing. A retained local trial is already on disk. "
+            instruction += (" A local scene proposal may already be on disk. "
                             "Its local effect does not prove the full interaction. Use the remaining budget for "
                             "unresolved causes and actual player inputs. Reinspect any changed asset before editing.")
             if getattr(self.task, "progression", ()):
                 instruction += (" Judge each trial against its own required transition in the public progression. "
-                                "Before recommending a reversal, identify contrary evidence, an explicit scope "
-                                "restriction or a regression. A later scene can fail independently of the opening symptom.")
+                                "Keep, replace or reject proposals on the same terms as your own changes.")
         if writable and "verify_owner_edit" in self.modules.tools and "verify_owner_edit" not in self.modules.disabled:
             instruction += (" For an uncertain asset owner, use verify_owner_edit with a failed frozen gameplay "
                             "check and one scoped edit. Promote only by that tool when possible. Inconclusive "
@@ -553,8 +576,7 @@ class Harness:
             if context["checks"]:
                 handoff = {**handoff, "current_evidence": context}
             if graph_queries and not self.single:
-                # Each multi-agent stage and repeat starts with a new history.
-                # Use active observations from previous stages for the handoff.
+                # Transfer active observations independently from the dialogue.
                 recent = self.graph.recent_reads(encode(handoff))
                 if recent:
                     handoff = {**handoff, "recent_candidate_reads": recent}
@@ -608,19 +630,25 @@ class Harness:
                               "a boolean property, a number or {min,max} bounds for a numeric measurement. "
                               "Arrays are invalid. If a location was sampled without the required outcome, "
                               "do not label the location as proof of that outcome.")
-        replay_system = (f"{identity} Reproduce the symptom on the original candidate with a small native replay. "
+        if name == "reproduce" and self.contract:
+            report_system += behavior.BINDING
+        replay_scope = ("a continuous input route covering the required interval" if self.contract
+                        else "a small native replay")
+        replay_system = (f"{identity} Reproduce the symptom on the original candidate with {replay_scope}. "
                          'Return one JSON action as {"tool":"name","args":{}}. Use one of these replay tools.\n'
                          + "\n".join(f"{key}: {self.modules.tools[key].description}"
                                      for key in sorted(pending_replay | reserved_replay)))
         if self.interactions.keys() & (pending_replay | reserved_replay):
             replay_system += ("\nDispatch an actual gameplay input, advance physics, and sample the result. "
-                              "Choose a configured action from input_context. Put setup calls before the input. "
-                              "Use returned scene_landmarks and setup_signatures to start near the reported interaction "
-                              "when possible. Then send normal player input and measure the outcome.")
+                              "Choose a configured action from input_context. Use returned scene_landmarks "
+                              "to plan the approach. Measure the outcome under normal player input.")
             if self.guided_repair:
                 for key in sorted(self.interactions.keys() & (pending_replay | reserved_replay)):
                     if example := self.interactions[key].input_example:
                         replay_system += f"\n{key}: {example}"
+        if self.contract and name == "reproduce":
+            replay_system += behavior.ROUTE
+            system += behavior.ROUTE + behavior.BINDING
         context = {"engine": self.task.engine, "task_prompt": self.task.prompt, "handoff": handoff}
         prefix = [{"role": "system", "content": system}, {"role": "user", "content": encode(context)}]
         edit_guard = EditGuard() if writable and self.guided_repair else None
@@ -700,6 +728,8 @@ class Harness:
             if name in ("diagnose", "reproduce", "progression") and ok:
                 self._remember_diagnostic_read(spec, output)
             feedback = {"ok": ok, "output": output}
+            if ok and adapter and len(output) > 8500:
+                feedback["output"] = replay_review.compact_result(output)
             if (name in ("diagnose", "reproduce") and self.reflection_policy.independent_reproduction
                     and spec["tool"] in self.modules.replay_tools):
                 if ok:
@@ -709,6 +739,8 @@ class Harness:
                     if readback is not None:
                         self.baseline_readbacks[readback.event] = readback
                         feedback["replay_readback"] = readback.summary()
+                        if self.contract:
+                            feedback["input_coverage"] = self.contract.coverage(self.baseline_readbacks)
                     elif self.interactions.get(spec["tool"]) is not None:
                         try:
                             decoded = json.loads(output)
@@ -719,7 +751,7 @@ class Harness:
                                 # Unavailable requested properties must never become bindable player samples.
                                 self.discovery_only[self.observation_id] = (spec, decoded)
                             feedback["replay_guidance"] = ("The engine returned scene discovery with unavailable readings. "
-                                                           "Use its exact node paths and setup signatures for the next replay.")
+                                                           "Use its exact node paths and available actions for the next replay.")
                 elif len(encode(spec)) <= 2500:
                     self.baseline_replay_failure = {"observation_id": self.observation_id, **spec,
                                                     "error": output[:700]}
@@ -727,8 +759,16 @@ class Harness:
                 feedback.update(evidence_event=self.observation_id, observed_revision=self.graph.revision)
             return feedback
 
-        # Multi-agent contexts share the structured handoff, with stage-local tool histories.
-        history = self.shared if self.single else []
+        # Keep the solver on its live branch. An independent reviewer never
+        # inherits the dialogue or a rejected branch's tool responses.
+        if self.single:
+            history = self.shared
+        elif self.graded and name == "repair":
+            if handoff.get("reflection_subgoal", {}).get("attempt_rolled_back"):
+                self.solver_history.clear()
+            history = self.solver_history
+        else:
+            history = []
         # A revisiting repairer can accidentally finish with another description
         # of a fix. Allow one reconciliation within the existing call budget.
         reconcile = bool(editors and self.write_journal is not None
@@ -754,7 +794,8 @@ class Harness:
             # Keep complete assistant/result pairs alongside the task and handoff.
             if graph_queries:
                 self.graph.compact_history(history)
-            while sum(len(m["content"]) for m in history) > 48000 and len(history) >= 2:
+            history_limit = 24000 if self.graded else 48000
+            while sum(len(m["content"]) for m in history) > history_limit and len(history) > 2:
                 del history[:2]
             messages = prefix + history
             if name in ("scene_decision", "interaction_objective", "component_decision", "branch_decision",
@@ -913,6 +954,11 @@ class Harness:
                         except ValueError as exc:
                             self.log("replay_binding_refused", call=self.calls, reason=str(exc)[:320])
                             raise
+                        if self.contract:
+                            gaps = self._binding_gaps(checks, reused)
+                            if gaps and turns_left > 1:
+                                self.log("behavior_retry", gaps=gaps)
+                                raise ValueError("Measure the missing prerequisite or report the gap. " + encode(gaps))
                         report = {**report, "checks": checks, "replay_events": [row.event for row in reused.values()]}
                         if rejected:
                             self.log("replay_checks_skipped", call=self.calls, checks=rejected)
@@ -1011,7 +1057,7 @@ class Harness:
                             reserved_replay.clear()
                         elif interaction is not None:
                             feedback["replay_guidance"] = ("Sample the affected state after gameplay input advances "
-                                                           "physics. Keep scene setup before that input.")
+                                                           "physics. Include the required action and its effect.")
                         else:
                             feedback["replay_guidance"] = ("This replay did not measure a value after an action or wait. "
                                                            "Observe the affected state after the relevant step.")
@@ -1037,6 +1083,48 @@ class Harness:
             self.log("stage_incomplete", stage=name, reason=error)
             return None
         raise BudgetExceeded(error)
+
+    def _binding_gaps(self, checks, readbacks):
+        gaps = []
+        for spec in checks:
+            if spec["purpose"] != "target":
+                continue
+            result = behavior.assess(self.contract, spec, readbacks[request_key(spec)].output, aligned=True)
+            if result["authority"] == "diagnostic":
+                gaps.append(result)
+        return gaps
+
+    def _grade_checks(self, rows, outputs):
+        """Only an independent, applicable check can authorize a behavioral verdict."""
+        frozen = self.check_authority if tuple(r["check"] for r in rows) == self.frozen_checks else None
+        for i, row in enumerate(rows):
+            spec = row["check"]
+            tool = self.modules.tools.get(spec["tool"])
+            if spec in self.developer_checks:
+                grade = {"authority": "hard", "reason": "developer"}
+            elif spec["tool"] in self.interactions:
+                ok, output = outputs[request_key(spec)]
+                grade = behavior.assess(self.contract, spec, output, tool_ok=ok,
+                                        aligned=ok and self.target_measured(spec, output))
+                if "physics_tick" in grade:
+                    stream = json.loads(output).get("action_stream_sha256")
+                    if stream:
+                        grade["action_stream_sha256"] = stream
+            elif tool and tool.structural_predicate and tool.structural_predicate(spec):
+                grade = {"authority": "behavior", "reason": "structural_selector"}
+            else:
+                grade = {"authority": "diagnostic", "reason": "unconfirmed_observation"}
+            # A diagnostic baseline cannot be promoted by a later patch. A lost
+            # prerequisite is missing evidence, not proof of a new regression.
+            if frozen is not None and frozen[i] != "diagnostic":
+                if grade["authority"] == "diagnostic":
+                    row.update(matched=None, unmeasured_reason=grade["reason"])
+            elif row["matched"] is None or (spec["purpose"] == "regression" and row["matched"] is not True):
+                if grade["authority"] == "behavior":
+                    grade = {**grade, "authority": "diagnostic", "reason": "baseline_not_established"}
+            if frozen is not None:
+                grade["authority"] = frozen[i]
+            row["assessment"] = {**grade, "state": behavior.check_state(grade["authority"], row)}
 
     def target_measured(self, spec, output):
         if not self.interactions:
@@ -1101,6 +1189,17 @@ class Harness:
         for row in rows:
             spec = row["check"]
             reader = self.modules.tools.get(spec["tool"])
+            if spec["tool"] in self.modules.replay_tools and (index := observation_index(spec)) is not None:
+                ok, output = outputs[request_key(spec)]
+                if ok:
+                    # Per-run wall times are telemetry, not candidate state. Keep the
+                    # selected reading in the comparison and the full response in the trace.
+                    try:
+                        sample = json.loads(output)["observations"][index]
+                    except (ValueError, KeyError, TypeError, IndexError):
+                        sample = None
+                    if isinstance(sample, dict) and "value" in sample:
+                        row["observation"] = encode(sample)
             if (reader and reader.require_target_selector and spec["purpose"] == "target"
                     and "select" not in spec and spec not in self.developer_checks):
                 row.update(matched=None, unmeasured_reason="A structural target needs an explicit JSON selector.")
@@ -1110,6 +1209,8 @@ class Harness:
                 if (spec["purpose"] == "target" and row["matched"] is not None
                         and not self.target_measured(spec, outputs[request_key(spec)][1])):
                     row.update(matched=None, unmeasured_reason="Target result has no aligned gameplay input.")
+        if self.graded:
+            self._grade_checks(rows, outputs)
         if self.graph is not None:
             self.graph.bind_checks(rows, event_ids)
         self.reflection_usage["shared_check_reads"] += len(specs) - reads
@@ -1218,7 +1319,7 @@ class Harness:
         return limit - self.native_calls <= min(self.scene_reservations[tool] + verify, limit - 3)
 
     @phase("reproduction")
-    def _reproduce(self, plan, before):
+    def _reproduce(self, plan, before, *, recovery=False):
         """Offer a bounded pre-write retry when the baseline lacks a failing replay target."""
         replay = (self.modules.replay_tools & self.modules.tools.keys()) - self.modules.disabled
         if self.interactions:
@@ -1228,7 +1329,10 @@ class Harness:
         independent = self.reflection_policy.independent_reproduction
         remaining = self.limits.calls - self.calls
         allowance = min(6, remaining // 3) if independent else min(4, remaining // 4)
+        if recovery:
+            allowance = min(4, remaining // 4)
         if any(row["matched"] is False and row["check"]["purpose"] == "target"
+               and row.get("assessment", {}).get("authority") != "diagnostic"
                and row["check"]["tool"] in replay for row in before):
             if self.interactions:
                 plan["reproduction"]["status"] = "failing_target_measured"
@@ -1249,6 +1353,15 @@ class Harness:
                            "Keep stable regressions. Use actual scalar readings and exact scene paths.",
         }
         reused = None
+        if self.contract:
+            context["public_contract"] = self.contract.brief()
+            context["input_coverage"] = self.contract.coverage(self.baseline_readbacks)
+            context["instruction"] = behavior.ROUTE
+            if recovery:
+                context["previous_gap"] = plan["reproduction"].get("gap")
+                context["independent_review"] = plan.get("progression_audit", {}).get("summary", "")
+                context["instruction"] += (" Change the route or measurement that caused this gap. "
+                                           "Do not retry an unchanged plan or guess a threshold.")
         if independent:
             context["recorded_replays"] = [row.summary() for row in list(self.baseline_readbacks.values())[-2:]]
             if self.interactions:
@@ -1264,7 +1377,7 @@ class Harness:
                               if isinstance(row["location"].get(key), str)]
                 discoveries = []
                 for tool, adapter in self.interactions.items():
-                    if tool in context["input_context"]:
+                    if not recovery and tool in context["input_context"]:
                         discovery = self._discover_scene(tool, adapter, context["input_context"][tool], references)
                         if discovery is not None:
                             discoveries.append(discovery)
@@ -1299,12 +1412,19 @@ class Harness:
             target_matches = [row["matched"] for row in reproduced
                               if row["check"]["purpose"] == "target" and row["check"]["tool"] in replay]
             if any(row["matched"] is False and row["check"]["purpose"] == "target"
+                   and row.get("assessment", {}).get("authority") != "diagnostic"
                    and row["check"]["tool"] in replay for row in reproduced):
                 if self.interactions:
                     plan["reproduction"]["status"] = "failing_target_measured"
                 self.log("baseline_replan", adopted=True, reason="measured failing replay target")
                 return {**(plan if independent else retry), "checks": checks,
                         "runtime_observations": observations}, reproduced
+            if self.contract:
+                rejected = [row["assessment"] for row in reproduced if row["check"]["purpose"] == "target"
+                            and row["assessment"]["authority"] == "diagnostic"]
+                if rejected:
+                    plan["reproduction"]["discarded_targets"] = rejected
+                    self.log("unqualified_target", assessments=rejected)
             if existing_checks is not None:
                 # Other observations remain valid on the same unedited workspace.
                 self.graph.checks = existing_checks
@@ -1312,6 +1432,11 @@ class Harness:
         gap = ("unmeasured_target" if None in target_matches else "already_satisfied" if target_matches
                else "no_aligned_input_sample" if self.interactions and not any(t["aligned_samples"] for t in inputs)
                else "no_bound_target")
+        if self.contract:
+            rejected = plan["reproduction"].get("discarded_targets")
+            if rejected:
+                gap = rejected[0]["reason"]
+            plan["reproduction"]["gap"] = gap
         self.log("baseline_replan", adopted=False, reason="no failing replay target measured",
                  gap=gap, inputs=inputs, target_matches=target_matches,
                  native_calls=self.native_calls, native_limit=self.limits.native_calls)
@@ -1331,7 +1456,7 @@ class Harness:
         """Give a separate read-only role the acceptance stages beyond the local symptom."""
         references = getattr(self.task, "progression", ())
         remaining = self.limits.calls - self.calls
-        allowance = min(5, (remaining - 3) // 3)
+        allowance = min(3 if self.contract else 5, (remaining - 3) // 3)
         if (not self.reflection_policy.audit_progression or "progression" not in self.modules.roles
                 or not references or allowance < 2):
             return None
@@ -1645,6 +1770,9 @@ class Harness:
         if self.developer_checks:
             constraints = {"developer_checks": self.developer_checks,
                            "instruction": "These checks are supplied by the developer. Propose additional checks if needed."}
+        if self.contract:
+            constraints["public_contract"] = self.contract.brief()
+            self.log("public_contract", **constraints["public_contract"])
         plan = self.stage("diagnose", constraints, max(1, self.limits.calls // 4), allow_incomplete=True)
         if plan is None:
             if not self.diagnostic_observations:
@@ -1672,17 +1800,34 @@ class Harness:
         # Capture observations on the untouched copy before granting any write permission.
         before = self.check(plan["checks"])
         plan, before = self._reproduce(plan, before)
+        # Reserve baseline replay capacity during the pre-freeze audit.
+        self.pending_checks = tuple(plan["checks"])
+        self.verification_pending = True
+        if (progression := self._audit_progression(plan)) is not None:
+            plan["progression_audit"] = progression
+        if self.contract and plan["reproduction"].get("gap") and self.limits.calls - self.calls >= 12:
+            available = self.limits.native_calls
+            if available is None or available - self.native_calls >= self.verification_reserve() + 3:
+                self.log("reproduction_recovery", gap=plan["reproduction"]["gap"])
+                plan, before = self._reproduce(plan, before, recovery=True)
+        self.frozen_checks = tuple(plan["checks"])
+        self.pending_checks = ()
         if self.guided_repair:
-            # Keep these checks in verification. They cannot show a *new* regression.
             ungrounded = [i for i, row in enumerate(before) if i >= len(self.developer_checks)
                           and row["check"]["purpose"] == "regression" and row["matched"] is not True]
             if ungrounded:
                 plan["unconfirmed_guards"] = ungrounded
                 self.log("baseline_guard_mismatch", check_indices=ungrounded)
-        self.frozen_checks = tuple(plan["checks"])
-        self.verification_pending = True
-        if (progression := self._audit_progression(plan)) is not None:
-            plan["progression_audit"] = progression
+        if self.graded:
+            self.check_authority = tuple(row["assessment"]["authority"] for row in before)
+            plan["check_assessment"] = [row["assessment"] for row in before]
+            if self.contract:
+                plan["public_contract"] = self.contract.brief()
+                plan["input_coverage"] = self.contract.coverage(self.baseline_readbacks)
+            self.log("checks_frozen", assessments=plan["check_assessment"])
+            if self.contract and plan["reproduction"].get("status") != "failing_target_measured":
+                plan["verification_gap"] = ("No qualified behavioral failure. Test a local hypothesis only, "
+                                            "do not claim end-to-end restoration.")
         if self.guided_repair:
             self._startup_evidence(plan)
             self._review_branch(plan)
@@ -1713,6 +1858,8 @@ class Harness:
                 "native_calls": self.native_calls, "output_tokens_charged": self.output_charged,
                 "wall_s": round(time.monotonic()-self.started, 3), "per_turn": self.turns, "totals": totals,
                 "reflection": self.reflection_usage.copy(), "protocol": self.protocol_usage.copy()}
+        if self.simulation["physics_ticks"]:
+            usage["measured_simulation"] = {k: round(v, 6) for k, v in self.simulation.items()}
         if self.graph is not None:
             usage["evidence_graph"] = self.graph.counts.copy()
         return usage

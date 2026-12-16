@@ -20,7 +20,7 @@ def _closed_excursion(motion):
 
 def start_control(lead, motions):
     """Require a unique peer phase, inherited value and one observed physical cycle."""
-    if "phase" not in lead["property"].casefold() or len(lead["supported_controls"]) != 1:
+    if len(lead["supported_controls"]) != 1:
         return None
     control, = lead["supported_controls"]
     if control.get("peer_count", 0) < 2 or control["value"] == lead["measured"]:
@@ -38,7 +38,16 @@ def start_control(lead, motions):
         return None
     motion = tracks[0]
     hz = motion.get("ticks_per_second", 0)
-    periods = [v for k, v in motion.get("values", {}).items() if k in ("period", "cycle_seconds", "cycle_duration")]
+    values = motion.get("values", {})
+    key = lead["property"]
+    # For unnamed controls, require a measured unit-cycle fraction from this
+    # very object. A coincidental numeric field elsewhere is not an anchor.
+    if "phase" not in key.casefold() and not (
+            key in values and values[key] == lead["measured"] and 0 <= lead["measured"] <= 1
+            and 0 <= control["value"] <= 1):
+        return None
+    periods = [v for k, v in values.items() if k != key and
+               any(part in k.casefold().split("_") for part in ("period", "duration", "seconds"))]
     if len(periods) != 1 or hz <= 0 or not 0 < periods[0] < math.inf:
         return None
     elapsed = motion["tick_value"][-1][0] - motion["tick_value"][0][0]

@@ -450,7 +450,7 @@ class GodotTests(unittest.TestCase):
                      [{"action": "jump", "pressed": False}, {"wait": 4}, read],
                      [turn, {"call": "reset"}, read]):
             self.assertFalse(planned_interaction({**trace, "steps": miss}))
-        for invalid in ({**turn, "frames": True}, {**turn, "frames": 241}, {**turn, "input": ["jump", "jump"]}):
+        for invalid in ({**turn, "frames": True}, {**turn, "frames": 7201}, {**turn, "input": ["jump", "jump"]}):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "input step"):
                 _spec({**trace, "steps": [invalid, read]})
         rows = [{"step": step, "node": "Player", "property": "is_on_floor()", "physics_tick": tick, "value": False}

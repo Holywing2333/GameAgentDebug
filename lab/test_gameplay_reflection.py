@@ -1,7 +1,6 @@
 """Compare the repair paths under the same check and model-call allowances."""
 
 from contextlib import redirect_stdout
-from dataclasses import replace
 import hashlib
 import io
 import json
@@ -32,7 +31,7 @@ def run_case(project, prompt, run, policy, turns, *options):
 
 
 class ReflectionTests(unittest.TestCase):
-    def _compete(self, *, improves=False, enabled=True, unrelated=False, partial=False, revisions=1, live=2,
+    def _compete(self, *, improves=False, unrelated=False, partial=False, revisions=1, live=2,
                  caller=False, alternative=b"alternative"):
         """Exercise real rollback files without an engine, gateway or grading service."""
         with TemporaryDirectory() as folder:
@@ -66,7 +65,7 @@ class ReflectionTests(unittest.TestCase):
                 return [{"check": specs[0], "matched": True if ok else None, "observation": ok}]
 
             h = SimpleNamespace(
-                reflection_policy=replace(POLICIES["interaction-review"], protect_local_trials=enabled),
+                reflection_policy=POLICIES["interaction-review"],
                 limits=SimpleNamespace(calls=16, revisions=revisions, output_tokens=None), calls=0, review=True,
                 guards={}, guard_results=[], graph=None, run=root, workspace=Workspace(root),
                 modules=SimpleNamespace(tools={"verify_owner_edit"}, disabled=set()),
@@ -79,12 +78,13 @@ class ReflectionTests(unittest.TestCase):
             result = repair(h, {"diagnosis": plan, "before": check(plan["checks"])})
             return result, stages, [(root / p).read_bytes() for p in paths]
 
-    def test_replayed_batch_survives_an_unmeasured_rewrite(self):
+    def test_replayed_proposals_do_not_bypass_repair_or_veto_other_edits(self):
         result, stages, contents = self._compete()
-        self.assertEqual(stages, ["review", "repair", "review"])
-        self.assertEqual(result["reflection"]["selected_revision"], 0)
-        self.assertEqual(result["reflection"]["attempts"][1]["route"], "retain_replayed_edits")
-        self.assertEqual(contents, [b"measured", b"measured", b"original"])
+        self.assertEqual(stages, ["repair", "review", "repair", "review"])
+        self.assertEqual(result["reflection"]["selected_revision"], 1)
+        self.assertEqual(result["reflection"]["outcome"], "local")
+        self.assertFalse(result["reflection"]["attempts"][1]["rolled_back"])
+        self.assertEqual(contents, [b"alternative", b"measured", b"original"])
         self.assertIsNone(result["after"][0]["matched"])
 
     def test_new_evidence_supersedes_only_the_replaced_trial(self):
@@ -95,7 +95,9 @@ class ReflectionTests(unittest.TestCase):
 
     def test_caller_arguments_remain_part_of_the_measured_hypothesis(self):
         state, _, files = self._compete(caller=True, unrelated=True)
-        self.assertEqual(files[2], b"original")
+        self.assertEqual(files[2], b"alternative")
+        self.assertEqual(state["reflection"]["outcome"], "unresolved")
+        self.assertTrue(all(t["status"] == "superseded" for t in state["scene_trials"]))
         self.assertEqual(state["reflection"]["attempts"][1]["changed_trial_inputs"], ["clock.scene"])
         state, _, files = self._compete(caller=True, unrelated=True, improves=True)
         self.assertEqual(files[2], b"alternative")
@@ -104,20 +106,18 @@ class ReflectionTests(unittest.TestCase):
         self.assertEqual(files[2], b"original\nother")
 
     def test_one_live_asset_is_preserved_when_other_owners_are_unresolved(self):
-        state, stages, files = self._compete(partial=True, live=1)
+        state, stages, files = self._compete(live=1, revisions=0)
         self.assertEqual(stages, ["repair", "review"])
         self.assertEqual(state["reflection"]["attempts"][0]["replayed_paths"], ["ferry.scene"])
         self.assertEqual(files, [b"measured", b"original", b"original"])
 
-    def test_trial_selection_allows_unrelated_writes_partial_repairs_and_ablation(self):
+    def test_trial_selection_allows_unrelated_writes_and_immediate_supersession(self):
         self.assertEqual(self._compete(unrelated=True)[2][-1], b"alternative")
-        state, stages, files = self._compete(partial=True)
+        state, stages, files = self._compete(partial=True, revisions=0)
         self.assertEqual(stages, ["repair", "review"])
-        self.assertEqual(state["reflection"]["attempts"][0]["route"], "complete_partial_repair")
-        self.assertEqual(files[0], b"measured")
-        self.assertEqual(self._compete(partial=True, revisions=0)[1][0], "repair")
-        _, stages, contents = self._compete(enabled=False)
-        self.assertEqual((stages[0], contents[0]), ("repair", b"alternative"))
+        self.assertEqual(state["reflection"]["attempts"][0]["replayed_paths"], ["lift.scene"])
+        self.assertEqual(files[0], b"alternative")
+        self.assertEqual(state["scene_trials"][0]["status"], "superseded")
 
     def test_replay_review_binds_checks_to_measured_rows_after_the_trigger(self):
         spec = action("godot_replay", scene="res://world.tscn", steps=[

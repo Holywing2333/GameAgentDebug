@@ -1,8 +1,9 @@
-"""Replay a short gameplay trace inside an operator-selected, local Godot 4 image."""
+"""Compile and replay a bounded gameplay route inside an isolated Godot 4 instance."""
 
 from __future__ import annotations
 
 from collections import Counter
+import hashlib
 import json
 import os
 import re
@@ -11,13 +12,26 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import uuid
-from itertools import islice
+from itertools import islice, takewhile
 from pathlib import Path, PurePosixPath
 
 from . import evidence
 from .startup_flow import godot_comparisons
-from .replay import normalize_steps, observation_members, samples
+from .replay import MAX_STEP_FRAMES, normalize_steps, observation_members, samples
+
+
+MAX_FRAMES = 14400
+MAX_STEPS = MAX_READS = 64
+MAX_SPEC = 16384
+MAX_WALL = 120
+MAX_MONITORS = 4
+MAX_STEERS = 4
+MAX_RESULT_BYTES = 64 * 1024
+LIMITS = dict(step_frames=MAX_STEP_FRAMES, total_frames=MAX_FRAMES, expanded_steps=MAX_STEPS,
+              observations=MAX_READS, spec_bytes=MAX_SPEC, wall_seconds=MAX_WALL, monitors=MAX_MONITORS,
+              steer_steps=MAX_STEERS, result_bytes=MAX_RESULT_BYTES)
 
 
 INPUT_EXAMPLE = (
@@ -25,17 +39,21 @@ INPUT_EXAMPLE = (
     '{"steps":[{"input":["ACTION"],"frames":12},{"node":"ACTOR","observe":"PROPERTY"}]}. '
     'Put project, scene and allow_partial on args, outside steps. For multiple nodes use Node:property, '
     'omit the outer node for that form. Use scene_properties for exact script fields, scene_methods for calls. '
-    'A setup call resets the input sequence. Send input after the last setup call.'
+    'Keep setup calls in separate diagnostic runs. '
+    'Use one continuous route through prerequisites. Match time windows to measured ticks_per_second. '
+    'Check the effects of actions, not just their dispatch. A deadline before the required event is inconclusive.'
 )
 
 
 DESCRIPTION = (
     'Args {project,scene,steps}. Replay in a fresh Godot 4 instance. Use a res:// scene path and '
     'set project to the workspace-relative Godot folder when needed. Use exact scene-relative node '
-    'paths, with . for the scene root. Each step has one of call, action, input, wait, or observe. Call existing script methods '
+    'paths, with . for the scene root. Use call, action, input, wait, steer, observe, watch or ray. Call existing script methods '
     'with JSON scalar arguments, vectors such as {"vector3":[1,2,3]}, or a live world position such as '
     '{"position_of":"Landmarks/Start","offset":[0,0.25,0]}. Send InputMap events, '
-    'wait 1-240 physics frames per step, and observe named '
+    f'wait or input 1-{MAX_STEP_FRAMES} physics frames per step, up to {MAX_FRAMES} frames per replay, '
+    f'{MAX_STEPS} expanded steps, {MAX_READS} observations, {MAX_SPEC} bytes and {MAX_WALL}s wall limit. '
+    'Set preflight:true for a static budget and action check without engine execution. Observe named '
     'properties or numeric components such as global_position.x. For several properties on a node, '
     'use an array such as {"node":"Actor","observe":["position.x","position.y"]}. To read '
     'different actors in the same physics frame, use {"observe":["Player:position.x","Deck:position.x"]}. '
@@ -48,8 +66,18 @@ DESCRIPTION = (
     'CharacterBody3D, read is_on_floor() and get_platform_velocity().x through observe. '
     'For a single visible axis-aligned Sprite2D on an actor or direct child, visual_span.x or .y gives '
     'the image bounds in the parent frame, or [] if unavailable. This is not a physics shape. '
+    'Hold across steps with {"action":"run","pressed":true}, wait/watch, then {"action":"run","pressed":false}. '
+    'Root observations @scene (res:// path), @physics_tick, @paused and @game_seconds (unpaused scaled physics '
+    'time, not a script timer) follow scene changes. Read declared autoloads with node:"@autoload/Name". '
+    'For a Dictionary field read a scalar with observe:"field/key". '
+    'Optional top-level monitor:["count","Player:health"] summarizes state changes without adding observation slots. '
     'An input or wait can stop early with until:{node:"Player",observe:"position.x",expect:{min:3}}. '
     'Its boolean observation records whether the condition was reached within the step limit. '
+    'An input or wait may also use when with the same condition grammar to skip a step if unmet. '
+    'For direct 2D approach use {"steer":{"actor":"Avatar","target":"Marker","x":["left","right"],'
+    '"y":["up","down"],"tolerance":3},"frames":180} and then observe. Supply exact visible Node2D paths '
+    f'and InputMap keys in negative/positive order. Up to {MAX_STEERS} such steps, no pathfinding. A steering stop alone '
+    'does not prove contact. Compare action_stream_sha256 before claiming identical inputs. '
     'Put the actor path in node, method arguments in args, and a boolean pressed value on action steps. '
     'To sample a verified script getter, attach capture with JSON pointers into its actual return value. '
     'Use capture:[""] for a scalar return or a scene-relative path returned by a Node getter. '
@@ -65,7 +93,7 @@ MARKER = b"GAMEPLAY_REPLAY_RESULT="
 PROBE = Path(__file__).with_name("godot_probe.gd")
 # Keep literals representable in Godot builds with single-precision vectors.
 MAX_VECTOR_COMPONENT = 3.4028234663852886e38
-PROPERTY = r"[A-Za-z_]\w*(?:\.[xyzwrgba])?|is_on_floor\(\)|get_platform_velocity\(\)(?:\.[xyz])?"
+PROPERTY = r"[A-Za-z_]\w*(?:\.[xyzwrgba]|/[A-Za-z_]\w*)?|is_on_floor\(\)|get_platform_velocity\(\)(?:\.[xyz])?|@(?:scene|physics_tick|paused|game_seconds)"
 COMMAND = """
 set -eu
 mkdir -p /tmp/project
@@ -73,7 +101,7 @@ cp -R /candidate/. /tmp/project/
 chmod -R u+w /tmp/project
 cd /tmp/project
 godot --headless --path . --import
-exec godot --headless --fixed-fps 60 --path . --script /probe.gd -- /spec.json
+exec godot --headless --fixed-fps "$1" --path . --script /probe.gd -- /spec.json
 """
 
 
@@ -104,15 +132,23 @@ def _method_arg(value):
     return False
 
 
-def _validate_until(condition):
+def _read_address(node, field):
+    _node(node)
+    if node.startswith("@") and not re.fullmatch(r"@autoload/[A-Za-z_]\w*", node):
+        raise ValueError("Use @autoload/Name for a declared singleton.")
+    if field.startswith("@") and node != ".":
+        raise ValueError("Replay clock and scene readings use the root node.")
+
+
+def _validate_condition(condition):
     if (not isinstance(condition, dict) or condition.keys() - {"node", "observe", "expect"}
             or not isinstance(condition.get("observe"), str) or not re.fullmatch(PROPERTY, condition["observe"])
             or "expect" not in condition):
-        raise ValueError("until requires one observe property, expect, and an optional node.")
+        raise ValueError("until/when requires one observe property, expect, and an optional node.")
     expectation = condition["expect"]
     if not (evidence._scalar(expectation) or evidence._interval(expectation)):
-        raise ValueError("until expects a JSON scalar or an inclusive numeric interval.")
-    _node(condition.get("node", "."))
+        raise ValueError("until/when expects a JSON scalar or an inclusive numeric interval.")
+    _read_address(condition.get("node", "."), condition["observe"])
 
 
 def _validate_ray(ray):
@@ -129,7 +165,19 @@ def _validate_ray(ray):
         raise ValueError("The ray measure must be distance or hit.")
 
 
-def _spec(args):
+def _axes(control):
+    if (not isinstance(control, dict) or control.keys() != {"actor", "target", "x", "y", "tolerance"}
+            or type(control["tolerance"]) not in (int, float) or not 0 < control["tolerance"] <= MAX_VECTOR_COMPONENT):
+        raise ValueError("steer requires actor, target, x and y action pairs and a positive tolerance.")
+    for path in ("actor", "target"):
+        _node(control[path])
+    for axis in ("x", "y"):
+        if not isinstance(control[axis], list) or len(control[axis]) != 2:
+            raise ValueError("Each steer axis needs two actions in negative, positive order.")
+    return control["x"] + control["y"]
+
+
+def _compile(args):
     scene = args.get("scene")
     if not isinstance(scene, str) or not scene.startswith("res://") or not scene.endswith((".tscn", ".scn")):
         raise ValueError("scene must name a res:// scene.")
@@ -137,39 +185,58 @@ def _spec(args):
     if not relative or any(part in ("", ".", "..") for part in relative.split("/")) or any(c in relative for c in "\\:\0"):
         raise ValueError("scene must be within the selected project.")
     steps = args.get("steps")
-    if not isinstance(steps, list) or not 1 <= len(steps) <= 64:
-        raise ValueError("Supply 1-64 replay steps.")
+    if not isinstance(steps, list) or not 1 <= len(steps) <= MAX_STEPS:
+        raise ValueError(f"Supply 1-{MAX_STEPS} replay steps.")
+    if type(args.get("preflight", False)) is not bool:
+        raise ValueError("preflight must be a boolean.")
+    monitor = args.get("monitor", [])
+    if not isinstance(monitor, list) or len(monitor) > MAX_MONITORS:
+        raise ValueError(f"monitor accepts up to {MAX_MONITORS} property addresses.")
+    for owner, prop in observation_members({"observe": monitor}):
+        if not re.fullmatch(PROPERTY, prop):
+            raise ValueError("monitor requires a property or Node:property.")
+        _read_address(owner, prop)
     allow_partial = args.get("allow_partial", False)
     if type(allow_partial) is not bool:
         raise ValueError("allow_partial must be a boolean.")
     sample_bodies = args.get("sample_bodies", False)
     if type(sample_bodies) is not bool:
         raise ValueError("sample_bodies must be a boolean.")
-    frames = observations = 0
+    frames = observations = steers = 0
+    held = set()
     normalized = normalize_steps(steps)
-    if len(normalized) > 64:
-        raise ValueError("The expanded replay exceeds 64 steps.")
+    if len(normalized) > MAX_STEPS:
+        raise ValueError(f"The expanded replay exceeds {MAX_STEPS} steps.")
     for step in normalized:
-        fields = set(step)
-        if "until" in fields:
-            fields.remove("until")
-            if fields not in ({"wait"}, {"input", "frames"}):
-                raise ValueError("until can be used in a wait or combined input step.")
-            _validate_until(step["until"])
-            observations += 1
+        fields = set(step) - {"until", "when"}
+        for key in step.keys() & {"when", "until"}:
+            if fields not in ({"wait"}, {"input", "frames"}) and not (key == "when" and fields == {"steer", "frames"}):
+                raise ValueError(f"{key} requires a wait or input step; steer only accepts when.")
+            _validate_condition(step[key])
+            observations += int(key == "until")
         if fields == {"wait"}:
-            if type(step["wait"]) is not int or not 1 <= step["wait"] <= 240:
-                raise ValueError("Wait 1-240 physics frames per step.")
+            if type(step["wait"]) is not int or not 1 <= step["wait"] <= MAX_STEP_FRAMES:
+                raise ValueError(f"Wait 1-{MAX_STEP_FRAMES} physics frames per step.")
             frames += step["wait"]
         elif fields == {"action", "pressed"}:
             if type(step["pressed"]) is not bool or not isinstance(step["action"], str) or not step["action"]:
                 raise ValueError("InputMap step requires an action name and a pressed boolean.")
-        elif fields == {"input", "frames"}:
-            actions, count = step["input"], step["frames"]
+            if step["pressed"]:
+                held.add(step["action"])
+            else:
+                held.discard(step["action"])
+        elif fields in ({"input", "frames"}, {"steer", "frames"}):
+            actions, count = _presses(step), step["frames"]
             if (not isinstance(actions, list) or not 1 <= len(actions) <= 4
                     or any(not isinstance(action, str) or not action.strip() for action in actions)
-                    or len(set(actions)) != len(actions) or type(count) is not int or not 1 <= count <= 240):
-                raise ValueError("An input step requires 1-4 distinct action names and 1-240 frames.")
+                    or len(set(actions)) != len(actions) or type(count) is not int or not 1 <= count <= MAX_STEP_FRAMES):
+                raise ValueError(f"An input step requires 1-4 distinct action names and 1-{MAX_STEP_FRAMES} frames.")
+            if held.intersection(actions):
+                raise ValueError("Release a held action before using it in input or steer.")
+            if "steer" in step:
+                steers += 1
+                if steers > MAX_STEERS:
+                    raise ValueError(f"A route accepts up to {MAX_STEERS} steering steps.")
             frames += count
         elif fields == {"ray"}:
             _validate_ray(step["ray"])
@@ -185,8 +252,11 @@ def _spec(args):
             if (set(step) - allowed or not 1 <= len(members) <= 8 or any(
                     not isinstance(member, str) or not re.fullmatch(name, member) for _, member in members)):
                 raise ValueError("Supply a gameplay method or property name and put the object path in node.")
-            for owner, _ in members:
-                _node(owner)
+            for owner, prop in members:
+                if field == "observe":
+                    _read_address(owner, prop)
+                else:
+                    _node(owner)
             values = step.get("args", [])
             if not isinstance(values, list) or len(values) > 12 or not all(_method_arg(v) for v in values):
                 raise ValueError("Use up to 12 method arguments: scalars, finite vectors or scene-relative position references.")
@@ -201,17 +271,33 @@ def _spec(args):
             elif field == "observe":
                 observations += len(members)
         else:
-            raise ValueError("Each step must specify call, action, input, wait, observe, watch or ray.")
-    if frames > 1200 or not 1 <= observations <= 64:
-        raise ValueError("A replay needs 1-64 observations and may wait up to 1200 frames.")
+            raise ValueError("Each step must specify call, action, input, wait, steer, observe, watch or ray.")
+    if frames > MAX_FRAMES or not 1 <= observations <= MAX_READS:
+        raise ValueError(f"Planned {observations} observations, {frames} frames. "
+                         f"Use 1-{MAX_READS} observations and at most {MAX_FRAMES} frames.")
     wire = json.dumps({"scene": scene, "steps": normalized, "allow_partial": allow_partial,
-                       "sample_bodies": sample_bodies}, allow_nan=False)
-    if len(wire) > 16384:
-        raise ValueError("Replay specification exceeds 16 KiB.")
-    return relative, wire
+                       "sample_bodies": sample_bodies, "monitor": monitor}, allow_nan=False)
+    if len(wire) > MAX_SPEC:
+        raise ValueError(f"Replay specification exceeds {MAX_SPEC} bytes.")
+    return relative, wire, dict(total_frames=frames, expanded_steps=len(normalized),
+                                observations=observations, spec_bytes=len(wire), monitors=len(monitor), steer_steps=steers)
+
+
+def _spec(args):
+    return _compile(args)[:2]
+
+
+def replay_plan(args, ticks_per_second=60):
+    """Report upper bounds before allocating a native call. The project clock can change at runtime."""
+    _, _, cost = _compile(args)
+    return {"planned": cost, "room": {k: LIMITS[k] - v for k, v in cost.items()},
+            "ticks_per_second": ticks_per_second,
+            "nominal_seconds": round(cost["total_frames"] / ticks_per_second, 4)}
 
 
 def _presses(step):
+    if "steer" in step:
+        return _axes(step["steer"])
     if "input" in step:
         return step["input"]
     return [step["action"]] if step.get("pressed") is True else []
@@ -223,12 +309,14 @@ def _sets_up_scene(step):
 
 def planned_interaction(args):
     """Validate the request before running a turn reserved for gameplay input."""
+    if args.get("preflight"):
+        return False
     _, wire = _spec(args)
     pressed = advanced = False
     for step in json.loads(wire)["steps"]:
         if _sets_up_scene(step):
             pressed = advanced = False
-        elif "input" in step:
+        elif "input" in step or "steer" in step:
             pressed = advanced = True
         elif _presses(step):
             pressed = True
@@ -245,16 +333,29 @@ def interaction_samples(args, output):
     try:
         steps = normalize_steps(args["steps"])
         readings = samples(args, output)
-        expected = [(index, _presses(step)) for index, step in enumerate(steps) if _presses(step)]
-        events = json.loads(output)["input_events"]
+        result = json.loads(output)
+        skipped = {row["step"] for row in result.get("skipped_steps", [])}
+        if not skipped <= {i for i, step in enumerate(steps) if "when" in step}:
+            return frozenset()
+        expected = {i: _presses(step) for i, step in enumerate(steps) if i not in skipped and _presses(step)}
+        pending = {i for i in expected if "steer" not in steps[i]}
         ticks = {}
-        previous_tick = -1
-        for (index, actions), event in zip(expected, events, strict=True):
-            tick = event["physics_tick"]
-            if (type(event["step"]) is not int or event["step"] != index or event["actions"] != actions
+        previous_step = previous_tick = -1
+        for event in result["input_events"]:
+            index, tick, actions = event["step"], event["physics_tick"], event["actions"]
+            if (type(index) is not int or index not in expected or index < previous_step
                     or type(tick) is not int or tick < 0 or tick < previous_tick):
                 return frozenset()
+            if "steer" in steps[index]:
+                if not isinstance(actions, list) or not actions or not set(actions) <= set(expected[index]):
+                    return frozenset()
+            elif actions != expected[index] or index not in pending:
+                return frozenset()
+            pending.discard(index)
             ticks[index] = previous_tick = tick
+            previous_step = index
+        if pending:
+            return frozenset()
     except (KeyError, TypeError, ValueError):
         return frozenset()
     setup_steps = [index for index, step in enumerate(steps) if _sets_up_scene(step)]
@@ -355,7 +456,8 @@ def _run_bounded(command, timeout, *, container=None, env=None):
                 script_error |= b"SCRIPT ERROR:" in overlap + chunk
                 overlap = chunk[-16:]
                 tail.extend(chunk)
-                del tail[:-65536]
+                # Optional surveys are reduced only after parsing a complete native result.
+                del tail[:-4 * MAX_RESULT_BYTES]
 
     reader = threading.Thread(target=drain, daemon=True)
     reader.start()
@@ -392,7 +494,7 @@ class GodotReplay:
     @staticmethod
     def requires_engine(_workspace, args):
         _spec(args)
-        return True
+        return not args.get("preflight")
 
     @staticmethod
     def _project(workspace, folder):
@@ -412,26 +514,72 @@ class GodotReplay:
             raise ValueError("Select a workspace-relative folder containing project.godot.")
         return projects[0]
 
-    @classmethod
-    def input_context(cls, workspace):
-        """Read visible project settings to ground the next replay request."""
-        project = cls._project(workspace, ".")
-        relative = project.relative_to(workspace.root).as_posix()
-        settings = workspace.path((project / "project.godot").relative_to(workspace.root).as_posix())
+    @staticmethod
+    def _settings(settings):
         with settings.open(encoding="utf-8-sig") as stream:
             lines = stream.read(128_000).splitlines()
         section = main_scene = ""
-        actions = []
+        actions, autoloads = [], []
+        ticks = 60
         for line in lines:
             line = line.strip()
             if line.startswith("[") and line.endswith("]"):
                 section = line[1:-1]
             elif section == "application" and line.startswith("run/main_scene="):
                 main_scene = line.partition("=")[2].strip('"')
+            elif section == "physics" and (m := re.fullmatch(r"common/physics_ticks_per_second\s*=\s*(\d{1,4})", line)):
+                ticks = int(m[1]) or ticks
+            elif section == "autoload" and (m := re.match(r"([A-Za-z_]\w*)\s*=", line)):
+                autoloads.append("@autoload/" + m[1])
             elif section == "input":
                 match = re.fullmatch(r'("[^"]+"|[^=\s]+)\s*=\s*\{', line)
                 if match:
                     actions.append(match[1].strip('"'))
+        return {"main_scene": main_scene, "declared_input_actions": actions[:32], "autoloads": autoloads[:24],
+                "project_ticks_per_second": ticks, "clock_source": "project.godot or default; confirm replay_timing",
+                "replay_limits": LIMITS.copy()}
+
+    @staticmethod
+    def _scene_manifest(workspace, project):
+        """Recognize a small visible scene catalogue by shape, independent of its filename."""
+        def scene(value):
+            return isinstance(value, str) and value.startswith("res://") and value.endswith((".tscn", ".scn"))
+
+        manifests = []
+        root_files = takewhile(lambda p: p.parent == project, workspace._files(project))
+        files = (p for p in root_files if p.suffix == ".json")
+        for path in islice(files, 12):
+            if path.stat().st_size > 64000:
+                continue
+            try:
+                info = json.loads(path.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError, RecursionError):
+                continue
+            if not isinstance(info, dict):
+                continue
+            groups = [info.get(key) for key in ("levels", "scenes", "maps")]
+            levels = [group for group in groups if isinstance(group, list) and group and all(map(scene, group))]
+            if len(levels) != 1:
+                continue
+            visible = {"source": path.name, "levels": levels[0]}
+            for key, valid in (("endings", scene), ("numeric", lambda v: isinstance(v, str) and v.isidentifier())):
+                table = info.get(key)
+                if isinstance(table, dict) and all(valid(v) for v in table.values()):
+                    visible[key] = table
+            if len(json.dumps(visible)) <= 2048:
+                manifests.append(visible)
+        return manifests[0] if len(manifests) == 1 else None
+
+    @classmethod
+    def input_context(cls, workspace):
+        """Read visible project settings to ground the next replay request."""
+        project = cls._project(workspace, ".")
+        relative = project.relative_to(workspace.root).as_posix()
+        settings = workspace.path((project / "project.godot").relative_to(workspace.root).as_posix())
+        context = cls._settings(settings)
+        # A public game interface provides addresses, not the meaning or units of a field.
+        if interface := cls._scene_manifest(workspace, project):
+            context["public_interface"] = interface
         files = (path for path in workspace._files(project) if path.suffix in {".tscn", ".scn"})
         resources, scenes, room = {}, [], 4096
         for path in islice(files, 32):
@@ -451,8 +599,7 @@ class GodotReplay:
                 if size <= room:
                     resources[uri] = names
                     room -= size
-        context = {"project": relative, "main_scene": main_scene, "scenes": scenes,
-                   "declared_input_actions": actions[:32]}
+        context.update(project=relative, scenes=scenes)
         if resources:
             context["scene_resources"] = resources
         return context
@@ -620,6 +767,17 @@ class GodotReplay:
             wire = json.dumps(spec, allow_nan=False)
         if not timeout > 0:
             raise TimeoutError("Godot replay budget expired.")
+        settings = self._settings(marker)
+        ticks = settings["project_ticks_per_second"]
+        wall_budget = min(timeout, MAX_WALL)
+        if args.get("preflight"):
+            actions = set(settings["declared_input_actions"])
+            requested = {a for step in json.loads(wire)["steps"] for a in _presses(step)}
+            return json.dumps({"preflight": True, **settings, **replay_plan(args, ticks),
+                               "unconfirmed_actions": sorted(requested - actions), "wall_budget": wall_budget})
+        start = time.monotonic()
+        # One process frame per physics step for common project rates. Do not change physics FPS or time scale.
+        fps = str(min(ticks, 240))
         name = "gameplay-probe-" + uuid.uuid4().hex
         with tempfile.TemporaryDirectory(prefix="gameplay-replay-") as temp:
             spec = Path(temp) / "spec.json"
@@ -632,7 +790,7 @@ class GodotReplay:
                 root.mkdir()
                 command = ["unshare", "--user", "--map-root-user", "--mount", "--net", "--pid", "--fork",
                            "--kill-child", "--propagation", "private", "sh", str(PROBE.with_name("godot_namespace.sh")),
-                           str(root), str(project), str(self.binary), str(PROBE), str(spec)]
+                           str(root), str(project), str(self.binary), str(PROBE), str(spec), fps]
                 runner_env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"}
                 container = None
             else:
@@ -642,11 +800,11 @@ class GodotReplay:
                     "--user=65534:65534", "--memory=1536m", "--memory-swap=1536m", "--cpus=2",
                     "--pids-limit=160", "--log-driver=none", "--tmpfs", "/tmp:rw,nosuid,nodev,size=768m,mode=1777",
                     "-e", "HOME=/tmp", "-v", f"{project}:/candidate:ro", "-v", f"{PROBE.resolve()}:/probe.gd:ro",
-                    "-v", f"{spec}:/spec.json:ro", "--entrypoint", "/bin/sh", self.image, "-c", COMMAND,
+                    "-v", f"{spec}:/spec.json:ro", "--entrypoint", "/bin/sh", self.image, "-c", COMMAND, "replay", fps,
                 ]
                 runner_env, container = None, name
             try:
-                code, log, script_error = _run_bounded(command, min(timeout, 120), container=container, env=runner_env)
+                code, log, script_error = _run_bounded(command, wall_budget, container=container, env=runner_env)
             except subprocess.TimeoutExpired:
                 raise TimeoutError("Godot replay timed out.") from None
         if code or script_error:
@@ -661,6 +819,12 @@ class GodotReplay:
                     break
                 result.pop("resolved_project", None)
                 result.pop("resolved_scene", None)
+                if "replay_timing" in result:
+                    elapsed = time.monotonic() - start
+                    result["replay_timing"].update(elapsed_wall_seconds=round(elapsed, 4),
+                                                   wall_remaining=max(0, round(wall_budget - elapsed, 4)))
+                    inputs = [[row["physics_tick"], row["pressed"], row["actions"]] for row in result["action_stream"]]
+                    result["action_stream_sha256"] = hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
                 if folder == "." and project != workspace.root:
                     result["resolved_project"] = project.relative_to(workspace.root).as_posix()
                 if resolved_scene is not None:
@@ -682,19 +846,18 @@ class GodotReplay:
                         result["paired_readers"] = readers
                     if spatial:
                         result["spatial_readers"] = spatial
-                encoded = json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-                if len(encoded) > 20000 and "scene_properties" in result:
-                    # Optional discovery must not truncate the observation payload.
-                    result.pop("scene_properties")
-                    encoded = json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-                if len(encoded) > 20000 and "spatial_readers" in result:
-                    result.pop("spatial_readers")
-                    encoded = json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-                if len(encoded) > 20000 and "paired_readers" in result:
-                    result.pop("paired_readers")
-                    encoded = json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-                if len(encoded) > 20000 and "startup_comparisons" in result:
-                    result.pop("startup_comparisons")
-                    encoded = json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                def encode():
+                    return json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+                encoded = encode()
+                for key in ("scene_properties", "spatial_readers", "paired_readers", "startup_comparisons",
+                            "setup_signatures", "scene_landmarks", "survey_targets", "scene_methods", "body_motion"):
+                    if len(encoded.encode("utf-8")) <= MAX_RESULT_BYTES:
+                        break
+                    if key in result:
+                        del result[key]
+                        encoded = encode()
+                if len(encoded.encode("utf-8")) > MAX_RESULT_BYTES:
+                    raise ValueError("Replay readings exceed 64 KiB. Request fewer fields or shorter paths.")
                 return encoded
         raise ValueError("Godot exited without a replay result.")

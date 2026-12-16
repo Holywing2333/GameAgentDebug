@@ -35,12 +35,19 @@ def _state(batch, scene, name, prop):
 
 def replay(workspace, args, output, batch):
     scene = relative(workspace, scene_path(args, output))
+    metadata = json.loads(output)
+    project = json.dumps({"resolved_project": metadata.get("resolved_project", args.get("project", "."))})
     batch.depends_on.add(scene)
     actions = {}
     last = None
+    skipped = {entry["step"] for entry in metadata.get("skipped_steps", [])}
     for index, step in enumerate(normalize_steps(args["steps"])):
-        if "call" in step or "action" in step or "input" in step:
+        if index in skipped:
+            continue
+        if "call" in step or "action" in step or "input" in step or "steer" in step:
             label = " + ".join(step["input"]) if "input" in step else step.get("call", step.get("action"))
+            if "steer" in step:
+                label = "steer"
             current = batch.node("action", [batch.event, index], label, step=index, object=step.get("node", "."),
                                  inputs=step.get("args", step.get("input", []))[:12], pressed=step.get("pressed"))
             batch.link(batch.root, "plays", current)
@@ -52,19 +59,23 @@ def replay(workspace, args, output, batch):
         if "value" not in row:
             continue
         name, prop = row["node"], row["property"]
-        state = _state(batch, scene, name, prop)
+        observed_scene = scene
+        if isinstance(row.get("scene"), str) and row["scene"].startswith("res://"):
+            observed_scene = relative(workspace, scene_path({**args, "scene": row["scene"]}, project))
+            batch.depends_on.add(observed_scene)
+        state = _state(batch, observed_scene, name, prop)
         reading = batch.node("observation", [batch.event, index], f"{name}.{prop}",
-                             path=scene, object=name, property=prop, step=row["step"], value=row["value"],
+                             path=observed_scene, object=name, property=prop, step=row["step"], value=row["value"],
                              phase=row["phase"], physics_tick=row["physics_tick"],
-                             **({"checkpoint": row["checkpoint"]} if "checkpoint" in row else {}))
+                             **{k: row[k] for k in ("checkpoint", "scene", "scene_epoch", "game_seconds") if k in row})
         batch.link(batch.root, "observed", reading)
         batch.link(reading, "measures", state)
         reference = row.get("node_reference")
         if reference is not None:
-            other = batch.node("instance", [scene, reference], reference, path=scene, object=reference)
+            other = batch.node("instance", [observed_scene, reference], reference, path=observed_scene, object=reference)
             batch.link(reading, "references_instance", other, cost=2)
         if (hit := row.get("hit_node")) is not None:
-            collider = batch.node("instance", [scene, hit], hit, path=scene, object=hit)
+            collider = batch.node("instance", [observed_scene, hit], hit, path=observed_scene, object=hit)
             batch.link(reading, "collision_hit", collider, cost=2)
         action = actions.get(row["step"])
         if action is not None:

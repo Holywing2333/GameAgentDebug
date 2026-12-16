@@ -50,6 +50,34 @@ def replay_output(values):
 
 
 class EvidenceGraphTests(unittest.TestCase):
+    def test_exact_guard_sample_does_not_inherit_an_earlier_divergence(self):
+        with TemporaryDirectory() as tmp:
+            ws = Workspace(faulty_door(Path(tmp)))
+            graph = EvidenceGraph(EXTRACTORS)
+            replay = action("godot_replay", scene="res://world.tscn", steps=[
+                {"observe": "level"}, {"wait": 20}, {"observe": ["level", "ready"]}])
+            guard = {**replay, "select": "/observations/1/value", "expect": {"min": 5}, "purpose": "regression"}
+
+            def capture(event, first, second, tick):
+                values = [
+                    {"step": 0, "node": ".", "property": "level", "value": first, "physics_tick": 0},
+                    {"step": 2, "node": ".", "property": "level", "value": second, "physics_tick": tick},
+                    {"step": 2, "node": ".", "property": "ready", "value": True, "physics_tick": tick}]
+                graph.capture(ws, replay, json.dumps({"observations": values}), event)
+                graph.bind_checks([{"check": guard, "matched": second >= 5}], {request_key(replay): event})
+
+            capture(1, 12, 8, 20)
+            base = graph.checkpoint()
+            graph.invalidate("clock.gd")
+            capture(2, 7, 3, 20)
+            earliest, trigger = graph.compare_changes(base, (0,))
+            self.assertEqual((earliest[0]["before"], earliest[0]["after"]), (12, 7))
+            self.assertEqual((trigger[0]["before"], trigger[0]["after"]), (8, 3))
+            self.assertEqual(trigger[0]["select"], guard["select"])
+            self.assertEqual(trigger[0]["before_tick"], 20)
+            capture(3, 7, 3, 21)
+            self.assertEqual(graph.compare_changes(base, (0,)), ([dict(earliest[0], after_event=3)], []))
+
     def test_handoff_keeps_observed_lines_for_assets_named_in_diagnosis(self):
         with TemporaryDirectory() as tmp:
             ws = Workspace(faulty_door(Path(tmp)))

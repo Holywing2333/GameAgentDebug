@@ -8,7 +8,7 @@
 <polygon fill="#000" points="400.00,138.00 394.82,126.08 405.18,126.08"/>
 <polyline fill="none" stroke="#000" stroke-width="2" points="24.00,138.00 776.00,138.00 776.00,226.00 24.00,226.00 24.00,138.00"/>
 <text x="400" y="189.82" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="23"></text>
-<text x="400" y="191.18" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="27">复现故障，固定重放请求和检查项</text>
+<text x="400" y="191.18" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="27">核查前提与时间，冻结检查和权限</text>
 <polyline fill="none" stroke="#000" stroke-width="2" points="400.00,226.00 400.00,266.00"/>
 <polygon fill="#000" points="400.00,266.00 394.82,254.08 405.18,254.08"/>
 <polyline fill="none" stroke="#000" stroke-width="2" points="24.00,266.00 776.00,266.00 776.00,354.00 24.00,354.00 24.00,266.00"/>
@@ -18,7 +18,7 @@
 <polygon fill="#000" points="400.00,394.00 394.82,382.08 405.18,382.08"/>
 <polyline fill="none" stroke="#000" stroke-width="2" points="24.00,394.00 776.00,394.00 776.00,482.00 24.00,482.00 24.00,394.00"/>
 <text x="400" y="445.82" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="23"></text>
-<text x="400" y="447.18" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="27">从同次重放中提取需要保持的读数</text>
+<text x="400" y="447.18" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="27">区分可信保护项与诊断线索</text>
 <polyline fill="none" stroke="#000" stroke-width="2" points="400.00,482.00 400.00,522.00"/>
 <polygon fill="#000" points="400.00,522.00 394.82,510.08 405.18,510.08"/>
 <polyline fill="none" stroke="#000" stroke-width="2" points="24.00,522.00 776.00,522.00 776.00,610.00 24.00,610.00 24.00,522.00"/>
@@ -38,5 +38,5 @@
 <polygon fill="#000" points="400.00,906.00 394.82,894.08 405.18,894.08"/>
 <polyline fill="none" stroke="#000" stroke-width="2" points="24.00,906.00 776.00,906.00 776.00,994.00 24.00,994.00 24.00,906.00"/>
 <text x="400" y="957.82" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="23"></text>
-<text x="400" y="959.18" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="27">记录复核决定，输出候选工程和修复证据</text>
+<text x="400" y="959.18" text-anchor="middle" font-family="SimSun, Songti SC, Noto Serif CJK SC, serif" font-size="27">按需复核，输出候选工程和分级证据</text>
 </svg>

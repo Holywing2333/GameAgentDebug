@@ -172,9 +172,34 @@ def _timing_effect(before, after):
         return {"prior_interval_bounds": old, "tested_interval_bounds": new, "samples": after["samples"]}
 
 
-def _trial(harness, item, edit, timing, digest, *, reader_rule=None, spatial=False):
+def _reader_evidence(harness, item, output, spatial, passages):
+    """Show discriminating results to the reviewer before authorizing a live write."""
+    event = harness.observation_id
+    if spatial:
+        effect = spatial_readers.restored(item, spatial_readers.summarize(item, output))
+        if effect:
+            return dict(observation_id=event, effect=effect,
+                        projected_coverage=spatial_readers.coverage(harness, item, effect))
+        return
+    after = paired_readers.summarize(item, output)
+    supported = {}
+    for i, passage in enumerate(passages):
+        effect = paired_readers.restored(item, after, passage["excerpt"])
+        if effect:
+            supported[f"R{i+1}"] = effect
+    if supported:
+        changed = [dict(tick=t, scalar=v, before=a, trial=b)
+                   for (t, v, a), (_, _, b) in zip(item["measurement"]["samples"], after["samples"])
+                   if a != b]
+        return dict(observation_id=event, distinct_numeric_matches=supported,
+                    changed_readings=changed[:8], unchanged_scalar_samples=len(after["samples"]))
+
+
+def _measure(harness, item, edit, timing, context, passages):
     path = item["script"]
-    dest = harness.workspace.path(path, writing=True)
+    experiment = context["experiment"]
+    spatial = experiment == "spatial_origin"
+    reader = experiment == "shared_input"
     with TemporaryDirectory(prefix="component-trial-") as temp:
         root = Path(temp)/"copy"
         copy_tree(harness.workspace.root, root, omit_names=IGNORED)
@@ -185,17 +210,15 @@ def _trial(harness, item, edit, timing, digest, *, reader_rule=None, spatial=Fal
             return {"status": "rejected", "reason": message[:220]}
         if spatial:
             replay = harness.spatial_request
-        elif reader_rule is not None:
+        elif reader:
             replay = harness.reader_request
         else:
             replay = harness.transition_request[0] if timing else harness.startup_request
         ok, output = harness.observe(replay, trial_workspace=branch, operation_timeout=harness.remaining()/3)
         if not ok:
             return {"status": "unconfirmed", "reason": output[:220]}
-        if spatial:
-            effect = spatial_readers.restored(item, spatial_readers.summarize(item, output))
-        elif reader_rule is not None:
-            effect = paired_readers.restored(item, paired_readers.summarize(item, output), reader_rule)
+        if spatial or reader:
+            effect = _reader_evidence(harness, item, output, spatial, passages)
         elif timing:
             _, info, summarize = harness.transition_request
             effect = _timing_effect(timing, summarize(info, output))
@@ -204,14 +227,65 @@ def _trial(harness, item, edit, timing, digest, *, reader_rule=None, spatial=Fal
         if not effect:
             return {"status": "unconfirmed"}
         _assert_footprint(harness.workspace, branch, path)
-        if hashlib.sha256(dest.read_bytes()).digest() != digest:
-            return {"status": "rejected", "reason": "Source changed during the isolated experiment."}
         tested = hashlib.sha256(branch.path(path).read_bytes()).hexdigest()
-        ok, output = harness.observe(change, writable=True)
-        if not ok:
-            return {"status": "rejected", "reason": output[:200]}
-        return {"status": "retained", "local_effect": effect, "tested_sha256": tested,
-                "write_event": harness.observation_id}
+        return {"status": "measured", "local_effect": effect, "tested_sha256": tested}
+
+
+def _commit_trial(harness, item, edit, digest, report):
+    path = item["script"]
+    source = harness.workspace.path(path, writing=True)
+    if hashlib.sha256(source.read_bytes()).digest() != digest:
+        return {"status": "rejected", "reason": "Source changed during the isolated experiment."}
+    if report["experiment"] == "spatial_origin" and spatial_readers.proposal(harness.workspace, item) != edit:
+        return {"status": "rejected", "reason": "The caller or proposal changed during review."}
+    # Preserve only the witnessed calls. Other edits in the caller stay independent.
+    if "caller" in item:
+        sites = [item["site"]] if "site" in item else [item["distance"], *item.get("mirrored", [])]
+        lines = harness.workspace._text(harness.workspace.path(item["caller"])).splitlines()
+        cleaned = [line.strip() for line in lines]
+        refs = [cleaned[n-1] for n, text in sites if 0 < n <= len(lines)
+                and cleaned[n-1].startswith(text) and cleaned.count(cleaned[n-1]) == 1]
+        if refs:
+            report["source_sites"] = {item["caller"]: refs}
+    ok, output = harness.observe({"tool":"edit", "args":edit}, writable=True)
+    if not ok:
+        return {"status": "rejected", "reason": output[:200]}
+    if hashlib.sha256(source.read_bytes()).hexdigest() != report["tested_sha256"]:
+        return {"status": "superseded", "reason": "Saved content differs from the isolated trial."}
+    return {"status": "retained", "write_event": harness.observation_id}
+
+
+def _decide(harness, item, edit, timing, digest, context, excerpts, report, allowance):
+    # A binding or schedule can change lifecycle behavior. Review those first.
+    # Pure reader candidates have a bounded observation-only replay, so the
+    # same review call can inspect the counterexample on the disposable copy.
+    measured_first = report["experiment"] in ("shared_input", "spatial_origin")
+    report["proposed_edit"] = edit
+    if measured_first:
+        result = _measure(harness, item, edit, timing, context, excerpts)
+        if result["status"] != "measured":
+            report.update(result)
+            return 0
+        context["isolated_result"] = report["isolated_result"] = result["local_effect"]
+        report["tested_sha256"] = result["tested_sha256"]
+    choice, used = _review(harness, context, excerpts, bool(timing) or measured_first, allowance)
+    report["decision"] = choice
+    if choice.get("test") is not True:
+        return used
+    if not measured_first:
+        report.update(_measure(harness, item, edit, timing, context, excerpts))
+        if report["status"] != "measured":
+            return used
+    elif report["experiment"] == "shared_input":
+        effect = report["isolated_result"]["distinct_numeric_matches"].get(choice["rule_id"])
+        if not effect:
+            report.update(status="unconfirmed", reason="The cited passage does not match this replay.")
+            return used
+        report["local_effect"] = effect
+    else:
+        report["local_effect"] = report["isolated_result"]["effect"]
+    report.update(_commit_trial(harness, item, edit, digest, report))
+    return used
 
 
 def trial_components(harness, diagnosis, allowance):
@@ -240,7 +314,10 @@ def trial_components(harness, diagnosis, allowance):
     for item, timing in tasks:
         limit = harness.limits.native_calls
         if (allowance < 1 or harness.remaining() < 15 or
-                (limit is not None and limit-harness.native_calls <= harness.verification_reserve()+1)):
+                (limit is not None and limit-harness.native_calls <= max(1, harness.verification_reserve()))):
+            harness.log("component_deferred", path=item["script"], slots=allowance,
+                        free_native=None if limit is None else limit-harness.native_calls,
+                        reserved_native=harness.verification_reserve())
             break
         path = item["script"]
         consistency = item is reader
@@ -285,12 +362,7 @@ def trial_components(harness, diagnosis, allowance):
                            caller_field_uses=readers, public_document=document)
             if timing:
                 context.update(timing=timing, first_two_interval_bounds_in_ticks=_windows(timing))
-            choice, used = _review(harness, context, excerpts, bool(timing) or consistency or spatial, allowance)
-            allowance -= used
-            report.update(decision=choice, proposed_edit=edit)
-            if choice.get("test") is True:
-                rule = choice["cited_rule"]["excerpt"] if consistency else None
-                report.update(_trial(harness, item, edit, timing, digest, reader_rule=rule, spatial=spatial))
+            allowance -= _decide(harness, item, edit, timing, digest, context, excerpts, report, allowance)
         except (OSError, ValueError, KeyError, TypeError, IndexError, SyntaxError, RecursionError, OverflowError) as exc:
             report.update(status="rejected", reason=str(exc)[:180])
         harness.log("component_trial", **report)

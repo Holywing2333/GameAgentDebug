@@ -46,6 +46,8 @@ DESCRIPTION = (
     'Put wait in a separate step. Use {"input":["move_right","jump"],"frames":16} to press '
     'listed InputMap actions together, advance physics, and release them. On CharacterBody2D or '
     'CharacterBody3D, read is_on_floor() and get_platform_velocity().x through observe. '
+    'For a single visible axis-aligned Sprite2D on an actor or direct child, visual_span.x or .y gives '
+    'the image bounds in the parent frame, or [] if unavailable. This is not a physics shape. '
     'An input or wait can stop early with until:{node:"Player",observe:"position.x",expect:{min:3}}. '
     'Its boolean observation records whether the condition was reached within the step limit. '
     'Put the actor path in node, method arguments in args, and a boolean pressed value on action steps. '

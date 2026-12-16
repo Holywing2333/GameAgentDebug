@@ -4,8 +4,10 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 
+from gameplay_agent.component_trials import _reader_evidence
 from gameplay_agent.godot import GodotReplay, _spec
 from gameplay_agent.paired_readers import paired_readers, plan, summarize, restored
 from gameplay_agent.public_context import mechanic_passages
@@ -98,6 +100,20 @@ class ReaderTests(unittest.TestCase):
         self.assertIsNone(parse(rows[:-2]))
         self.assertEqual(mechanic_passages([(1, "The thermal gauge exists."), (2, RULE)],
                                            ["thermal_gauge"])[0]["line"], 2)
+
+    def test_review_sees_competing_readings_and_only_supported_numeric_matches(self):
+        before = summarize(self.item, json.dumps({"observations":self._rows(True)}))
+        item = dict(self.item, measurement=before)
+        h = SimpleNamespace(observation_id=112)
+        rules = [{"excerpt":"Range 19 to 20"}, {"excerpt":RULE}]
+        def trial(shifted):
+            return _reader_evidence(h, item, json.dumps({"observations":self._rows(shifted)}), False, rules)
+        self.assertIsNone(trial(True))
+        result = trial(False)
+        self.assertEqual(list(result["distinct_numeric_matches"]), ["R2"])
+        self.assertEqual(result["observation_id"], 112)
+        self.assertEqual(result["changed_readings"][0]["scalar"], 14)
+        self.assertEqual(result["unchanged_scalar_samples"], len(self._rows(True))//2)
 
     @unittest.skipUnless(os.getenv("GAMEPLAY_TEST_LINUX_GODOT"), "needs Linux Godot")
     def test_native_measurements(self):

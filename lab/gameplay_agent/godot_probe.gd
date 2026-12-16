@@ -528,12 +528,41 @@ func _capture(value: Variant, pointer: String) -> Dictionary:
 	return {}
 
 
+func _sprite_span(node: Node, axis: String) -> Array:
+	# A local image rectangle is an independent observation, not a collision shape.
+	if not node is Node2D or node.top_level or axis not in ["x", "y"]:
+		return []
+	var candidates := []
+	for item in [node] + node.get_children():
+		if item is Sprite2D and item.is_visible_in_tree() and item.texture != null:
+			candidates.append(item)
+	if candidates.size() != 1:
+		return []
+	var sprite: Sprite2D = candidates[0]
+	if sprite.top_level or sprite.material != null:
+		return []
+	var basis: Transform2D = node.transform
+	if sprite != node:
+		basis = basis * sprite.transform
+	if not is_zero_approx(basis.x.y) or not is_zero_approx(basis.y.x):
+		return []
+	var box := sprite.get_rect()
+	var first := basis * box.position
+	var last := basis * box.end
+	var index := 0 if axis == "x" else 1
+	if not first.is_finite() or not last.is_finite() or is_equal_approx(first[index], last[index]):
+		return []
+	return [minf(first[index], last[index]), maxf(first[index], last[index])]
+
+
 func _read_property(node: Node, property_name: String) -> Dictionary:
 	var parts := property_name.split(".", false, 1)
 	var member := parts[0]
 	var value: Variant
 	var getter := member.trim_suffix("()")
 	var declared := _has_name(node.get_property_list(), member)
+	if not declared and member == "visual_span" and parts.size() == 2:
+		return {"value": _sprite_span(node, parts[1])}
 	if not declared and (node is CharacterBody2D or node is CharacterBody3D):
 		# Keep passive survey field names readable on subsequent observations.
 		var aliases := {"on_floor": "is_on_floor", "on_wall": "is_on_wall",

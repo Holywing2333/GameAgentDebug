@@ -217,6 +217,17 @@ class ComponentTrials(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(self.receiver.read_text(), RECEIVER)
 
+    def test_use_last_unreserved_slot_without_spending_the_frozen_check(self):
+        self.h.frozen_checks = (self.h.startup_request,)
+        self.h.limits.native_calls = 2
+        self.assertEqual(self.h.verification_reserve(), 1)
+        trial, = component_trials.trial_components(self.h, self.plan, 1)
+        self.assertEqual(trial["status"], "retained")
+        self.assertEqual(self.h.native_calls, 1)
+        self.assertEqual(component_trials.trial_components(self.h, self.plan, 1), [])
+        self.assertTrue(self.h.observe(self.h.startup_request, verification=True)[0])
+        self.assertEqual(self.h.native_calls, 2)
+
     def test_vector_component_order_is_independent_of_json_key_order(self):
         data = self.plan["startup_comparisons"][0]
         first = data["differences"][0]

@@ -32,7 +32,8 @@ def run_case(project, prompt, run, policy, turns, *options):
 
 
 class ReflectionTests(unittest.TestCase):
-    def _compete(self, *, improves=False, enabled=True, unrelated=False, partial=False, revisions=1, live=2):
+    def _compete(self, *, improves=False, enabled=True, unrelated=False, partial=False, revisions=1, live=2,
+                 caller=False, alternative=b"alternative"):
         """Exercise real rollback files without an engine, gateway or grading service."""
         with TemporaryDirectory() as folder:
             root = Path(folder)
@@ -48,6 +49,7 @@ class ReflectionTests(unittest.TestCase):
                 for path in paths[:live]:
                     write(path, b"measured")
                 return [dict(path=p, status="retained", local_effect={"moved": True},
+                             source_sites={paths[2]:["original"]} if caller else {},
                              tested_sha256=hashlib.sha256(b"measured").hexdigest()) for p in paths[:live]]
 
             stages = []
@@ -56,11 +58,11 @@ class ReflectionTests(unittest.TestCase):
                 if name == "review":
                     return {"revise": True}
                 if "review" in stages or name == "repair" and partial:
-                    write(paths[2 if unrelated else 0], b"alternative")
+                    write(paths[2 if unrelated else 0], alternative)
                 return {"summary": "ordinary repair"}
 
             def check(specs):
-                ok = improves and (root / paths[0]).read_bytes() == b"alternative"
+                ok = improves and (root / paths[2 if unrelated else 0]).read_bytes() == alternative
                 return [{"check": specs[0], "matched": True if ok else None, "observation": ok}]
 
             h = SimpleNamespace(
@@ -90,6 +92,16 @@ class ReflectionTests(unittest.TestCase):
         self.assertEqual(contents[0], b"alternative")
         self.assertEqual([t["status"] for t in result["scene_trials"]], ["superseded", "retained"])
         self.assertEqual(result["reflection"]["selected_revision"], 1)
+
+    def test_caller_arguments_remain_part_of_the_measured_hypothesis(self):
+        state, _, files = self._compete(caller=True, unrelated=True)
+        self.assertEqual(files[2], b"original")
+        self.assertEqual(state["reflection"]["attempts"][1]["changed_trial_inputs"], ["clock.scene"])
+        state, _, files = self._compete(caller=True, unrelated=True, improves=True)
+        self.assertEqual(files[2], b"alternative")
+        self.assertTrue(all(t["status"] == "superseded" for t in state["scene_trials"]))
+        _, _, files = self._compete(caller=True, unrelated=True, alternative=b"original\nother")
+        self.assertEqual(files[2], b"original\nother")
 
     def test_one_live_asset_is_preserved_when_other_owners_are_unresolved(self):
         state, stages, files = self._compete(partial=True, live=1)

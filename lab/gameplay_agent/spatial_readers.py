@@ -160,18 +160,34 @@ def _close(x, y):
 
 def summarize(pair, output):
     rows = json.loads(output)["observations"]
-    if len(rows) != 3*len(_TICKS):
+    span = pair.get("measure_span", False)
+    names = [pair["field"], "position."+pair["axis"]]
+    if span:
+        names.append("visual_span."+pair["axis"])
+    names.append(pair["method"]+"()")
+    if len(rows) != len(names)*len(_TICKS):
         return
     samples = []
     for i, tick in enumerate(_TICKS):
         values = []
-        for j, name in enumerate((pair["field"], "position."+pair["axis"], pair["method"]+"()")):
-            row = rows[3*i+j]
-            if (row["step"] != 3*i+int(j==2) or row["physics_tick"] != tick or row["node"] != pair["node"]
-                    or row["property"] != name or not _number(row["value"])):
+        extent = []
+        for j, name in enumerate(names):
+            row = rows[len(names)*i+j]
+            if (row["step"] != 3*i+int(j==len(names)-1) or row["physics_tick"] != tick
+                    or row["node"] != pair["node"] or row["property"] != name):
+                return
+            if span and j == 2:
+                extent = row["value"]
+                if not isinstance(extent, list) or (extent and (len(extent) != 2 or
+                        not all(map(_number, extent)) or extent[1] <= extent[0])):
+                    return
+                continue
+            if not _number(row["value"]):
                 return
             values.append(row["value"])
-        if samples and not all(_close(x, y) for x, y in zip(samples[0][1:], values)):
+        values.extend(extent)
+        if samples and (len(samples[0]) != len(values)+1 or
+                        not all(_close(x, y) for x, y in zip(samples[0][1:], values))):
             return
         samples.append([tick, *values])
     return samples
@@ -181,12 +197,81 @@ def restored(pair, after):
     before = pair["samples"]
     if not after or len(after) != len(before):
         return
-    for (t, field, pos, old), (tick, current, anchor, new) in zip(before, after):
+    for (t, field, pos, old, *left), (tick, current, anchor, new, *right) in zip(before, after):
         if (tick != t or not _close(field, current) or not _close(pos, anchor)
-                or _close(pos, old) or not _close(anchor, new)):
+                or _close(pos, old) or not _close(anchor, new) or len(left) != len(right)
+                or not all(_close(a, b) for a, b in zip(left, right))):
             return
     return {"axis": pair["axis"], "previous_offset": before[0][3]-before[0][2],
             "unchanged_position": after[0][2], "samples": after}
+
+
+def _threshold(harness, pair):
+    """Resolve only a literal or a named constant declared by an unambiguous class."""
+    line = pair["distance"][1]
+    match = re.search(r"\)\s*(<=?)\s*([A-Za-z_]\w*(?:\.\w+)?|\d+(?:\.\d+)?)\s*:?\s*$", line)
+    if not match:
+        return
+    comparison, ref = match.groups()
+    if ref[0].isdigit():
+        return float(ref), comparison, pair["distance"]
+    if "search" in harness.modules.disabled or "search" in harness.modules.tools:
+        return
+    alias, _, key = ref.rpartition(".")
+    project = harness.spatial_request["args"].get("project", ".")
+    ok, result = harness.observe({"tool": "search", "args": {"path": project, "pattern": "*.gd",
+                                "query": "const "+key, "limit": 10}})
+    if not ok or "[Search byte" in result or "[Continue at" in result:
+        return
+    sites = []
+    for hit in result.splitlines():
+        parts = re.match(r"^([^:]+):(\d+): ", hit)
+        if not parts:
+            continue
+        path = parts[1]
+        if not alias and path != pair["caller"]:
+            continue
+        text = harness.workspace._text(harness.workspace.path(path))
+        if alias and not re.search(r"(?m)^class_name\s+"+re.escape(alias)+r"\b", text):
+            continue
+        row = text.splitlines()[int(parts[2])-1].split("#", 1)[0].rstrip()
+        scalar = re.fullmatch(r"const\s+"+re.escape(key)+r"\s*(?::\s*(?:float|int)?\s*)?=\s*(\d+(?:\.\d+)?)", row)
+        if scalar:
+            sites.append((float(scalar[1]), comparison, [path, int(parts[2]), row, harness.observation_id]))
+    if len(sites) == 1:
+        return sites[0]
+
+
+def coverage(harness, pair, effect):
+    """Project the caller's distance condition, independent of visual geometry.
+
+    Report both interpretations. Positions below are mathematical examples, not
+    player trajectories. Do not infer the collision shape from an image.
+    """
+    sample = pair["samples"][0]
+    if len(sample) != 6:
+        return
+    _, _, center, original, left, right = sample
+    info = _threshold(harness, pair)
+    if not info or not _number(info[0]) or info[0] <= 0:
+        return
+    radius, comparison, source = info
+    revised = effect["samples"][0][3]
+    boundaries = sorted({left, right, original-radius, original+radius, revised-radius, revised+radius})
+    examples = []
+    for x, y in zip(boundaries, boundaries[1:]):
+        point = (x+y)/2
+        if _close(x, y):
+            continue
+        def matches(anchor):
+            return abs(point-anchor) <= radius if comparison == "<=" else abs(point-anchor) < radius
+        if matches(original) != matches(revised):
+            examples.append({"coordinate": point, "inside_image_rectangle": left < point < right,
+                             "original_condition": matches(original), "trial_condition": matches(revised)})
+    return dict(measured_image_span=[left, right], measured_position=center, comparison=comparison,
+                half_width=radius, threshold_source=source, original_interval=[original-radius, original+radius],
+                trial_interval=[revised-radius, revised+radius], calculated_examples=examples,
+                scope="Analytic predicate comparison only. Image rectangle does not establish the collision shape.")
 
 
 def probe(harness, original, pairs, event):
@@ -204,21 +289,29 @@ def probe(harness, original, pairs, event):
             for tick in _TICKS:
                 if tick:
                     steps.append({"wait": tick-last})
-                steps.append({"node": node, "observe": [pair["field"], "position."+pair["axis"]]})
+                steps.append({"node": node, "observe": [pair["field"], "position."+pair["axis"],
+                                                          "visual_span."+pair["axis"]]})
                 steps.append({"node": node, "call": pair["method"], "capture": [""]})
                 last = tick
             args = original["args"]
             spec = {"tool": original["tool"], "args": {"project": args.get("project", "."),
                     "scene": args["scene"], "steps": steps}}
             ok, output = harness.observe(spec, operation_timeout=harness.remaining()/4)
+            pair = dict(pair, measure_span=True)
             samples = summarize(pair, output) if ok else None
             harness.log("spatial_sample", origin=event, observation_id=harness.observation_id,
                         pair=pair, samples=samples)
             if samples and all(not _close(row[2], row[3]) for row in samples):
+                columns = ["physics_tick", pair["field"], "position."+pair["axis"], pair["method"]+"()"]
+                if len(samples[0]) == 6:
+                    columns.extend(("image_start", "image_end"))
+                    if not _close((samples[0][4]+samples[0][5])/2, samples[0][2]):
+                        # A displaced graphic is counterevidence for using the pivot.
+                        return
                 return spec, dict(pair, scene=args["scene"], origin=event, samples=samples,
                                   observation_id=harness.observation_id,
                                   local_position=samples[0][2], accessor_result=samples[0][3],
-                                  columns=["physics_tick", pair["field"], "position."+pair["axis"], pair["method"]+"()"])
+                                  columns=columns)
             return
         except (KeyError, TypeError, ValueError, OSError, RecursionError):
             return

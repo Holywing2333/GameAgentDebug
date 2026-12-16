@@ -111,17 +111,43 @@ class SpatialReaders(unittest.TestCase):
         rows.pop()
         self.assertIsNone(measure())
 
+    def test_projected_predicate_does_not_substitute_for_a_player_sample(self):
+        pair, = self.discover()
+        pair["samples"] = [[0, 4, 27, 24, 24, 30]]
+        effect = {"samples":[[0, 4, 27, 27, 24, 30]]}
+        h = Harness(SimpleNamespace(engine="other"), self.ws, None, Modules(), Limits(), self.root)
+        h.spatial_request = {"args":{"project":"."}}
+        pair["distance"] = [12, "return abs(pilot.position.y - beacon.height()) <= Rules.RANGE"]
+        (self.game/"constants.gd").write_text("class_name Rules\nconst RANGE: float = 3.0\n")
+        info = sr.coverage(h, pair, effect)
+        self.assertEqual(info["original_interval"], [21, 27])
+        self.assertEqual(info["trial_interval"], [24, 30])
+        witnesses = info["calculated_examples"]
+        self.assertEqual([case["original_condition"] for case in witnesses], [True, False])
+        self.assertEqual([case["inside_image_rectangle"] for case in witnesses], [False, True])
+        self.assertEqual([case["trial_condition"] for case in witnesses], [False, True])
+        (self.game/"constants.gd").write_text("class_name Rules\nconst RANGE := 3 * 2\n")
+        self.assertIsNone(sr.coverage(h, pair, effect))
+        pair["distance"] = [12, "return abs(pilot.position.y - beacon.height()) <= 3.0 and enabled"]
+        self.assertIsNone(sr.coverage(h, pair, effect))
+        self.assertIsNone(sr.restored(pair, [[0, 4, 27, 27, 25, 31]]))
+
     @unittest.skipUnless(os.getenv("GAMEPLAY_TEST_LINUX_GODOT"), "needs Linux Godot")
     def test_live_scene_standalone_trial_with_review_and_replay(self):
         self.discover()
         (self.game/"project.godot").write_text('config_version=5\n[application]\nconfig/name="Night"\n')
-        (self.game/"play.tscn").write_text('''[gd_scene load_steps=3 format=3]
+        (self.game/"play.tscn").write_text('''[gd_scene load_steps=4 format=3]
 [ext_resource type="Script" id="1" path="res://main.gd"]
 [ext_resource type="Script" id="2" path="res://beacon.gd"]
+[sub_resource type="GradientTexture2D" id="glow"]
+width = 8
+height = 12
 [node name="Sky" type="Node2D"]
 script = ExtResource("1")
 [node name="Beacon" type="Node2D" parent="."]
 script = ExtResource("2")
+[node name="Light" type="Sprite2D" parent="Beacon"]
+texture = SubResource("glow")
 [node name="Pilot" type="Node2D" parent="."]
 ''')
         replay = GodotReplay(None, binary=Path(os.environ["GAMEPLAY_TEST_LINUX_GODOT"]))
@@ -131,7 +157,7 @@ script = ExtResource("2")
         modules.replay_tools.add("play")
         task = SimpleNamespace(engine="godot", writable=lambda p:p=="beacon.gd", benchmark="project",
                                progression=[{"document":"guide"}], prompt="The beacon signals pilots near its center.")
-        h = Harness(task, self.ws, None, modules, Limits(native_calls=4), self.root,
+        h = Harness(task, self.ws, None, modules, Limits(native_calls=5), self.root,
                     guided_repair=True, reflection_policy="interaction-review")
         args = dict(scene="res://play.tscn", sample_bodies=True, steps=[{"node":"Beacon", "observe":"slot"}])
         spec = {"tool":"play", "args":args}
@@ -140,7 +166,7 @@ script = ExtResource("2")
         h.discovery_only[h.observation_id] = (spec, json.loads(output))
         diag = {}
         h._startup_evidence(diag)
-        self.assertEqual(diag["spatial_consistency"]["samples"][0], [0, 4, 27, 24])
+        self.assertEqual(diag["spatial_consistency"]["samples"][0], [0, 4, 27, 24, 21, 33])
         self.assertFalse(h.baseline_readbacks)
         folder = self.root/"backups"
         folder.mkdir()
@@ -148,11 +174,17 @@ script = ExtResource("2")
         h.stage = lambda *a, **kw: {"test":True, "rule_id":"bad"}
         self.assertEqual(trial_components(h, diag, 1)[0]["status"], "declined")
         self.assertFalse(h.write_journal.changed_paths)
-        h.stage = lambda *a, **kw: {"test":True, "rule_id":"R1"}
+        def accept(name, context, *args, **kw):
+            self.assertEqual(name, "component_decision")
+            self.assertEqual(context["isolated_result"]["projected_coverage"]["trial_interval"], [21, 33])
+            self.assertEqual((self.game/"beacon.gd").read_text(), BEACON)
+            self.assertFalse(h.write_journal.changed_paths)
+            return {"test":True, "rule_id":"R1"}
+        h.stage = accept
         report, = trial_components(h, diag, 1)
         self.assertEqual(report["status"], "retained", report)
         self.assertEqual(report["local_effect"]["unchanged_position"], 27)
-        self.assertEqual(h.native_calls, 3)
+        self.assertEqual(h.native_calls, 4)
 
 
 if __name__ == "__main__":

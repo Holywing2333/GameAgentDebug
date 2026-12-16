@@ -123,6 +123,20 @@ def _handoff(route, after, paths, restored, candidate_revision):
     }
 
 
+def _changed_inputs(trial, journal):
+    """Detect a later edit to a measured caller without locking the whole file."""
+    affected = []
+    for path, sites in trial.get("source_sites", {}).items():
+        try:
+            ws = journal.workspace
+            lines = [line.strip() for line in ws._text(ws.path(path)).splitlines()]
+            if any(lines.count(site) != 1 for site in sites):
+                affected.append(path)
+        except (OSError, ValueError):
+            affected.append(path)
+    return affected
+
+
 def _live_trials(state, journal):
     """Never credit a later edit with an observation from different bytes."""
     live = set()
@@ -131,7 +145,7 @@ def _live_trials(state, journal):
             continue
         path = trial["path"]
         digest = journal._digest(journal.workspace.path(path))
-        if digest and digest.hex() == trial["tested_sha256"]:
+        if digest and digest.hex() == trial["tested_sha256"] and not _changed_inputs(trial, journal):
             live.add(path)
         else:
             trial["status"] = "superseded"
@@ -254,6 +268,10 @@ def repair(harness, state):
             guard_results = harness.guard_results
             guard_failures = [row for row in guard_results if row["matched"] is False]
             changed = journal.changed_paths
+            invalidated = {path for group in ("scene_trials", "component_trials")
+                           for trial in state.get(group, [])
+                           if trial["status"] == "retained" and trial["path"] in supported
+                           for path in _changed_inputs(trial, journal) if path in changed}
             harness.log("candidate_checks", revision=revision, checks=after)
             route = policy.choose(previous, after) if policy.choose else Route("review_candidate")
             if (guided and route.name == "repair_regression" and route.focus
@@ -271,7 +289,7 @@ def repair(harness, state):
                 route = Route("retain_measured_candidate", missing, restore=True, defer_review=True)
             elif batch and batch["pending_repair"] and not route.restore:
                 route = Route("complete_partial_repair", route.focus, defer_review=True)
-            elif (not route.restore and journal.can_restore and supported.intersection(changed)
+            elif (not route.restore and journal.can_restore and (supported.intersection(changed) or invalidated)
                   and not any(a["matched"] is not True and b["matched"] is True
                               for a, b in zip(previous, after, strict=True))):
                 # Compare whole transactions. A hybrid of the two revisions has
@@ -357,6 +375,8 @@ def repair(harness, state):
                            measured_changes=changes)
         if batch or supported:
             attempt.update(trial_batch=bool(batch), replayed_paths=sorted(supported))
+        if invalidated:
+            attempt["changed_trial_inputs"] = sorted(invalidated)
         if guard_results:
             attempt["derived_regressions"] = _guard_summary(guard_results)
         if guided:

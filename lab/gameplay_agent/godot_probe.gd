@@ -349,7 +349,7 @@ func _startup_state(nodes: Array[Node]) -> Dictionary:
 				var observed: Variant = _numeric_snapshot(v, 2)
 				if observed != null:
 					values[key] = observed
-		if values.is_empty():
+		if values.is_empty() and refs.is_empty():
 			continue
 		var path := str(current_scene.get_path_to(actor))
 		var snapshot := {"script": script.resource_path, "refs": refs, "values": values}

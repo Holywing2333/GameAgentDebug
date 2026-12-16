@@ -123,6 +123,16 @@ class ReflectionTests(unittest.TestCase):
         self.assertEqual([row.event for row in reused.values()], [4])
         self.assertEqual([row["index"] for row in rejected], [0])
 
+    def test_reproduction_coverage_keeps_first_unavailable_value(self):
+        data = {"input_events": [{"step": 0}], "observations": [
+            {"step": 1, "node": "box", "property": "used", "error": "unknown property"},
+            {"step": 2, "node": "lamp", "property": "lit", "value": False}]}
+        row = replay_review.Readback(9, {}, json.dumps(data), {}, True, frozenset({1}))
+        trace, = replay_review.input_evidence({9: row})
+        self.assertEqual(trace["aligned_samples"], 1)
+        self.assertEqual(trace["first_unavailable"]["node"], "box")
+        self.assertEqual(trace["dispatched"], 1)
+
     def test_native_coordinate_keeps_incompatible_expectations_unmeasured(self):
         spec = action("godot_replay", scene="res://arena.tscn",
                       steps=[{"wait": 4}, {"observe": "position.x"}])

@@ -672,16 +672,21 @@ class GodotReplay:
                     result["discovery_only"] = True
                 actors = result.pop("_startup_state", None)
                 if actors and args.get("sample_bodies"):
-                    readers = []
-                    comparisons = godot_comparisons(workspace, project, actors, readers=readers)
+                    readers, spatial = [], []
+                    comparisons = godot_comparisons(workspace, project, actors, readers=readers, spatial=spatial)
                     if comparisons:
                         result["startup_comparisons"] = comparisons
                     if readers:
                         result["paired_readers"] = readers
+                    if spatial:
+                        result["spatial_readers"] = spatial
                 encoded = json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
                 if len(encoded) > 20000 and "scene_properties" in result:
                     # Optional discovery must not truncate the observation payload.
                     result.pop("scene_properties")
+                    encoded = json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                if len(encoded) > 20000 and "spatial_readers" in result:
+                    result.pop("spatial_readers")
                     encoded = json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
                 if len(encoded) > 20000 and "paired_readers" in result:
                     result.pop("paired_readers")

@@ -37,11 +37,15 @@ def request_key(spec):
 def compact_arguments(handoff):
     """Deduplicate replay arguments in model handoffs and keep the audit lossless."""
     plan = handoff.get("diagnosis")
-    if not plan:
+    # Advisory roles can receive only a diagnostic summary. They have no
+    # requests to compact. A previously compacted handoff is already complete.
+    if not isinstance(plan, dict) or "tool_requests" in plan or not ("checks" in plan or "probes" in plan):
         return handoff, 0
     requests, refs = [], {}
     shortened = plan.copy()
     for name in ("checks", "probes"):
+        if name not in plan:
+            continue
         rows = []
         for spec in plan[name]:
             key = request_key(spec)

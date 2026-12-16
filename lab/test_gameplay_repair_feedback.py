@@ -274,6 +274,27 @@ class BlueprintPreflightTests(unittest.TestCase):
         self.asset.write_bytes(b"different")
         self.assertTrue(self.bp._edit_requires_engine(self.ws, args))
 
+    def test_reopen_rejects_silent_data_loss_even_with_intact_execution(self):
+        from copy import deepcopy
+        self.nodes[0]["pins"][0]["links"] = [{"node": "Light", "pin": "enable"}]
+        self.nodes[1]["pins"][0]["links"] = [{"node": "Button", "pin": "pressed"}]
+        self.nodes[0]["pins"].append(dict(name="shade", direction="out", type={"type": "number"},
+                                          links=[{"node": "Light", "pin": "strength"}]))
+        self.nodes[1]["pins"].append(dict(name="strength", direction="in", type={"type": "number"},
+                                          links=[{"node": "Button", "pin": "shade"}]))
+        edge = ("Button", "shade", "Light", "strength")
+        receipt = dict(graph="Logic", removed=[], added=[])
+        after = deepcopy(self.snapshot)
+        self.assertFalse(blueprint_plan.lost_inputs(self.snapshot, after, receipt))
+        after["graphs"][0]["nodes"][1]["pins"][1]["links"].clear()
+        self.assertEqual(blueprint_plan.lost_inputs(self.snapshot, after, receipt), [edge])
+        self.assertFalse(blueprint_plan.lost_inputs(self.snapshot, after, dict(receipt, removed=[edge])))
+        outlet, inlet = after["graphs"][0]["nodes"]
+        outlet["pins"][1]["name"] = "new_source"
+        inlet["pins"][1]["links"] = [{"node": "Button", "pin": "new_source"}]
+        receipt["added"] = [["Button", "new_source", "Light", "strength"]]
+        self.assertFalse(blueprint_plan.lost_inputs(self.snapshot, after, receipt))
+
     def test_new_node_pins_are_left_to_native_editor(self):
         node = {"id": "New", "function": "/Script/Engine.SampleLibrary:Rotate"}
         args = self.args(add_nodes=[node], add_links=[dict(self.link, to_node="New")])
@@ -331,12 +352,16 @@ class BlueprintPreflightTests(unittest.TestCase):
         provider = SimpleNamespace(complete=lambda *a, **kw: Reply(
             json.dumps(dict(report=dict(preserve="Keep the other input."))), "test", {}))
         args = dict(path=task.allowed_files[0], graph="Logic", edge=self.link)
-        h = Harness(task, self.ws, provider, modules, Limits(), self.root, guided_repair=True)
-        h.diagnostic_observations.append(dict(tool="bp_graph", location=args))
-        plan = {"checks": [], "summary": "An output reaches the wrong lamp."}
-        h._review_branch(plan)
-        self.assertEqual(plan["branch_analysis"]["proposal"]["preserve"], "Keep the other input.")
-        self.assertEqual((h.calls, h.native_calls), (1, 0))
+        for graph, single in [(True, False), (True, True), (False, False)]:
+            with self.subTest(graph=graph, single=single):
+                modules.graph = EvidenceGraph(EXTRACTORS) if graph else None
+                h = Harness(task, self.ws, provider, modules, Limits(), self.root,
+                            single=single, guided_repair=True)
+                h.diagnostic_observations.append(dict(tool="bp_graph", location=args))
+                plan = {"checks": [], "summary": "An output reaches the wrong lamp."}
+                h._review_branch(plan)
+                self.assertEqual(plan["branch_analysis"]["proposal"]["preserve"], "Keep the other input.")
+                self.assertEqual((h.calls, h.native_calls), (1, 0))
 
     def test_unchanged_edges_are_reported_together_before_editor_launch(self):
         pin = self.nodes[0]["pins"][0]

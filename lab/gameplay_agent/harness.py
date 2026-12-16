@@ -14,7 +14,7 @@ from . import evidence, reflection, replay_review, role_handoff
 from .edit_delta import EditGuard
 from .evidence_graph import compact_arguments, request_key
 from .graph_sources import EXTRACTORS, relative
-from .owner_trial import measure_guards
+from .owner_trial import measure_guards, opportunities
 from .protocol import MAX_READ_BATCH, decode_action, report_body
 from .replay import observation_index
 from .roles import ROLES
@@ -135,6 +135,7 @@ class Harness:
         self.surveyed_scenes = set()
         self.transition_request = None
         self.reader_request = None
+        self.spatial_request = None
         self.repair_failures = deque(maxlen=3)
         self.contrast_probes = {}
         self.scene_reservations = {}
@@ -436,6 +437,11 @@ class Harness:
                             "trial changed the decision but preserved the scalar at every sampled tick. Respect "
                             "explicit offsets or lookahead and retain a supported change unless contrary evidence "
                             "or a regression is measured. The samples are not a player-facing check.")
+        if name in ("repair", "review") and handoff.get("diagnosis", {}).get("spatial_consistency"):
+            instruction += (" Compare spatial_consistency with the public interaction rule. Confirm that the "
+                            "sibling distance and the placement use the same origin. A retained spatial_origin "
+                            "trial preserved the sampled input and position. Assess intentional displacement "
+                            "and moving shapes separately. Alignment alone does not verify player interaction.")
         if name in ("repair", "review") and handoff.get("diagnosis", {}).get("startup_comparisons"):
             instruction += (" The initial scene has measured differences between configuration inputs and "
                             "component state. The paired call sites are hypotheses. Inspect each related receiver, "
@@ -668,7 +674,8 @@ class Harness:
                 if name == "progression":
                     try:
                         data = json.loads(output)
-                        if isinstance(data, dict) and (data.get("startup_comparisons") or data.get("paired_readers")):
+                        if isinstance(data, dict) and any(data.get(k) for k in
+                                ("startup_comparisons", "paired_readers", "spatial_readers")):
                             self.discovery_only[self.observation_id] = (spec, data)
                     except ValueError:
                         pass
@@ -702,7 +709,7 @@ class Harness:
                         except ValueError:
                             decoded = None
                         if isinstance(decoded, dict) and decoded.get("discovery_only") is True:
-                            if decoded.get("startup_comparisons") or decoded.get("paired_readers"):
+                            if any(decoded.get(k) for k in ("startup_comparisons", "paired_readers", "spatial_readers")):
                                 # Unavailable requested properties must never become bindable player samples.
                                 self.discovery_only[self.observation_id] = (spec, decoded)
                             feedback["replay_guidance"] = ("The engine returned scene discovery with unavailable readings. "
@@ -879,9 +886,13 @@ class Harness:
                                 self.log(f"diagnostic_{category}_skipped", stage=name, call=self.calls,
                                          **{category: skipped})
                     if name == "reproduce":
-                        checks, reused, rejected = replay_review.bind_report(
-                            report.get("checks"), self.baseline_readbacks, allow_partial=turns_left == 1,
-                            require_input=bool(self.interactions))
+                        try:
+                            checks, reused, rejected = replay_review.bind_report(
+                                report.get("checks"), self.baseline_readbacks, allow_partial=turns_left == 1,
+                                require_input=bool(self.interactions))
+                        except ValueError as exc:
+                            self.log("replay_binding_refused", call=self.calls, reason=str(exc)[:320])
+                            raise
                         report = {**report, "checks": checks, "replay_events": [row.event for row in reused.values()]}
                         if rejected:
                             self.log("replay_checks_skipped", call=self.calls, checks=rejected)
@@ -1203,6 +1214,9 @@ class Harness:
                 plan["reproduction"]["status"] = "failing_target_measured"
             return plan, before
         if not replay or not allowance or (self.developer_checks and not self.interactions):
+            self.log("reproduction_deferred", replay_tools=sorted(replay), allowance=allowance,
+                     native_calls=self.native_calls, native_limit=self.limits.native_calls,
+                     developer_checks=len(self.developer_checks))
             return plan, before
         baseline = [{"check": row["check"], "matched": row["matched"],
                      "excerpt": row["observation"][:300]} for row in before]
@@ -1252,6 +1266,7 @@ class Harness:
             retry = self.stage("diagnose", context, allowance, allow_incomplete=True, start_with_replay=replay)
         observations = [row for row in self.diagnostic_observations
                         if row["observation_id"] > previous_observation and row["tool"] in replay]
+        target_matches = []
         if retry and any(spec["purpose"] == "target" and spec["tool"] in replay for spec in retry["checks"]):
             regressions = [row["check"] for row in before
                            if row["check"]["purpose"] == "regression" and row["matched"] is True]
@@ -1261,6 +1276,8 @@ class Harness:
             checks = evidence.freeze_checks(checks, regressions)
             existing_checks = self.graph.checks.copy() if self.graph is not None else None
             reproduced = self.check(checks, baseline_readbacks=reused)
+            target_matches = [row["matched"] for row in reproduced
+                              if row["check"]["purpose"] == "target" and row["check"]["tool"] in replay]
             if any(row["matched"] is False and row["check"]["purpose"] == "target"
                    and row["check"]["tool"] in replay for row in reproduced):
                 if self.interactions:
@@ -1271,7 +1288,13 @@ class Harness:
             if existing_checks is not None:
                 # Other observations remain valid on the same unedited workspace.
                 self.graph.checks = existing_checks
-        self.log("baseline_replan", adopted=False, reason="no failing replay target measured")
+        inputs = replay_review.input_evidence(self.baseline_readbacks)
+        gap = ("unmeasured_target" if None in target_matches else "already_satisfied" if target_matches
+               else "no_aligned_input_sample" if self.interactions and not any(t["aligned_samples"] for t in inputs)
+               else "no_bound_target")
+        self.log("baseline_replan", adopted=False, reason="no failing replay target measured",
+                 gap=gap, inputs=inputs, target_matches=target_matches,
+                 native_calls=self.native_calls, native_limit=self.limits.native_calls)
         if independent and self.baseline_replay_failure is not None:
             plan = {**plan, "baseline_replay_failure": self.baseline_replay_failure}
             if self.baseline_readbacks:
@@ -1410,20 +1433,18 @@ class Harness:
         for row in self.baseline_readbacks.values():
             if row.spec["args"].get("sample_bodies"):
                 surveys[row.event] = (row.spec, json.loads(row.output))
-        reader_attempted = False
+        probes = {}
         for event, (spec, payload) in sorted(surveys.items()):
             args = spec["args"]
             scene = args.get("scene")
             if not isinstance(scene, str) or not args.get("sample_bodies"):
                 continue
             adapter = self.interactions.get(spec["tool"])
-            if (not reader_attempted and adapter and adapter.reader_probe and isinstance(payload, dict)
-                    and isinstance(payload.get("paired_readers"), list) and payload["paired_readers"]
-                    and self.reflection_policy.audit_progression and getattr(self.task, "progression", ())):
-                reader_attempted = True
-                measured = adapter.reader_probe(self, spec, payload["paired_readers"], event)
-                if measured:
-                    self.reader_request, plan["reader_consistency"] = measured
+            if (adapter and isinstance(payload, dict) and self.reflection_policy.audit_progression
+                    and getattr(self.task, "progression", ())):
+                for key, run in (("paired_readers", adapter.reader_probe), ("spatial_readers", adapter.spatial_probe)):
+                    if run and isinstance(payload.get(key), list) and payload[key]:
+                        probes.setdefault(key, (run, spec, payload[key], event))
             if not isinstance(payload, dict) or not isinstance(payload.get("startup_comparisons"), list):
                 continue
             for pair in payload["startup_comparisons"][:6]:
@@ -1432,6 +1453,14 @@ class Harness:
                     continue
                 key = (spec["tool"], str(args.get("project", ".")), scene, pair["script"], str(pair.get("node")))
                 examples.setdefault(key, dict(pair, scene=scene, observation_id=event))
+        for key, attr, label in (("paired_readers", "reader_request", "reader_consistency"),
+                                 ("spatial_readers", "spatial_request", "spatial_consistency")):
+            if key in probes:
+                run, spec, pairs, event = probes[key]
+                measured = run(self, spec, pairs, event)
+                if measured:
+                    request, plan[label] = measured
+                    setattr(self, attr, request)
         if not examples:
             return
         matches = list(examples.values())[:6]
@@ -1466,12 +1495,16 @@ class Harness:
                                             [m for m in matches if m["observation_id"] == selected])
             if probe:
                 request, info = probe
+                uses = adapter.counter_uses(self, info) if adapter.counter_uses else None
+                if uses and uses.get("status") != "none_found":
+                    self.log("transition_skipped", reason="External clock use not excluded", counter_uses=uses)
+                    return
                 self.transition_request = ({"tool": original["tool"], "args": request}, info,
                                            adapter.transition_summary)
                 sample = self._transition_sample("baseline")
                 if sample and sample.get("both_advanced_before_first_change"):
-                    if adapter.counter_uses:
-                        sample["counter_uses"] = adapter.counter_uses(self, info)
+                    if uses:
+                        sample["counter_uses"] = uses
                     plan["transition_window"] = sample
                 else:
                     self.transition_request = None
@@ -1540,6 +1573,7 @@ class Harness:
         plan.pop("startup_comparisons", None)
         plan.pop("transition_window", None)
         plan.pop("reader_consistency", None)
+        plan.pop("spatial_consistency", None)
         plan.pop("branch_analysis", None)
         if self.interactions:
             plan["checks"] = [spec for spec in plan["checks"] if spec["purpose"] == "regression"]
@@ -1566,6 +1600,15 @@ class Harness:
             self._review_branch(plan)
         measured = self._localize(plan)
         state = {"diagnosis": plan, "localization": measured, "before": before}
+        if self.guided_repair:
+            readiness = opportunities(self, before)
+            self.log("owner_trial_availability", **readiness)
+            available = [x for x in readiness["failed_samples"] if x["affordable_editors"]]
+            if readiness["enabled"] and available:
+                state["owner_trial_options"] = {"failed_targets": available,
+                    "instruction": "For a relevant traced declaration, use verify_owner_edit with one "
+                                   "listed check_index and its editor. Confirm the current anchor and "
+                                   "scope first. A failed replay alone does not identify the owner."}
         self.log("baseline", localization=measured, checks=before)
         with self.trace.span("phase", phase="repair_loop"):
             state = reflection.repair(self, state)

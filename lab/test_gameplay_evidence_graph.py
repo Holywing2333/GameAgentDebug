@@ -293,6 +293,15 @@ PrefabInstance:
             asset.write_bytes(b"different")
             self.assertEqual(harness.observe(spec), (False, "Native tool-call budget exhausted"))
 
+    def test_partial_diagnosis_handoffs_are_lossless_and_idempotent(self):
+        brief = {"diagnosis": {"summary": "Review a conditional operation."}}
+        self.assertEqual(compact_arguments(brief), (brief, 0))
+        checks_only = {"diagnosis": {"checks": CHECKS}}
+        compact, saved = compact_arguments(checks_only)
+        self.assertGreater(saved, 0)
+        self.assertNotIn("probes", compact["diagnosis"])
+        self.assertEqual(compact_arguments(compact), (compact, 0))
+
     def test_handoff_shares_replay_arguments_without_changing_checks(self):
         plan = {"checks": CHECKS, "probes": []}
         compact, saved = compact_arguments({"diagnosis": plan})

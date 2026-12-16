@@ -163,8 +163,9 @@ def _trial_candidate(audit, state, journal, *, can_continue=False):
         # Keep the measured revision available before the next general repair.
         # Earlier edits to the same script may have been superseded already.
         leads.extend(row["script"] for row in state["diagnosis"].get("startup_comparisons", []))
-        if reader := state["diagnosis"].get("reader_consistency"):
-            leads.append(reader["script"])
+        for key in ("reader_consistency", "spatial_consistency"):
+            if reader := state["diagnosis"].get(key):
+                leads.append(reader["script"])
         leads = sorted(set(leads))
     if len(leads) < 2 or len(set(leads)) != len(leads):
         return None
@@ -204,7 +205,7 @@ def repair(harness, state):
                            and "verify_owner_edit" not in harness.modules.disabled)
         setup = getattr(harness, "startup_request", None) if guided and policy.audit_progression else None
         if not setup and guided and policy.audit_progression:
-            setup = getattr(harness, "reader_request", None)
+            setup = getattr(harness, "reader_request", None) or getattr(harness, "spatial_request", None)
         protect = policy.restore_passing and (guard_available or setup is not None or bool(previous_guards) or bool(supported)
                                              or any(row["matched"] is True for row in previous))
         graph = harness.graph

@@ -102,7 +102,9 @@ class Blueprint:
                          + json.dumps(cuts, ensure_ascii=False)[:720]
                          + ". For still_executed_without_input, omit the listed edge from remove_links "
                          "unless its input should revert to the default. Keep the data consumed by the "
-                         "unchanged path. Check each redirected path reaches its required continuation.")
+                         "unchanged path. A new path may intentionally omit a continuation specific to "
+                         "the other case. If this is the only warning and the omission is required, repeat "
+                         "the same patch unchanged. Do not reconnect an effect that should be skipped.")
 
     @staticmethod
     def _connected(nodes, link):
@@ -270,6 +272,13 @@ class Blueprint:
                               + blueprint_plan.link_difference(graph, receipt))
                     self.rejections[edit_key] = reason
                     raise ValueError(reason)
+                if cached and cached[0] == signature:
+                    lost = blueprint_plan.lost_inputs(cached[1], graph, receipt)
+                    if lost:
+                        reason = ("Reopened Blueprint lost an existing data connection outside the patch. "
+                                  "Scratch edit discarded. Inspect both endpoints: " + json.dumps(lost[:3]))
+                        self.rejections[edit_key] = reason
+                        raise ValueError(reason)
                 aliases = receipt.get("aliases", {})
                 if aliases:
                     written = {n["id"] for g in graph["graphs"] if g["name"] == normalized["graph"]

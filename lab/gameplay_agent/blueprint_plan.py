@@ -364,6 +364,34 @@ def rejection_message(error, patch, catalog):
     return "Blueprint operation failed. Reinspect the saved graph."
 
 
+def lost_inputs(original, reopened, receipt):
+    """Check both ends of previously connected data inputs on a reopened graph.
+
+    A new connection to the same input may legitimately replace the old one.
+    Only protect links present on both ends of the original native read.
+    """
+    def edges(asset):
+        outgoing, data_in = set(), set()
+        for graph in asset["graphs"]:
+            if graph["name"] != receipt["graph"] or graph.get("error"):
+                continue
+            for node in graph["nodes"]:
+                for pin in node["pins"]:
+                    if pin["direction"] == "out":
+                        outgoing.update((node["id"], pin["name"], t["node"], t["pin"])
+                                        for t in pin["links"])
+                    elif pin["direction"] == "in" and _kind(pin) not in (None, "", "exec"):
+                        data_in.update((t["node"], t["pin"], node["id"], pin["name"])
+                                       for t in pin["links"])
+        return outgoing & data_in
+
+    old = edges(original)
+    saved = edges(reopened)
+    removed = {tuple(e) for e in receipt["removed"]}
+    replaced = {e[2:] for e in saved & {tuple(e) for e in receipt["added"]}}
+    return sorted(e for e in old - removed - saved if e[2:] not in replaced)
+
+
 def link_difference(graph, receipt):
     """Describe a failed reopen using only the requested endpoints."""
     saved = {(node["id"], p["name"], t["node"], t["pin"])

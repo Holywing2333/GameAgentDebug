@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
 
-from . import paired_readers
+from . import paired_readers, spatial_readers
 from .owner_trial import _assert_footprint
 from .public_context import mechanic_passages
 from .scene_trials import _requirements
@@ -172,7 +172,7 @@ def _timing_effect(before, after):
         return {"prior_interval_bounds": old, "tested_interval_bounds": new, "samples": after["samples"]}
 
 
-def _trial(harness, item, edit, timing, digest, *, reader_rule=None):
+def _trial(harness, item, edit, timing, digest, *, reader_rule=None, spatial=False):
     path = item["script"]
     dest = harness.workspace.path(path, writing=True)
     with TemporaryDirectory(prefix="component-trial-") as temp:
@@ -183,14 +183,18 @@ def _trial(harness, item, edit, timing, digest, *, reader_rule=None):
         ok, message = harness.observe(change, writable=True, trial_workspace=branch)
         if not ok:
             return {"status": "rejected", "reason": message[:220]}
-        if reader_rule is not None:
+        if spatial:
+            replay = harness.spatial_request
+        elif reader_rule is not None:
             replay = harness.reader_request
         else:
             replay = harness.transition_request[0] if timing else harness.startup_request
         ok, output = harness.observe(replay, trial_workspace=branch, operation_timeout=harness.remaining()/3)
         if not ok:
             return {"status": "unconfirmed", "reason": output[:220]}
-        if reader_rule is not None:
+        if spatial:
+            effect = spatial_readers.restored(item, spatial_readers.summarize(item, output))
+        elif reader_rule is not None:
             effect = paired_readers.restored(item, paired_readers.summarize(item, output), reader_rule)
         elif timing:
             _, info, summarize = harness.transition_request
@@ -223,6 +227,9 @@ def trial_components(harness, diagnosis, allowance):
     reader = diagnosis.get("reader_consistency")
     if reader and harness.reader_request:
         tasks.append((reader, None))
+    origin = diagnosis.get("spatial_consistency")
+    if origin and harness.spatial_request:
+        tasks.append((origin, None))
     window = diagnosis.get("transition_window")
     if (window and harness.transition_request
             and window.get("counter_uses", {}).get("status", "none_found") == "none_found"):
@@ -237,7 +244,9 @@ def trial_components(harness, diagnosis, allowance):
             break
         path = item["script"]
         consistency = item is reader
-        experiment = "shared_input" if consistency else "activation" if timing else "binding"
+        spatial = item is origin
+        experiment = ("spatial_origin" if spatial else "shared_input" if consistency
+                      else "activation" if timing else "binding")
         report = {"path": path, "node": item["node"], "observation_id": item["observation_id"],
                   "experiment": experiment, "status": "declined"}
         try:
@@ -248,7 +257,9 @@ def trial_components(harness, diagnosis, allowance):
             digest = hashlib.sha256(source.read_bytes()).digest()
             lines = ws._text(source).splitlines()
             readers = []
-            if consistency:
+            if spatial:
+                edit = spatial_readers.proposal(ws, item)
+            elif consistency:
                 current = paired_readers.paired_readers("\n".join(lines), {item["field"]: 0})
                 if not current or any(item.get(k) != v for k, v in current.items()):
                     continue
@@ -263,7 +274,7 @@ def trial_components(harness, diagnosis, allowance):
             if not edit:
                 continue
             excerpts = mechanic_passages(rules, [Path(path).stem, item["node"].rsplit("/", 1)[-1]])
-            if (timing or consistency) and not excerpts:
+            if (timing or consistency or spatial) and not excerpts:
                 continue
             ok, excerpt = harness.observe({"tool":"read", "args":{"path": path, "start": max(1, edit["start"]-75),
                                                                   "limit": 125}})
@@ -274,12 +285,12 @@ def trial_components(harness, diagnosis, allowance):
                            caller_field_uses=readers, public_document=document)
             if timing:
                 context.update(timing=timing, first_two_interval_bounds_in_ticks=_windows(timing))
-            choice, used = _review(harness, context, excerpts, bool(timing) or consistency, allowance)
+            choice, used = _review(harness, context, excerpts, bool(timing) or consistency or spatial, allowance)
             allowance -= used
             report.update(decision=choice, proposed_edit=edit)
             if choice.get("test") is True:
                 rule = choice["cited_rule"]["excerpt"] if consistency else None
-                report.update(_trial(harness, item, edit, timing, digest, reader_rule=rule))
+                report.update(_trial(harness, item, edit, timing, digest, reader_rule=rule, spatial=spatial))
         except (OSError, ValueError, KeyError, TypeError, IndexError, SyntaxError, RecursionError, OverflowError) as exc:
             report.update(status="rejected", reason=str(exc)[:180])
         harness.log("component_trial", **report)

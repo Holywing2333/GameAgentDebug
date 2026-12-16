@@ -71,6 +71,7 @@ class InteractionReplay:
     reader_probe: Callable | None = None
     counter_uses: Callable | None = None
     exploratory_read: Callable | None = None
+    spatial_probe: Callable | None = None
 
 
 @dataclass(frozen=True)
@@ -155,14 +156,37 @@ def compare_inputs(before, after):
     return sorted(rows, key=lambda entry: not entry["changed"])[:8]
 
 
+def input_evidence(readbacks):
+    """Summarize pre-edit coverage without inferring success from an unrelated sample."""
+    traces = []
+    for row in readbacks.values():
+        if row.calibration or row.input_samples is None:
+            continue
+        data = json.loads(row.output)
+        actions = data.get("input_events", [])
+        missing = next((x for x in data.get("observations", []) if isinstance(x, dict)
+                        and "value" not in x), None)
+        trace = dict(observation_id=row.event, dispatched=len(actions),
+                     aligned_samples=len(row.input_samples))
+        if missing is not None:
+            trace["first_unavailable"] = {k: str(missing[k])[:160] for k in
+                                          ("step", "node", "property", "error") if k in missing}
+        if data.get("resolved_scene"):
+            trace["resolved_scene"] = data["resolved_scene"]
+        traces.append(trace)
+    return traces
+
+
 def _bound_check(row, readbacks, *, require_input):
     fields = {"observation_id", "sample", "purpose", "expect"}
     if (not isinstance(row, dict) or row.keys() != fields or type(row["observation_id"]) is not int
             or type(row["sample"]) is not int):
         raise ValueError("A replay check needs an observation_id, sample, purpose and expected scalar.")
     readback = readbacks.get(row["observation_id"])
-    if readback is None or row["sample"] not in readback.samples:
-        raise ValueError("Choose a measured sample from a replay of the untouched project.")
+    if readback is None:
+        raise ValueError("Choose an observation_id from a replay of the untouched project.")
+    if row["sample"] not in readback.samples:
+        raise ValueError("Choose a measured sample from that replay. Missing or non-scalar observations cannot bind.")
     if readback.calibration:
         raise ValueError("Calibration provides control and actor discovery. Run the reported interaction for a check.")
     if row["purpose"] == "target":

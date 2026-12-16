@@ -164,7 +164,7 @@ def startup_comparisons(actors, read_source):
     return rows
 
 
-def godot_comparisons(workspace, project, actors, *, readers=None):
+def godot_comparisons(workspace, project, actors, *, readers=None, spatial=None):
     def read_source(resource):
         if not isinstance(resource, str) or not resource.startswith("res://") or len(resource) > 300:
             raise ValueError("Invalid script resource")
@@ -176,6 +176,9 @@ def godot_comparisons(workspace, project, actors, *, readers=None):
         if not path.is_relative_to(project):
             raise ValueError("Script outside project")
         return rel, workspace._text(path)
+    if spatial is not None:
+        from .spatial_readers import discover
+        spatial.extend(discover(actors, read_source))
     if readers is not None and isinstance(actors, dict) and len(actors) <= 64:
         from .paired_readers import paired_readers
         seen = set()

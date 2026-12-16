@@ -20,6 +20,36 @@ DESCRIPTION = (
     'Promote the verified file only if the aligned target passes and previously passing or observed peer '
     'checks are preserved. The original source and rejected files are untouched.'
 )
+
+
+def opportunities(harness, rows):
+    """Report what can be checked before an agent supplies a specific versioned edit."""
+    registry = harness.modules
+    enabled = "verify_owner_edit" in registry.tools and "verify_owner_edit" not in registry.disabled
+    editors = sorted(name for name in registry.trial_editors if name not in registry.disabled
+                     and (tool := registry.tools.get(name)) and tool.writable
+                     and tool.single_destination and not tool.contextual)
+    reserve = harness.verification_reserve()
+    free = (None if harness.limits.native_calls is None
+            else harness.limits.native_calls - harness.native_calls - reserve)
+    candidates = []
+    for i, row in enumerate(rows):
+        spec = row["check"]
+        name = spec["tool"]
+        if (row["matched"] is not False or spec["purpose"] != "target"
+                or observation_index(spec) is None or name not in registry.replay_tools
+                or name in registry.disabled or name not in registry.tools):
+            continue
+        replay = registry.tools[name]
+        if replay.contextual or replay.writable:
+            continue
+        affordable = [key for key in editors if free is None or
+                      2 * int(replay.native) + int(registry.tools[key].native) <= free]
+        candidates.append(dict(check_index=i, affordable_editors=affordable))
+    return dict(enabled=enabled, editors=editors, reserved_native=reserve, free_native=free,
+                failed_samples=candidates)
+
+
 def _digest(file):
     with file.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()

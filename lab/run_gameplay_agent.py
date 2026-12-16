@@ -143,7 +143,7 @@ def assemble(args, run):
                                         exploratory_read, interaction_samples, planned_interaction, startup_readback,
                                         survey_on_launch, survey_on_read)
         from gameplay_agent.scene_contrast import contrast_scenes
-        from gameplay_agent import paired_readers, transition_window
+        from gameplay_agent import paired_readers, spatial_readers, transition_window
         from gameplay_agent.component_trials import trial_components
         from gameplay_agent.scene_trials import trial_contrasts, trial_slots
         replay = GodotReplay(args.godot_image, binary=args.godot_bin)
@@ -158,6 +158,7 @@ def assemble(args, run):
                                           transition_plan=transition_window.plan,
                                           transition_summary=transition_window.summarize,
                                           reader_probe=paired_readers.probe,
+                                          spatial_probe=spatial_readers.probe,
                                           counter_uses=transition_window.external_uses,
                                           exploratory_read=exploratory_read,
                                           trial_components=trial_components,

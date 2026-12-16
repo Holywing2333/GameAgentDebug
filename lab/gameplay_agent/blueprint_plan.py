@@ -131,7 +131,21 @@ class FunctionCatalog:
     def invoke(self, workspace, args, timeout):
         if set(args) != {"query"}:
             raise ValueError("bp_functions accepts only query.")
-        return json.dumps({"source": "SDK declarations", "matches": self.search(args["query"])})
+        query = args["query"]
+        if isinstance(query, list):
+            if not 1 <= len(query) <= 8 or not all(isinstance(q, str) for q in query):
+                raise ValueError("Supply one SDK query or an array of up to eight short queries.")
+            # Interleave answers to avoid starving later queries, bounding the combined output.
+            rows = [self.search(q) for q in query]
+            combined = {}
+            for index in range(10):
+                for group in rows:
+                    if index < len(group):
+                        combined.setdefault(group[index]["function"], group[index])
+            matches = list(combined.values())[:10]
+        else:
+            matches = self.search(query)
+        return json.dumps({"source": "SDK declarations", "matches": matches})
 
     @staticmethod
     def reject_check(workspace, spec):

@@ -371,6 +371,31 @@ class BlueprintPreflightTests(unittest.TestCase):
         self.assertEqual(h.native_calls, 0)
         self.assertEqual(h.observation_id, 1)
 
+    def test_preflight_graph_location_survives_withdrawn_assertion_but_expires_on_change(self):
+        pin = self.nodes[0]["pins"][0]
+        pin["links"] = [dict(node="Light", pin="enable")]
+        self.nodes[0]["pins"].append(dict(pin, name="released"))
+        self.nodes[1]["pins"][0]["links"] = [dict(node="Button", pin=k) for k in ("pressed","released")]
+        self.bp.graphs.clear()
+        def load(ws, args, timeout):
+            self.bp.graphs[self.asset] = self.bp._signature(self.asset), self.snapshot
+            return self.bp.page(self.snapshot, args, self.bp.catalog)
+        task = SimpleNamespace(engine="unreal", prompt="Check light.", writable=lambda p: True,
+                               allowed_files=("Content/Actor.uasset",))
+        modules = Modules()
+        with patch.object(self.bp, "invoke", side_effect=load):
+            self.bp.register(modules)
+        h = Harness(task, self.ws, None, modules, Limits(native_calls=4), self.root, guided_repair=True)
+        args = dict(path=task.allowed_files[0], graph="Logic", edge=self.link)
+        spec = dict(tool="bp_graph", args=args, purpose="target", select="/connected", expect=True)
+        h._sample_structural_target([spec])
+        self.assertEqual(h.diagnostic_observations[0]["location"], dict(path=args["path"], graph="Logic"))
+        self.assertEqual(h.diagnostic_observations[0]["observation_id"], 1)
+        self.assertEqual(role_handoff.branch_context(h, [])["observation_id"], 2)
+        self.asset.write_bytes(b"new graph")
+        self.assertIsNone(role_handoff.branch_context(h, []))
+        self.assertEqual(h.native_calls, 1)
+
     def test_graph_diagnosis_without_a_live_location_gets_one_bounded_correction(self):
         modules = Modules()
         self.bp.register(modules)
@@ -556,6 +581,21 @@ class BlueprintPreflightTests(unittest.TestCase):
         self.assertFalse(catalog.search("Audy Stopp"))
         self.assertFalse(catalog.search("Stop OtherThing"))
         self.assertEqual(catalog.search("Audio_Fade Audio_Stop", 1), expected[:1])
+
+    def test_sdk_query_array_interleaves_and_bounds_results(self):
+        catalog = self.bp.catalog
+        catalog.entries = {k: {"function": k} for k in (
+            [f"/Script/Engine.Audio:Mix{i}" for i in range(15)] + ["/Script/Engine.Lighting:Pulse"])}
+        def search(queries):
+            return json.loads(catalog.invoke(None, dict(query=queries), 1))["matches"]
+        results = search(["Mix", "Mix", "Pulse"])
+        self.assertEqual(len(results), 10)
+        self.assertEqual(len(set(r["function"] for r in results)), 10)
+        self.assertEqual(results[1]["function"], "/Script/Engine.Lighting:Pulse")
+        self.assertEqual(search(["Pulse"]), search("Pulse"))
+        for invalid in ([], [None], ["Mix"]*9, ["", "Pulse"]):
+            with self.assertRaises(ValueError):
+                search(invalid)
 
     def test_types_and_paging_preserve_pin_coordinates(self):
         self.nodes.extend([dict(id=str(i), title="T", pins=[]) for i in range(6)])

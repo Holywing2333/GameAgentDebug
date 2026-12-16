@@ -273,6 +273,13 @@ class Harness:
             self.graph.capture(self.workspace, spec, output, self.observation_id)
         return ok, output
 
+    def _remember_diagnostic_read(self, spec, output):
+        """Retain the read location even if its provisional assertion is withdrawn."""
+        location = {field: value for field, value in spec["args"].items()
+                    if field in ("path", "start", "query", "scene", "object", "property", "graph", "node")}
+        self.diagnostic_observations.append({"observation_id": self.observation_id, "tool": spec["tool"],
+                                             "location": location, "excerpt": output[:700]})
+
     def _sample_structural_target(self, checks):
         """Move one cacheable baseline read forward while a diagnosis can still change."""
         limit = self.limits.native_calls
@@ -292,7 +299,9 @@ class Harness:
                     continue
             except (ValueError, KeyError, TypeError, OSError, OverflowError):
                 continue  # Pure preflight will explain invalid selectors to the author.
-            ok, _ = self.observe(spec)
+            ok, output = self.observe(spec)
+            if ok:
+                self._remember_diagnostic_read(spec, output)
             self.log("structural_baseline", tool=spec["tool"], observation_id=self.observation_id, ok=ok)
             return
 
@@ -689,10 +698,7 @@ class Harness:
                     and self.write_journal is not None and not prior_candidate):
                 waiting_for_edit = not self.write_journal.changed_paths
             if name in ("diagnose", "reproduce", "progression") and ok:
-                location = {field: value for field, value in spec["args"].items()
-                            if field in ("path", "start", "query", "scene", "object", "property", "graph", "node")}
-                self.diagnostic_observations.append({"observation_id": self.observation_id, "tool": spec["tool"],
-                                                     "location": location, "excerpt": output[:700]})
+                self._remember_diagnostic_read(spec, output)
             feedback = {"ok": ok, "output": output}
             if (name in ("diagnose", "reproduce") and self.reflection_policy.independent_reproduction
                     and spec["tool"] in self.modules.replay_tools):

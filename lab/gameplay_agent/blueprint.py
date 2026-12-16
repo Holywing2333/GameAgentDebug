@@ -315,7 +315,7 @@ class Blueprint:
         if self.catalog.directory.is_dir():
             modules.tools["bp_functions"] = Tool(
                 "args {query}. Search installed engine SDK declarations by name or category before adding "
-                "a function. Use one query term or a list of exact function names. Multiple names can "
+                "a function. Use a string or an array of up to eight short queries. Multiple names can "
                 "yield partial matches. likely_in and likely_out are SDK hints. Verify actual pins in the editor.",
                 False, self.catalog.invoke, validate_check=self.catalog.reject_check)
         modules.tools["bp_graph"] = Tool(

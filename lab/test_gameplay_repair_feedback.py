@@ -92,6 +92,36 @@ class RepairFeedbackTests(unittest.TestCase):
         self.graph.invalidate("motor.cs")
         self.assertNotIn("possible_calls", role_handoff.collect(self.graph, {}))
 
+    def test_handoff_traces_conditional_carryover_only_on_current_observations(self):
+        path = self.game/"sound.gd"
+        path.write_text("""var volume := 1.0
+func render(override_on: bool, fade: float):
+    var actual = fade * scale if override_on else volume * scale
+    if override_on:
+        volume = fade
+    output(actual)
+""")
+        self.h.observe({"tool": "read", "args": {"path": path.name}})
+        packet = role_handoff.collect(self.graph, {})
+        lead, = packet["state_carryover"]
+        self.assertEqual((lead["condition"], lead["field"], lead["override"]), ("override_on", "volume", "fade"))
+        self.assertIn("ordinary step", role_handoff.guidance(packet))
+        self.assertEqual(role_handoff.provenance(packet)["state_carryover"], 1)
+        self.assertEqual(lead["observation_ids"], [self.h.observation_id])
+        self.graph.invalidate(path.name)
+        self.assertNotIn("state_carryover", role_handoff.collect(self.graph, {}))
+
+    def test_carryover_skips_incomplete_or_unrelated_writes(self):
+        def inspect(text):
+            source = {i: (line, 34) for i, line in enumerate(text.splitlines(), 1) if line != "unread"}
+            return role_handoff._state_carryover({"audio.cpp": source}, {})
+        code = "float v = duck ? gain : this->volume;\nif (duck) {\n    this->volume = gain;\n}"
+        self.assertEqual(inspect(code)[0]["field"], "volume")
+        for broken in [code.replace("if (duck)", "if (muted)"), code.replace("this->", ""),
+                       code.replace("= gain;", "= reset;"), code.replace("\nif", "\nunread\nif"),
+                       code.replace("this->volume;", "gain;")]:
+            self.assertEqual(inspect(broken), [])
+
     def test_handoff_links_a_guarded_result_to_a_separate_writer(self):
         source = self.game / "meter.cs"
         source.write_text("""public int Value() {
@@ -114,6 +144,14 @@ public void Publish() {
         _, note = role_handoff.unchanged_guard(packet, edit)
         self.assertIn("Publish", note)
         self.assertIn("reading", note)
+        inverse = old.replace("generation != seen", "seen == generation").replace(
+            "reading = Compute();", "return reading;").replace("    }\n", "    }\n    reading = Compute();\n")
+        warning = role_handoff.unchanged_guard(packet, dict(edit, new=inverse))
+        self.assertIn("early return", warning[1])
+        for corrected in (inverse.replace("return reading;", "return Compute();"),
+                          inverse.replace("seen == generation", "seen == invalid"),
+                          inverse.replace("return reading;", "reading = Compute();\n        return reading;")):
+            self.assertIsNone(role_handoff.unchanged_guard(packet, dict(edit, new=corrected)))
         self.assertIsNone(role_handoff.unchanged_guard(packet, dict(edit, path="other.cs")))
         self.assertIsNone(role_handoff.unchanged_guard(packet, dict(edit, new=old.replace("return reading;", "return Compute();"))))
         self.assertIsNone(role_handoff.unchanged_guard({}, edit))

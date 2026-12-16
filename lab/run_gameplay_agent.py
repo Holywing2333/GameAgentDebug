@@ -140,7 +140,7 @@ def assemble(args, run):
         UnrealReplay(args.ue_root.resolve(), run).register(modules)
     if args.godot_image or args.godot_bin:
         from gameplay_agent.godot import (DESCRIPTION, INPUT_EXAMPLE, GodotReplay, calibrate_interaction,
-                                        interaction_samples, planned_interaction, startup_readback,
+                                        exploratory_read, interaction_samples, planned_interaction, startup_readback,
                                         survey_on_launch, survey_on_read)
         from gameplay_agent.scene_contrast import contrast_scenes
         from gameplay_agent import paired_readers, transition_window
@@ -159,6 +159,7 @@ def assemble(args, run):
                                           transition_summary=transition_window.summarize,
                                           reader_probe=paired_readers.probe,
                                           counter_uses=transition_window.external_uses,
+                                          exploratory_read=exploratory_read,
                                           trial_components=trial_components,
                                           related_scenes=replay.related_scenes, discover_scene=replay.discover_scene,
                                           contrast_scope=replay.contrast_scope,

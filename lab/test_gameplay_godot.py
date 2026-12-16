@@ -716,7 +716,8 @@ class GodotTests(unittest.TestCase):
                       "capture": ["/position/x", "/nodes/0", "/on_floor"]},
                      {"observe": ["Walker2D:is_on_floor()", "Walker2D:get_platform_velocity().x",
                                   "Walker3D:is_on_floor()", "Walker3D:get_platform_velocity().z",
-                                  "Walker2D:is_on_floor", "Walker3D:get_platform_velocity.z"]},
+                                  "Walker2D:is_on_floor", "Walker3D:get_platform_velocity.z",
+                                  "Walker3D:on_floor", "Walker2D:platform_velocity.x"]},
                      {"ray": {"origin": "Landmark", "offset": [0, 2, 0], "delta": [0, -4, 0]}},
                      {"ray": {"origin": "Point2D", "delta": [0, 20], "measure": "hit"}},
                      {"ray": {"origin": "Point2D", "delta": [0, 20], "measure": "hit", "mask": 2}}]}
@@ -731,7 +732,8 @@ class GodotTests(unittest.TestCase):
             report = next(line for line in result.stdout.splitlines() if line.startswith(MARKER))
             observations = samples(trace, report[len(MARKER):])
             self.assertEqual([o["value"] for o in observations], [False, False, True, 2.5, "door_c", True,
-                                                                 False, 0.0, False, 0.0, False, 0.0, 2.0, True, False])
+                                                                 False, 0.0, False, 0.0, False, 0.0,
+                                                                 False, 0.0, 2.0, True, False])
             self.assertEqual(observations[-3]["hit_node"], "Ground3D")
             self.assertEqual(observations[-2]["hit_node"], "Ground2D")
             self.assertEqual(observations[-2]["distance"], 8.0)

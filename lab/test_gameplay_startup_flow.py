@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 from gameplay_agent.evidence_graph import EvidenceGraph
-from gameplay_agent.godot import GodotReplay, startup_readback, survey_on_launch, survey_on_read
+from gameplay_agent.godot import GodotReplay, exploratory_read, startup_readback, survey_on_launch, survey_on_read
 from gameplay_agent.graph_sources import EXTRACTORS
 from gameplay_agent.role_handoff import collect
 from gameplay_agent.harness import Harness, Limits, Modules, Tool
@@ -249,6 +249,14 @@ class ComponentTrials(unittest.TestCase):
         self.assertNotIn("sample_bodies", args)
         self.assertIsNone(survey_on_launch(dict(args, sample_bodies=False)))
         self.assertIsNone(survey_on_read(args))
+
+    def test_exploration_retains_valid_siblings_without_overriding_strict_requests(self):
+        args = dict(scene="res://play.tscn", steps=[{"input":["go"], "frames":4},
+                                                 {"observe":["speed", "missing"]}])
+        self.assertEqual(exploratory_read(args), dict(args, allow_partial=True))
+        self.assertNotIn("allow_partial", args)
+        self.assertIsNone(exploratory_read(dict(args, allow_partial=False)))
+        self.assertIsNone(exploratory_read(dict(args, steps=[{"observe": "speed"}])))
 
     def test_interval_bounds_reject_constant_and_unrelated_changes(self):
         old = dict(both_advanced_before_first_change=True,

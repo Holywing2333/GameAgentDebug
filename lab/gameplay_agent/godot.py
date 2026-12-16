@@ -282,6 +282,16 @@ def survey_on_read(args):
     return {**args, "sample_bodies": True}
 
 
+def exploratory_read(args):
+    """A missing optional field need not erase the other same-frame observations."""
+    if not isinstance(args, dict) or "allow_partial" in args or not isinstance(args.get("steps"), list):
+        return None
+    for step in args["steps"]:
+        if isinstance(step, dict) and isinstance(step.get("observe"), list) and len(step["observe"]) > 1:
+            return {**args, "allow_partial": True}
+    return None
+
+
 def survey_on_launch(args):
     """Changing from a component scene to its enclosing level needs a fresh context.
 

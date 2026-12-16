@@ -533,12 +533,18 @@ func _read_property(node: Node, property_name: String) -> Dictionary:
 	var member := parts[0]
 	var value: Variant
 	var getter := member.trim_suffix("()")
-	if getter in ["is_on_floor", "get_platform_velocity"] and (member.ends_with("()") or not _has_name(node.get_property_list(), member)):
+	var declared := _has_name(node.get_property_list(), member)
+	if not declared and (node is CharacterBody2D or node is CharacterBody3D):
+		# Keep passive survey field names readable on subsequent observations.
+		var aliases := {"on_floor": "is_on_floor", "on_wall": "is_on_wall",
+			"on_ceiling": "is_on_ceiling", "platform_velocity": "get_platform_velocity"}
+		getter = aliases.get(member, getter)
+	if getter in ["is_on_floor", "is_on_wall", "is_on_ceiling", "get_platform_velocity"] and (member.ends_with("()") or not declared):
 		if not (node is CharacterBody2D or node is CharacterBody3D):
 			return {"error": "CharacterBody2D or CharacterBody3D required for " + property_name}
 		value = node.call(StringName(getter))
 	else:
-		if not _has_name(node.get_property_list(), member):
+		if not declared:
 			var fields := _observable_properties(node)
 			var hint := "" if fields.is_empty() else " (script properties: " + ", ".join(fields) + ")"
 			return {"error": "Missing property: " + property_name + hint}

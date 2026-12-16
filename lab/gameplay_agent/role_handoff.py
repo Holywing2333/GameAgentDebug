@@ -263,6 +263,97 @@ def _guard_dependencies(sources, focus):
     return candidates
 
 
+_CHOICE = (
+    re.compile(r"(?P<active>.+?)\s+if\s+(?P<condition>\w+)\s+else\s+(?P<normal>.+)"),
+    re.compile(r"(?P<condition>\w+)\s*\?\s*(?P<active>[^?;:]+)\s*:\s*(?P<normal>[^?;:]+);?"),
+)
+
+
+def _state_carryover(sources, focus):
+    """A temporary branch can overwrite the field read on the next ordinary step.
+
+    Require an explicit member or an observed top-level field declaration.
+    This is a question about lifetime, not an inference about intended behavior.
+    """
+    rows = []
+    for path, lines in sources.items():
+        members = {}
+        for number, (code, _) in lines.items():
+            if match := re.match(r"^(?:@export\s+)?var\s+(\w+)\b", code):
+                members[match[1]] = number
+        for number in sorted(lines):
+            code = lines[number][0].strip()
+            if len(code) > 320 or code.startswith(("#", "//")) or "=" not in code:
+                continue
+            _, _, expr = code.partition("=")
+            choice = next((m for form in _CHOICE if (m := form.fullmatch(expr.strip()))), None)
+            if not choice or not choice["condition"].isidentifier():
+                continue
+            guard = choice["condition"]
+            active, normal = (set(IDENTIFIER.findall(choice[key])) for key in ("active", "normal"))
+            if not active - normal or not normal - active:
+                continue
+            # Only look through contiguous blank lines and a possible opening brace.
+            found = []
+            for i in range(number+1, number+9):
+                if i not in lines:
+                    break
+                text = lines[i][0].strip()
+                if not text or text == "{":
+                    continue
+                found.append((i, text))
+                if len(found) == 2:
+                    break
+            if len(found) != 2 or not re.fullmatch(
+                    r"if\s*(?:\(\s*"+guard+r"\s*\)|\s+"+guard+r")\s*[:{]?", found[0][1]):
+                continue
+            assignment = re.fullmatch(r"((?:this|self)(?:\.|->))?(\w+)\s*=\s*(\w+)\s*;?", found[1][1])
+            if not assignment:
+                continue
+            owner, field, temporary = assignment.groups()
+            if (not owner and field not in members or field not in normal - active
+                    or temporary not in active - normal):
+                continue
+            if owner and owner+field not in choice["normal"]:
+                continue
+            # Avoid binding a method-local shadow to a class variable.
+            if not owner and any(re.search(r"\bvar\s+"+field+r"\b", lines[i][0])
+                                 for i in lines if members[field] < i < number):
+                continue
+            anchors = [number, *(i for i, _ in found)]
+            if not owner:
+                anchors.insert(0, members[field])
+            row = dict(path=path, condition=guard, field=field, override=temporary,
+                       lines=[[i, lines[i][0].strip()[:200]] for i in anchors],
+                       observation_ids=sorted({lines[i][1] for i in anchors}))
+            if len(_encode([*rows, row])) <= 1300:
+                rows.append(row)
+                focus.setdefault(path, set()).update(range(max(1, number-4), found[1][0]+4))
+            if len(rows) == 2:
+                return rows
+    return rows
+
+
+def _inverted_cache_hit(guard, before, new, field):
+    """Recognize a simple inverse comparison that still returns the same stale field."""
+    identifier = r"(?:(?:self|this)(?:\.|->))?\w+"
+    comparison = re.compile(r"if\s*\(?\s*("+identifier+r")\s*(!=|==)\s*("+identifier+r")\s*\)?\s*[:{]?")
+    test = comparison.fullmatch(guard)
+    if not test or not before or not any(field in ASSIGN.findall(line) for line in before[1]):
+        return False
+    lines = new.splitlines()
+    at = len(before[0])-1
+    if lines[:at] != before[0][:at] or len(lines) <= at+1:
+        return False
+    opposite = comparison.fullmatch(lines[at].strip())
+    if (not opposite or opposite[2] == test[2]
+            or {test[1], test[3]} != {opposite[1], opposite[3]}):
+        return False
+    body = [line.strip() for line in lines[at+1:] if line.strip() not in ("", "{")]
+    return bool(body and re.fullmatch(r"return\s+(?:(?:self|this)(?:\.|->))?"+re.escape(field)+r"\s*;?",
+                                      body[0]))
+
+
 def unchanged_guard(packet, args):
     """Warn when editing only the guarded calculation leaves a witnessed bypass intact."""
     if not packet.get("guard_dependencies") or not isinstance(args, dict):
@@ -294,10 +385,16 @@ def unchanged_guard(packet, args):
             continue
         guard = chain["lines"][0][1]
         before, after = split(old, guard), split(new, guard)
+        result = chain["returned_field"]
+        if _inverted_cache_hit(guard, before, new, result):
+            return (chain["path"], old, new), (
+                f"Inverting the condition still returns the previous {result} before recomputation. "
+                f"If {chain['other_writer']} already updated {chain['condition_field']}, "
+                f"{chain['reader']} takes this early return. Check which method refreshes {result}. "
+                "Use current state for the decision or refresh the value with its invalidation key.")
         if (not before or not after or before[0] != after[0] or before[2] != after[2]
                 or before[1] == after[1] or not set(before[1]).issubset({row[1] for row in chain["lines"]})):
             continue
-        result = chain["returned_field"]
         if not all(any(result in ASSIGN.findall(line) for line in body) for body in (before[1], after[1])):
             continue
         explanation = (
@@ -370,6 +467,7 @@ def collect(graph, diagnosis):
     sources = {path: _lines(reads) for (kind, path), reads in grouped.items() if kind == "source"}
     links, focus = _source_links(sources, hints) if len(sources) > 1 else ([], {})
     dependencies = _guard_dependencies(sources, focus)
+    carryover = _state_carryover(sources, focus)
     binding_paths = set()
     for pair in diagnosis.get("startup_comparisons", ()):
         path = pair.get("script")
@@ -388,6 +486,8 @@ def collect(graph, diagnosis):
         evidence["possible_calls"] = links
     if dependencies:
         evidence["guard_dependencies"] = dependencies
+    if carryover:
+        evidence["state_carryover"] = carryover
     remaining_files = len(focus)
     for (kind, path), reads in sorted(grouped.items(), key=rank, reverse=True):
         room = MAX_CHARS - len(_encode(evidence))
@@ -412,10 +512,12 @@ def provenance(packet):
     observed = {event for item in sources for event in item["observation_ids"]}
     observed.update(event for link in packet.get("possible_calls", ()) for event in link["observation_ids"])
     observed.update(event for link in packet.get("guard_dependencies", ()) for event in link["observation_ids"])
+    observed.update(event for link in packet.get("state_carryover", ()) for event in link["observation_ids"])
     observed.update(row["observation_id"] for graph in graphs for row in graph["observations"])
     return {"revision": packet["revision"], "observation_ids": sorted(observed),
             "source_files": len(sources), "graph_files": len(graphs),
             "possible_calls": len(packet.get("possible_calls", ())),
+            "state_carryover": len(packet.get("state_carryover", ())),
             "guard_dependencies": len(packet.get("guard_dependencies", ())), "chars": len(_encode(packet))}
 
 
@@ -427,6 +529,13 @@ def guidance(packet):
                      "Does the guard then skip updating the returned field? A change inside a skipped block "
                      "cannot correct its value. Check if the result can be derived directly from current state "
                      "while leaving the other writer's side effects intact. Verify scope and order in source.")
+    if packet.get("state_carryover"):
+        notes.append("For state_carryover compare an ordinary step, a temporary override with a different "
+                     "value, and the first ordinary step after it ends. Trace other writers before assuming "
+                     "that a value persists. Check the public rule for the intended lifetime, including "
+                     "whether transfer is deliberate. Seek a discriminating replay and an unaffected control. "
+                     "If the effect is temporary, keep the underlying state distinct from the effective value. "
+                     "Do not change a documented transfer, tune constants or bypass a trigger.")
     if packet.get("source"):
         notes.append(SOURCE_GUIDANCE)
         if packet.get("possible_calls"):

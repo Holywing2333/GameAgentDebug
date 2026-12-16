@@ -70,6 +70,7 @@ class InteractionReplay:
     # Independently measure a quantity and an associated current-state decision.
     reader_probe: Callable | None = None
     counter_uses: Callable | None = None
+    exploratory_read: Callable | None = None
 
 
 @dataclass(frozen=True)

@@ -629,10 +629,13 @@ class Harness:
                     calibration = True
             survey = None
             if (name in ("diagnose", "reproduce", "progression") and self.guided_repair and adapter
-                    and adapter.survey_on_launch and self.reflection_policy.independent_reproduction):
+                    and self.reflection_policy.independent_reproduction):
+                if adapter.exploratory_read and (adjusted := adapter.exploratory_read(deepcopy(spec["args"]))):
+                    spec = {**spec, "args": adjusted}
                 args = spec["args"]
                 survey = (spec["tool"], str(args.get("project", ".")), str(args.get("scene", "")))
-                if survey not in self.surveyed_scenes and (combined := adapter.survey_on_launch(deepcopy(args))):
+                if (adapter.survey_on_launch and survey not in self.surveyed_scenes
+                        and (combined := adapter.survey_on_launch(deepcopy(args)))):
                     spec = {**spec, "args": combined}
             editor = self.modules.tools.get(spec["tool"])
             if permitted_write and self.guided_repair and spec["tool"] in editors and turns_left > report_turns+1:

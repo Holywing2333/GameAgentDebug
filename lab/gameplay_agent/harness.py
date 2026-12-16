@@ -859,12 +859,22 @@ class Harness:
                 if isinstance(report, dict):
                     if name == "diagnose":
                         report, rejected = evidence.prepare_diagnosis(report, last_report_turn=turns_left == 1)
-                        if self.guided_repair and turns_left > 1 and not sampled_structure:
+                        if self.guided_repair and turns_left > 1 and not sampled_structure and report["checks"]:
                             self._sample_structural_target(report["checks"])
                             sampled_structure = True
                         issues = self._preflight_checks(report["checks"], report.get("summary", ""))
                         if graph_assignment:
                             issues.extend(role_handoff.linked_guards(report["checks"]))
+                            if (turns_left > 2 and not any(c["tool"] == "bp_graph" for c in report["checks"])
+                                    and not any(e["tool"] == "bp_graph" and e["location"].get("graph")
+                                                for e in self.diagnostic_observations)
+                                    and (self.limits.native_calls is None or
+                                         self.limits.native_calls-self.native_calls >= 3)):
+                                issues.append({"index":None, "tool":"bp_graph",
+                                               "reason":"The diagnosis has no live graph location. Read the "
+                                                        "affected graph by path and graph name with bp_graph. "
+                                                        "Use its actual output pins and cached operations. "
+                                                        "A text note or task summary cannot verify the asset."})
                             for index, check in enumerate(report["checks"]):
                                 if check["tool"] in {"search", "read", "inspect"}:
                                     issues.append({"index": index, "tool": check["tool"],
@@ -1603,7 +1613,20 @@ class Harness:
         if not context:
             return
         brief = {"summary": plan.get("summary", "")}
-        review = self.stage("branch_decision", {**context, "diagnosis": brief}, 1, allow_incomplete=True)
+        packet = {**context, "diagnosis": brief}
+        review = self.stage("branch_decision", packet, 1, allow_incomplete=True)
+        tokens = self.limits.output_tokens
+        if (review is None and "Invalid JSON" in (self.stage_error or "")
+                and not self.modules.roles["branch_decision"].writable
+                and self.limits.calls-self.calls >= 6 and self.remaining() > 30
+                and (tokens is None or tokens-self.output_charged >= self.limits.reply_tokens+2048)):
+            # Restrict correction to the advisory report. Never guess, extract or
+            # execute actions from a malformed model response.
+            self.log("branch_review_retry", reason=self.stage_error, calls_used=self.calls)
+            correction = ("The previous JSON was invalid. Return one short report object. Give a single "
+                          "sentence per output, operation names as strings, and no patch or quoted code.")
+            review = self.stage("branch_decision", {**packet, "correction": correction}, 1,
+                                allow_incomplete=True)
         plan["branch_analysis"] = {**context, "proposal": review}
         self.log("branch_analysis", **plan["branch_analysis"])
 

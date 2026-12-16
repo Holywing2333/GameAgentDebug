@@ -371,6 +371,23 @@ class BlueprintPreflightTests(unittest.TestCase):
         self.assertEqual(h.native_calls, 0)
         self.assertEqual(h.observation_id, 1)
 
+    def test_graph_diagnosis_without_a_live_location_gets_one_bounded_correction(self):
+        modules = Modules()
+        self.bp.register(modules)
+        task = SimpleNamespace(engine="unreal", prompt="Check the lamp.", writable=lambda p:True,
+                               allowed_files=("Content/Actor.uasset",))
+        brief = json.dumps({"report":{"summary":"Two paths.", "hypotheses":["H1"], "checks":[], "probes":[]}})
+        request = json.dumps({"tool":"bp_graph", "args":{"path":task.allowed_files[0], "graph":"Logic"}})
+        for replies, native in [([brief, request, brief], 4), ([brief, brief], 4), ([brief], 2)]:
+            responses = iter(replies)
+            provider = SimpleNamespace(complete=lambda *a, **kw: Reply(next(responses), "test", {}))
+            h = Harness(task, self.ws, provider, modules, Limits(native_calls=native), self.root,
+                        guided_repair=True)
+            plan = h.stage("diagnose", {}, 6)
+            self.assertEqual(plan["checks"], [])
+            self.assertEqual((h.calls, h.native_calls), (len(replies), 0))
+            self.assertEqual(bool(h.diagnostic_observations), len(replies)==3)
+
     def test_branch_review_runs_the_role_with_structured_diagnosis(self):
         pin = self.nodes[0]["pins"][0]
         pin["links"].append({"node": "Light", "pin": "enable"})
@@ -392,6 +409,31 @@ class BlueprintPreflightTests(unittest.TestCase):
                 h._review_branch(plan)
                 self.assertEqual(plan["branch_analysis"]["proposal"]["preserve"], "Keep the other input.")
                 self.assertEqual((h.calls, h.native_calls), (1, 0))
+
+    def test_branch_review_retries_only_invalid_reports_and_only_with_budget(self):
+        pin = self.nodes[0]["pins"][0]
+        pin["links"].append({"node":"Light", "pin":"enable"})
+        self.nodes[0]["pins"].append(dict(pin, name="released"))
+        modules = Modules()
+        self.bp.register(modules)
+        task = SimpleNamespace(engine="unreal", prompt="Check the lamp.", writable=lambda p: True,
+                               allowed_files=("Content/Actor.uasset",))
+        args = dict(path=task.allowed_files[0], graph="Logic", edge=self.link)
+        incomplete = '{"report":{"paths":["open"]}'
+        valid = '{"report":{"preserve":"Button output"}}'
+        for limit, tokens, second, calls, proposal in [(10, 13000, valid, 2, True),
+                (6, 13000, valid, 1, False), (10, 3000, valid, 1, False),
+                (10, 13000, incomplete, 2, False)]:
+            answers = iter([incomplete, second])
+            provider = SimpleNamespace(complete=lambda *a, **kw: Reply(
+                next(answers), "test", {"completion_tokens":30}))
+            h = Harness(task, self.ws, provider, modules, Limits(calls=limit, output_tokens=tokens),
+                        self.root, guided_repair=True)
+            h.diagnostic_observations.append(dict(tool="bp_graph", location=args))
+            plan = {"checks": [], "summary":"An output reaches the wrong lamp."}
+            h._review_branch(plan)
+            self.assertEqual(bool(plan["branch_analysis"]["proposal"]), proposal)
+            self.assertEqual((h.calls, h.native_calls, h.output_charged), (calls, 0, 30*calls))
 
     def test_unchanged_edges_are_reported_together_before_editor_launch(self):
         pin = self.nodes[0]["pins"][0]

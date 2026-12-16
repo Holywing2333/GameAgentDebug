@@ -174,6 +174,36 @@ public void Publish() {
         self.assertEqual(self.file.read_text(), "bool active = false;\n")
         self.assertEqual(symptom["expect"], "active = false")
 
+    def test_reconsider_only_untouched_cached_self_authored_targets(self):
+        self.modules.tools["links"] = Tool("links", False, self.fail, native=True,
+            validate_check=lambda ws, spec: spec["expect"] == (spec["args"]["edge"] == "left"))
+        old = dict(tool="links", args={"edge":"left"}, select="/present", purpose="target", expect=True)
+        neighbor = dict(old, args={"edge":"right"}, purpose="regression", expect=False)
+        plan = dict(checks=[old, neighbor])
+        self.h.review = True
+        self.h.stage = lambda *a, **kw: {"changes":[{"id":"T1","expect":False,"reason":"Remove obsolete link"}]}
+        self.h._review_check_intent(plan)
+        self.assertEqual(plan["checks"], [dict(old, expect=False), neighbor])
+        self.assertEqual(self.h.native_calls, 0)
+        self.assertTrue(old["expect"])
+        self.h.stage = self.fail
+        self.h._review_check_intent(plan)
+        plan["checks"] = [old, neighbor]
+        self.h.developer_checks = [neighbor]
+        self.h._review_check_intent(plan)
+        self.assertEqual(plan["checks"], [old, neighbor])
+        self.h.developer_checks = []
+        for reply in ([{"id":"T1","expect":"false","reason":"Wrong type"}],
+                      [{"id":"T2","expect":True,"reason":"Never alter a regression"}],
+                      [{"id":"T1","expect":False}], [None]):
+            self.h.stage = lambda *a, **kw: {"changes":reply}
+            self.h._review_check_intent(plan)
+            self.assertEqual(plan["checks"], [old, neighbor])
+        plan["checks"].append(dict(old, purpose="regression"))
+        self.h.stage = lambda *a, **kw: {"changes":[{"id":"T1","expect":False,"reason":"Conflicting check"}]}
+        self.h._review_check_intent(plan)
+        self.assertEqual(plan["checks"][0], old)
+
     def test_guard_alert_reads_the_live_graph_and_allows_confirmation(self):
         body = ("func total():\n    if revision != previous:\n        value = compute()\n    return value\n")
         src = self.game/"meter.gd"

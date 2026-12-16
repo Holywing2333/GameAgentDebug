@@ -751,7 +751,8 @@ class Harness:
             while sum(len(m["content"]) for m in history) > 48000 and len(history) >= 2:
                 del history[:2]
             messages = prefix + history
-            if name in ("scene_decision", "interaction_objective", "component_decision", "branch_decision") and history:
+            if name in ("scene_decision", "interaction_objective", "component_decision", "branch_decision",
+                        "check_intent") and history:
                 # In a shared dialogue the preceding decision can otherwise
                 # appear more recent than the new instance and its valid IDs.
                 messages = [prefix[0], {"role": "user", "content": encode({
@@ -1539,6 +1540,60 @@ class Harness:
             result = {**result, "transition_window": sample}
         return result
 
+    def _review_check_intent(self, plan):
+        """One bounded correction before freezing self-authored structural targets."""
+        if (not self.guided_repair or self.developer_checks or self.interactions or not self.review
+                or "check_intent" not in self.modules.roles or self.modules.roles["check_intent"].writable
+                or self.limits.calls-self.calls < 6 or self.remaining() < 15):
+            return
+        checks = plan["checks"]
+        targets = {f"T{i+1}": i for i, spec in enumerate(checks) if spec["purpose"] == "target"}
+        if not targets:
+            return
+
+        def cached(spec):
+            name = spec["tool"]
+            tool = self.modules.tools.get(name)
+            if (name in self.modules.disabled or not tool or tool.writable or not tool.validate_check
+                    or not spec.get("select") or type(spec["expect"]) is not bool):
+                return None
+            try:
+                return tool.validate_check(self.workspace, deepcopy(spec))
+            except (KeyError, ValueError, TypeError, OSError, OverflowError):
+                return None
+
+        if not all(cached(checks[i]) is True for i in targets.values()):
+            return
+        current = {key:checks[index] for key, index in targets.items()}
+        packet = {"summary": plan.get("summary", ""), "observed_targets": current,
+                  "preserve": [s for s in checks if s["purpose"] == "regression"]}
+        verdict = self.stage("check_intent", packet, 1, allow_incomplete=True) or {}
+        changes = verdict.get("changes")
+        updates = {}
+        if isinstance(changes, list) and 0 < len(changes) <= len(targets):
+            for row in changes:
+                if not isinstance(row, dict):
+                    updates.clear()
+                    break
+                key, expected, reason = (row.get(k) for k in ("id", "expect", "reason"))
+                if (not isinstance(key, str) or key not in targets or key in updates
+                        or type(expected) is not bool or not isinstance(reason, str) or not reason.strip()
+                        or cached(dict(current[key], expect=expected)) is not False):
+                    updates.clear()
+                    break
+                updates[key] = dict(current[key], expect=expected)
+        revised = list(checks)
+        for key, proposal in updates.items():
+            revised[targets[key]] = proposal
+        # A correction may not contradict a different check on the same observation.
+        if any(t["tool"] == other["tool"] and t["args"] == other["args"]
+               and t.get("select") == other.get("select") and t["expect"] != other["expect"]
+               for t in updates.values() for other in revised):
+            updates.clear()
+        self.log("check_intent", original=current, decision=verdict, accepted=list(updates))
+        if updates:
+            plan["checks"] = revised
+
     def _review_branch(self, plan):
         """Hand off a diagnosis record, as for other roles, without copying its full trace."""
         if (not role_handoff.graph_only(self.task, self.modules) or "branch_decision" not in self.modules.roles
@@ -1575,6 +1630,7 @@ class Harness:
         plan.pop("reader_consistency", None)
         plan.pop("spatial_consistency", None)
         plan.pop("branch_analysis", None)
+        self._review_check_intent(plan)
         if self.interactions:
             plan["checks"] = [spec for spec in plan["checks"] if spec["purpose"] == "regression"]
             plan["reproduction"] = {"status": "unmeasured"}

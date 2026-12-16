@@ -96,6 +96,15 @@ class Blueprint:
                          + json.dumps(pure, ensure_ascii=False)[:620]
                          + ". Feed their data outputs to the consuming operation. Route control only "
                          "through nodes with execution pins. Recheck the saved graph before a retry.")
+        changes = blueprint_plan.shared_input_changes(patch, cached[1])
+        if changes:
+            return key, ("These outputs still reach the same operation. Replacing its data source changes "
+                         "what ALL of them read, even without an explicit disconnection: "
+                         + json.dumps(changes, ensure_ascii=False)[:650]
+                         + ". Compare each path's required value and continuation with the branch analysis. "
+                         "If only one path needs a different effect, keep the other path's inputs and "
+                         "continuation intact and route the affected output to its own operation. "
+                         "If a shared change is intended, confirm by repeating this edit.")
         cuts = blueprint_plan.execution_cuts(patch, cached[1])
         if cuts:
             return key, ("Check the proposed control flow and data links before saving. "
@@ -306,7 +315,8 @@ class Blueprint:
         if self.catalog.directory.is_dir():
             modules.tools["bp_functions"] = Tool(
                 "args {query}. Search installed engine SDK declarations by name or category before adding "
-                "a function. likely_in and likely_out are SDK hints. Verify actual pins in the editor.",
+                "a function. Use one query term or a list of exact function names. Multiple names can "
+                "yield partial matches. likely_in and likely_out are SDK hints. Verify actual pins in the editor.",
                 False, self.catalog.invoke, validate_check=self.catalog.reject_check)
         modules.tools["bp_graph"] = Tool(
             "args {path, graph?, node?, offset?}. Returns an array, up to six nodes with graph. "

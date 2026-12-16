@@ -469,6 +469,30 @@ class BlueprintPreflightTests(unittest.TestCase):
         edges.append(dict(data, from_node="New", from_pin="Output"))
         self.assertIsNone(self.bp.review_edit(self.ws, op))
 
+    def test_implicit_input_replacement_warns_only_while_outputs_still_converge(self):
+        pin = self.nodes[0]["pins"][0]
+        pin["links"] = [dict(node="Light", pin="enable")]
+        self.nodes[0]["pins"].append(dict(pin, name="release"))
+        self.nodes[1]["pins"].append(dict(name="tone", direction="in", type={"type": "number"},
+                                          links=[dict(node="Mixer", pin="dry")]))
+        self.nodes.append(dict(id="Mixer", pins=[
+            dict(name="dry", direction="out", type={"type":"number"}, links=[dict(node="Light", pin="tone")]),
+            dict(name="wet", direction="out", type={"type":"number"}, links=[])]))
+        change = dict(from_node="Mixer", from_pin="wet", to_node="Light", to_pin="tone")
+        request = self.args(add_links=[change])
+        _, message = self.bp.review_edit(self.ws, request)
+        for fragment in ("release", "pressed", "tone", "dry", "wet"):
+            self.assertIn(fragment, message)
+        patch, _ = self.bp._prepare_edit(self.ws, request)
+        self.assertEqual(patch["add_links"], [change])
+        patch["remove_links"].append(self.link)
+        self.assertFalse(blueprint_plan.shared_input_changes(patch, self.snapshot))
+        patch["remove_links"].clear()
+        patch["add_links"].append(dict(self.link, to_node="Other"))
+        self.assertFalse(blueprint_plan.shared_input_changes(patch, self.snapshot))
+        self.asset.write_bytes(b"edited elsewhere")
+        self.assertIsNone(self.bp.review_edit(self.ws, request))
+
     def test_unwired_side_effect_is_warned_once_and_a_real_reroute_is_allowed(self):
         pin = self.nodes[0]["pins"][0]
         pin["links"].append({"node": "Light", "pin": "enable"})
@@ -518,6 +542,20 @@ class BlueprintPreflightTests(unittest.TestCase):
         message = blueprint_plan.rejection_message(error, self.args(add_links=[self.link])["patch"], catalog)
         self.assertIn("add_links[0]", message)
         self.assertIn("ready", message)
+
+    def test_combined_sdk_query_requires_exact_identifiers_when_strict_search_is_empty(self):
+        catalog = self.bp.catalog
+        catalog.entries = {k: {"function": k} for k in (
+            "/Script/Engine.BlueprintAudioLibrary:Audio_Fade",
+            "/Script/Engine.BlueprintAudioLibrary:Audio_Stop",
+            "/Script/Engine.BlueprintVideoLibrary:Video_Stop")}
+        expected = list(catalog.entries.values())[:2]
+        for query in ("BlueprintAudioLibrary", "Audio_Fade Audio_Stop", "Audio Fade Stop",
+                      "BlueprintAudioLibrary Audio_Fade Audio_Stop Unknown"):
+            self.assertEqual(catalog.search(query), expected)
+        self.assertFalse(catalog.search("Audy Stopp"))
+        self.assertFalse(catalog.search("Stop OtherThing"))
+        self.assertEqual(catalog.search("Audio_Fade Audio_Stop", 1), expected[:1])
 
     def test_types_and_paging_preserve_pin_coordinates(self):
         self.nodes.extend([dict(id=str(i), title="T", pins=[]) for i in range(6)])

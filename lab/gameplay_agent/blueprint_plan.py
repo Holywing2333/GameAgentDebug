@@ -86,13 +86,25 @@ class FunctionCatalog:
         for path, row in self.entries.items():
             name = path.partition(":")[2].casefold()
             owner = path.split(".", 1)[1].partition(":")[0].casefold()
-            terms = " ".join((owner.removeprefix("blueprint").removesuffix("library"), name,
+            terms = " ".join((owner, name,
                               row.get("DisplayName", "").casefold(), row.get("Category", "").casefold(),
                               row.get("Keywords", "").casefold()))
             if all(t in terms for t in tokens):
                 exact = query.casefold() in (name, row.get("DisplayName", "").casefold())
                 matches.append(((not exact, len(name), path), row))
-        return [row for _, row in sorted(matches)[:limit]]
+        if matches:
+            return [row for _, row in sorted(matches)[:limit]]
+        # Multiple SDK declarations are often requested in a single turn.
+        # Fall back only to exact identifiers or owner-qualified short names.
+        words = set(re.findall(r"\w+", query.casefold()))
+        group = []
+        for path, row in self.entries.items():
+            owner, name = path.split(".", 1)[1].casefold().split(":")
+            short = owner.removeprefix("blueprint").removesuffix("library")
+            qualified = bool({owner, short} & words)
+            if name in words or (qualified and name.rsplit("_", 1)[-1] in words):
+                group.append((name not in words, path, row))
+        return [row for _, _, row in sorted(group)[:limit]] if len(words) > 1 else []
 
     @cached_property
     def by_shape(self):
@@ -201,6 +213,43 @@ def data_on_shared_path(edge, branches):
         triple = [edge["to_pin"], edge["from_node"], edge["from_pin"]]
         if triple in branch.get("shared_input_sources", []):
             return branch["from"]
+
+
+def shared_input_changes(patch, current):
+    """An implicit input replacement can affect every path into a shared operation."""
+    if not patch["add_links"]:
+        return []
+    graph = next((g for g in current["graphs"] if g["name"] == patch["graph"]), None)
+    if not graph or graph.get("error"):
+        return []
+    fields = ("from_node", "from_pin", "to_node", "to_pin")
+    added = {tuple(link[k] for k in fields) for link in patch["add_links"]}
+    removed = {tuple(link[k] for k in fields) for link in patch["remove_links"]}
+    # An exec output can be rerouted implicitly when a new destination is connected.
+    diverted = {e[:2] for e in added}
+    nodes = {node["id"]: node for node in graph["nodes"]}
+    changes = []
+    for node in nodes.values():
+        destinations = {}
+        for pin in node["pins"]:
+            if pin["direction"] != "out" or _kind(pin) != "exec":
+                continue
+            origin = (node["id"], pin["name"])
+            for peer in pin["links"]:
+                target = (peer["node"], peer["pin"])
+                if origin not in diverted and origin + target not in removed:
+                    destinations.setdefault(target, set()).add(pin["name"])
+        for (operation, _), outputs in destinations.items():
+            if len(outputs) < 2 or operation not in nodes:
+                continue
+            for inlet, upstream, output in _shared_effect(nodes[operation]).get("shared_input_sources", []):
+                sources = sorted(e[:2] for e in added if e[2:] == (operation, inlet) and e[:2] != (upstream, output))
+                if sources:
+                    changes.append(dict(fork=node["id"], outputs=sorted(outputs)[:6], input=[operation, inlet],
+                                        original=[upstream, output], proposed=sources[0]))
+                    if len(changes) == 4:
+                        return changes
+    return changes
 
 
 def pure_aliases(patch, catalog):

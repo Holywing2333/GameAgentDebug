@@ -1,5 +1,6 @@
 """Local HTTP contract tests for the model transports."""
 
+import hashlib
 import json
 import os
 import threading
@@ -63,6 +64,9 @@ class ProviderTests(unittest.TestCase):
                     self.assertEqual(data["messages"][0]["content"], "测试")
                     self.assertNotIn("response_format", data)
                     self.assertNotIn("dummy", str(client.metadata))
+                    self.assertEqual(reply.request_body_sha256,
+                                     hashlib.sha256(json.dumps(data, ensure_ascii=False).encode()).hexdigest())
+                    self.assertIsNone(reply.response_id_sha256)
 
     def test_concise_provider_respects_the_transport_and_explicit_controls(self):
         original = create_provider("deepseek", "deepseek-flash", api_format="responses")
@@ -109,7 +113,7 @@ class ProviderTests(unittest.TestCase):
 
     def test_streamed_chat_and_usage(self):
         frames = [
-            {"model": "qwen-actual", "choices": [{"index": 0, "delta": {"reasoning_content": "internal"}}]},
+            {"id": "test-stream", "model": "qwen-actual", "choices": [{"index": 0, "delta": {"reasoning_content": "internal"}}]},
             {"choices": [{"index": 0, "delta": {"content": "完成"}, "finish_reason": "stop"}]},
             {"choices": [], "usage": {"prompt_tokens": 7, "completion_tokens": 5}},
         ]
@@ -119,11 +123,14 @@ class ProviderTests(unittest.TestCase):
                                      options={"enable_thinking": True})
             reply = client.complete([], timeout=3, max_tokens=100)
             self.assertEqual((reply.text, reply.model, reply.usage["completion_tokens"]), ("完成", "qwen-actual", 5))
+            self.assertEqual(reply.response_id_sha256, hashlib.sha256(b"test-stream").hexdigest())
+            self.assertEqual(reply.response_body_sha256, hashlib.sha256(sse.encode()).hexdigest())
+            self.assertNotIn("test-stream", repr(reply))
             data = captured[0][2]
             self.assertTrue(data["stream"] and data["enable_thinking"] and data["stream_options"]["include_usage"])
 
     def test_responses_protocol(self):
-        response = {"status": "completed", "model": "gpt-actual",
+        response = {"id": "test-response", "status": "completed", "model": "gpt-actual",
                     "usage": {"input_tokens": 12, "output_tokens": 6},
                     "output": [{"type": "reasoning"}, {"type": "message", "content": [
                         {"type": "output_text", "text": "完成"}]}]}
@@ -132,6 +139,7 @@ class ProviderTests(unittest.TestCase):
                                      options={"response_format": {"type": "json_object"}})
             reply = client.complete([{"role": "user", "content": "任务"}], timeout=3, max_tokens=100)
             self.assertEqual((reply.text, reply.usage["prompt_tokens"], reply.usage["completion_tokens"]), ("完成", 12, 6))
+            self.assertEqual(reply.response_id_sha256, hashlib.sha256(b"test-response").hexdigest())
             path, _, data = captured[0]
             self.assertEqual(path, "/v1/responses")
             self.assertEqual(data["max_output_tokens"], 100)

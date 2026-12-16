@@ -160,11 +160,17 @@ class HandoffTest(unittest.TestCase):
         self.assertIn("var mode = 2", (self.root/self.path).read_text(encoding="utf-8"))
 
     def test_inverse_requires_an_explicit_repeat_not_an_automatic_revert(self):
+        self.check_inverse(single=False)
+
+    def test_single_gets_the_same_inverse_warning(self):
+        self.check_inverse(single=True)
+
+    def check_inverse(self, *, single):
         before, after = "var mode = 1", "var mode = 2"
         def replace(a, b):
             return {"tool": "edit", "args": {"path": self.path, "old": a, "new": b}}
         replies = iter([replace(before, after), replace(after, before), replace(after, before)])
-        h = self.make_harness(None)
+        h = self.make_harness(None, single=single)
         seen = []
         def respond(messages, **kwargs):
             seen.append((self.root/self.path).read_text(encoding="utf-8"))

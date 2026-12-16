@@ -11,7 +11,6 @@ import tempfile
 import time
 from uuid import uuid4
 
-from craftbench_blueprint import check_readback
 from . import blueprint_plan, evidence
 from .harness import Tool
 
@@ -282,7 +281,7 @@ class Blueprint:
             # Reopen the saved asset in a fresh editor process to verify persistent links.
             graph = execute("bp_ir_dump.py", ir)
             if edit:
-                if not check_readback(graph, receipt):
+                if not blueprint_plan.check_readback(graph, receipt):
                     reason = ("Reopened graph differs from requested links. Scratch edit discarded. "
                               + blueprint_plan.link_difference(graph, receipt))
                     self.rejections[edit_key] = reason

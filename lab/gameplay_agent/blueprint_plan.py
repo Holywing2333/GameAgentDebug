@@ -5,6 +5,18 @@ import json
 import re
 
 
+def check_readback(reopened: dict, edit: dict) -> bool:
+    """Compare only the editor receipt with links read from the reopened asset."""
+    edges = {
+        (graph["name"], node["id"], pin["name"], target["node"], target["pin"])
+        for graph in reopened["graphs"] for node in graph["nodes"]
+        for pin in node["pins"] if pin["direction"] == "out" for target in pin["links"]
+    }
+    added = {(edit["graph"], *link) for link in edit["added"]}
+    removed = {(edit["graph"], *link) for link in edit["removed"]}
+    return added <= edges and edges.isdisjoint(removed)
+
+
 # Index declarations in the operator's installed SDK only. Never follow paths
 # supplied by the model and never treat an SDK match as a live Blueprint pin.
 _LIBRARY = re.compile(r"\bclass\s+(?:\w+_API\s+)?U(\w+)\s*(?:final\s*)?:\s*public\s+UBlueprintFunctionLibrary\b")

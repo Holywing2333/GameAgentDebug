@@ -5,6 +5,7 @@ import unittest
 from zipfile import ZipFile
 
 from gameplay_agent.benchmarks import finalize, prepare
+from gameplay_agent.blueprint_plan import check_readback
 from gameplay_agent_results import compare
 
 
@@ -13,6 +14,17 @@ def write_json(path, content):
 
 
 class BenchmarkTests(unittest.TestCase):
+    def test_readback_requires_additions_and_removals_in_the_selected_graph(self):
+        def graph(name, targets):
+            pin = {"name": "then", "direction": "out",
+                   "links": [{"node": target, "pin": "in"} for target in targets]}
+            return {"name": name, "nodes": [{"id": "Start", "pins": [pin]}]}
+        receipt = {"graph": "Flow", "added": [["Start", "then", "Next", "in"]],
+                   "removed": [["Start", "then", "Prev", "in"]]}
+        self.assertTrue(check_readback({"graphs": [graph("Flow", ["Next"])]}, receipt))
+        self.assertFalse(check_readback({"graphs": [graph("Flow", ["Prev", "Next"])]}, receipt))
+        self.assertFalse(check_readback({"graphs": [graph("Other", ["Next"])]}, receipt))
+
     def test_long_bugfix_contract_keeps_public_progression_and_acceptance(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)

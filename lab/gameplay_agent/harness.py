@@ -623,7 +623,7 @@ class Harness:
                         replay_system += f"\n{key}: {example}"
         context = {"engine": self.task.engine, "task_prompt": self.task.prompt, "handoff": handoff}
         prefix = [{"role": "system", "content": system}, {"role": "user", "content": encode(context)}]
-        edit_guard = EditGuard() if writable and self.guided_repair and not self.single else None
+        edit_guard = EditGuard() if writable and self.guided_repair else None
         reviewed = set()
         prior_candidate = handoff.get("reflection_subgoal", {}).get("candidate_revision") is not None
         waiting_for_edit = bool(self.guided_repair and editors and self.write_journal is not None
@@ -837,7 +837,10 @@ class Harness:
                                "route": reply.route, "finish": reply.finish_reason})
             self.log("model_reply", stage=name, call=self.calls, model=reply.model,
                      usage=reply.usage, content=reply.text, finish_reason=reply.finish_reason,
-                     charged_output=self.output_charged, route=reply.route)
+                     charged_output=self.output_charged, route=reply.route,
+                     request_body_sha256=getattr(reply, "request_body_sha256", None),
+                     response_body_sha256=getattr(reply, "response_body_sha256", None),
+                     response_id_sha256=getattr(reply, "response_id_sha256", None))
             self.remaining()
             assistant_text = reply.text
             try:

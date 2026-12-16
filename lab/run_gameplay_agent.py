@@ -251,8 +251,8 @@ def run_cell(args):
         if project and (lab.parent / "gameagentdebug.py").is_file():
             sources.append(lab.parent / "gameagentdebug.py")
         if args.ue_root:
-            sources.extend([lab / "craftbench_blueprint.py", *[lab.parent / "scripts/ue" / name for name in
-                            ("bp_ir_dump.py", "bp_apply_agent_patch.py")]])
+            sources.extend(lab.parent / "scripts/ue" / name for name in
+                           ("bp_ir_dump.py", "bp_apply_agent_patch.py"))
         if args.ue_replay:
             sources.append(lab.parent / "scripts/ue/gameplay_replay.py")
         receipt["agent_files"] = {f.relative_to(lab.parent).as_posix(): digest(f) for f in sources}

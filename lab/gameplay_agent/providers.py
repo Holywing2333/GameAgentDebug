@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.client
+import hashlib
 import ipaddress
 import json
 import math
@@ -36,6 +37,15 @@ class Reply:
     usage: dict
     finish_reason: str | None = None
     route: str | None = None
+    response_id_sha256: str | None = None
+    request_body_sha256: str | None = None
+    response_body_sha256: str | None = None
+
+
+def _id_hash(response):
+    value = response.get("id")
+    if isinstance(value, str) and value:
+        return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -65,6 +75,7 @@ def _base_url(value: str) -> str:
 
 def _chat_stream(body):
     parts, usage, model, finish, route = [], {}, "", None, None
+    response_id = None
     for line in body.splitlines():
         if not line.startswith(b"data:"):
             continue
@@ -74,8 +85,9 @@ def _chat_stream(body):
                 break
             if not isinstance(model, str) or not isinstance(usage, dict):
                 raise ValueError("Invalid streaming model or usage")
-            return Reply("".join(parts), model, usage, finish, route)
+            return Reply("".join(parts), model, usage, finish, route, response_id)
         frame = json.loads(data)
+        response_id = response_id or _id_hash(frame)
         if frame.get("error"):
             raise ProviderError("Gateway reported an error during the stream.")
         model = frame.get("model") or model
@@ -108,14 +120,14 @@ def _parse_reply(body: bytes, api_format="chat") -> Reply:
                 if src in usage:
                     usage[dst] = usage[src]
             reason = (response.get("incomplete_details") or {}).get("reason") or response["status"]
-            return Reply(content, model, usage, reason, response.get("provider"))
+            return Reply(content, model, usage, reason, response.get("provider"), _id_hash(response))
         choice = response["choices"][0]
         content = choice["message"]["content"]
         if not isinstance(content, str):
             content = "" if content is None else None
         if content is None:
             raise ValueError
-        return Reply(content, model, usage, choice.get("finish_reason"), response.get("provider"))
+        return Reply(content, model, usage, choice.get("finish_reason"), response.get("provider"), _id_hash(response))
     except (KeyError, IndexError, TypeError, ValueError, AttributeError, RecursionError):
         raise ProviderError("Gateway returned an invalid model response.") from None
 
@@ -177,7 +189,10 @@ class ChatProvider:
                     body = stream.read(MAX_RESPONSE_BYTES + 1)
                 if len(body) > MAX_RESPONSE_BYTES:
                     raise ProviderError("Gateway response exceeded 16 MiB.")
-                outcome = _parse_reply(body, self.api_format)
+                # Bind the receipt to the actual bodies, excluding authentication headers.
+                outcome = replace(_parse_reply(body, self.api_format),
+                                  request_body_sha256=hashlib.sha256(request.data).hexdigest(),
+                                  response_body_sha256=hashlib.sha256(body).hexdigest())
             except HTTPError as error:
                 error.close()
                 outcome = ProviderError(f"Gateway returned HTTP {error.code}.")

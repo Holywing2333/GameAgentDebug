@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
-"""Gate-1 probe: dump a Unreal Blueprint graph into the normalized intermediate
-representation (IR) of patent claim 1 / step 1, then check whether the IR by
-itself exposes the two structural defect families we care about.
+"""Read an explicitly selected Unreal Blueprint graph into a normalized
+intermediate representation and report structural statistics.
 
 UE 5.8 API route (established by bp_api_probe{,2,3}.py):
   * UBlueprint.UbergraphPages / UEdGraph.Nodes are protected -- not readable.
@@ -16,13 +15,13 @@ Run inside the editor (PythonScriptPlugin):
         -unattended -nosplash -nullrhi -DDC-ForceMemoryCache
 
 Environment:
-    CB_IR_ASSET   asset path, default /Game/Tasks/gp-door-hitch-fix-bp/BP_Door
+    CB_IR_ASSET   required asset path for the current invocation
     CB_IR_OUT     output json path
     CB_IR_QUIT    set to 1 to quit the editor when done
 """
 import unreal, hashlib, json, os, tempfile
 
-ASSET = os.environ.get("CB_IR_ASSET", "/Game/Tasks/gp-door-hitch-fix-bp/BP_Door")
+ASSET = os.environ.get("CB_IR_ASSET", "").strip()
 OUT = os.environ.get("CB_IR_OUT", os.path.join(tempfile.gettempdir(), "cb_bp_ir.json"))
 
 BEL = unreal.BlueprintEditorLibrary
@@ -223,6 +222,8 @@ def canonical(ir):
 
 
 def main():
+    if not ASSET:
+        raise ValueError("Set CB_IR_ASSET to the asset to inspect")
     report = {"asset": ASSET, "ok": False, "api": "BlueprintGraphEditor/UE5.8"}
 
     bp = unreal.EditorAssetLibrary.load_asset(ASSET)

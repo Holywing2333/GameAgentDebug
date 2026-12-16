@@ -107,7 +107,7 @@ UE 回放使用 `ue_replay`，`scene` 指向工程内的关卡文件，例如 `C
 在另一个 PowerShell 窗口进入仓库的 `lab` 目录，使用 Python 3.11 或更高版本。将 `$run` 换成包含 `events.jsonl` 的输出目录。
 
 ```powershell
-$run = 'E:\Unreal Projects\IK\outputs\gameagentdebug\你的运行目录'
+$run = '.\outputs\gameagentdebug\你的运行目录'
 python -m gameplay_agent.trajectory "$run" --watch
 ```
 
@@ -120,7 +120,7 @@ python -m gameplay_agent.trajectory "$run" --out ..\outputs\review
 1. 先看顶部的提交状态、验证状态和 Token 缺报次数。点击角色列可筛选该角色，时间轴按实际耗时显示。标星的用量只覆盖部分请求。角色栏的条长按输入 Token 比例计算。
 2. 点击「问题」或「下个问题」检查首次协议错误、目标缺失、复测失败、回滚和复核异议。点击事件查看参数、返回和 JSONL 行号。检查结果里的读数按钮会跳到原始观测。新日志支持沿请求和嵌套工具上下跳转，旧日志没有记录的调用关系保留为空。
 3. 对照 `reflection_decision` 的 `retained_revision` 确认保留了哪个候选。回滚后的失败读数描述已放弃的版本。回归检查通过且没有测到目标从失败变为通过时，修复仍缺少证据。
-4. 需要逐条检查送入模型的消息时，运行实验前加 `--trace-prompts`。默认只记录输入字符数、模型回复、交接和工具事件。完整消息可能包含任务文本和项目源码。报告和问题清单都应按项目资料保管。
+4. 需要逐条检查送入模型的消息时，运行实验前加 `--trace-prompts`。默认保留输入字符数、模型回复、交接和工具事件。从 0.7.4 起，内置客户端在成功解析回复后，还在 `model_reply` 写入请求体与响应体的 SHA-256，以及服务端提供的响应编号摘要。请求体摘要不含鉴权请求头。摘要可辅助比对原件，无法还原提示词或独立证明服务端计费。完整消息可能包含任务文本和项目源码。报告和问题清单都应按项目资料保管。
 
 新策略可在原实验命令中追加 `--guided-repair`，保留相同的模型、反思策略和调用上限作对照。输入驱动的 Godot 任务配合 `--reflection-policy interaction-review` 与原生重放。详见[策略与验证设计](gameplay-agent-architecture.md#复盘与引导复修)。
 

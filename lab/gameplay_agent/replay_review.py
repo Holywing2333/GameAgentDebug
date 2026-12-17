@@ -172,6 +172,8 @@ class InteractionReplay:
     approach_probe: Callable | None = None
     # Optional engine-specific factory for autonomous pre-edit experiments.
     skill_book: Callable | None = None
+    # Optional passive comparison sites linked to assets already read on this run.
+    linked_scenes: Callable | None = None
 
 
 @dataclass(frozen=True)

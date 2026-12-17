@@ -86,6 +86,8 @@ class SkillBook:
         self.tool, self.launch, self.hz = tool, launch, hz
         self.compound = compound
         self.fields = list(dict.fromkeys(fields))
+        self.catalog = tuple(self.fields)
+        self.observed = {"@scene": launch["scene"]}
         self.focus = []
         self.keys = keys
         self.duration_variants = {"hold:" + k for k in keys} if compound else set()
@@ -293,10 +295,15 @@ def godot_skills(contract, context, rows, *, compound=True):
         return
     fields = [a for data in records for a in addresses(data)]
     fields.extend(reading_key(s) for r in same for s in r.samples.values()
-                  if s["property"].isidentifier() and s["property"] != "name")
+                  if s["property"].isidentifier() and s["property"] != "name" and s.get("scene", scene) == scene)
     for data in records:
         actors = [m for m in data.get("scene_landmarks", ()) if m.get("class") == "CharacterBody2D"]
         if len(actors) == 1:
             fields.extend(actors[0]["node"] + ":global_position." + axis for axis in "xy")
             break
-    return SkillBook(tool, dict(project=project, scene=scene), keys[:16], hz, fields, compound=compound)
+    book = SkillBook(tool, dict(project=project, scene=scene), keys[:16], hz, fields, compound=compound)
+    for row in same:
+        for sample in row.samples.values():
+            if sample.get("scene", scene) == scene and sample.get("value") is not None:
+                book.observed[reading_key(sample)] = sample["value"]
+    return book

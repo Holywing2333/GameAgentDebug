@@ -6,7 +6,7 @@ import json
 
 from . import behavior, semantic_review
 from .autonomy import AutonomousPlay
-from .strategy import proposed
+from . import strategy
 from .replay import normalize_steps
 from .route_control import Controller
 from .route_plan import guide, RoutePlan
@@ -26,6 +26,8 @@ class Features:
     effects: bool = True
     skills: bool = True
     grounding: bool = True
+    scene_scope: bool = True
+    goal_binding: bool = True
 
     @classmethod
     def select(cls, disabled=(), *, evidence_graph=True):
@@ -39,7 +41,8 @@ class Features:
             return Features.select(["all"])
         if any(a.route_control and a.skill_book for a in adapters.values()):
             return self
-        manual = replace(self, autonomy=False, search=False, effects=False, skills=False, grounding=False)
+        manual = replace(self, autonomy=False, search=False, effects=False, skills=False, grounding=False,
+                         scene_scope=False, goal_binding=False)
         if any(a.route_control for a in adapters.values()):
             return manual
         return replace(manual, planner=False, controller=False)
@@ -73,13 +76,9 @@ class Exploration:
         self.players = {}
         self.sealed = False
 
-    def play(self, adapters, handoff, graph, readbacks, execute, room):
-        if self.sealed or not self.features.autonomy:
-            return
-        diagnosis = handoff.get("diagnosis", {})
-        updated = diagnosis.get("progression_audit", {}).get("play_goals")
-        goals = updated or diagnosis.get("play_goals")
-        for tool, context in handoff.get("input_context", {}).items():
+    def launches(self, adapters, contexts, readbacks):
+        """The strategic handoff and action selector must refer to the same launch."""
+        for tool, context in contexts.items():
             adapter = adapters.get(tool)
             if not adapter or not adapter.skill_book or not adapter.route_control:
                 continue
@@ -88,11 +87,34 @@ class Exploration:
             if not book:
                 continue
             scope = tool, book.launch["project"], book.launch["scene"]
+            yield scope, adapter, context, book
+
+    def goal_catalog(self, adapters, contexts, readbacks):
+        if self.features.autonomy and self.features.goal_binding:
+            for scope, _, _, book in self.launches(adapters, contexts, readbacks):
+                choices = strategy.Observables(self.contract, book.catalog, book.observed)
+                return {"goal_scope": list(scope), "goal_choices": choices.choices()}
+        return {}
+
+    def play(self, adapters, handoff, graph, readbacks, execute, room):
+        if self.sealed or not self.features.autonomy:
+            return
+        diagnosis = handoff.get("diagnosis", {})
+        audit = diagnosis.get("progression_audit", {})
+        for scope, adapter, context, book in self.launches(adapters, handoff.get("input_context", {}), readbacks):
+            updated = audit.get("play_goals")
+            if self.features.goal_binding and audit.get("goal_scope") and tuple(audit["goal_scope"]) != scope:
+                updated = None
+            goals = updated or diagnosis.get("play_goals")
+            if self.features.goal_binding:
+                catalog = strategy.Observables(self.contract, book.catalog, book.observed)
+                goals, refused = catalog.bind(goals)
+                self.log("goal_binding", scope=scope, accepted=goals, declined=refused)
             if scope not in self.players:
                 self.players[scope] = AutonomousPlay(self.features, self.contract, graph, book, goals, self.log)
             self.player = self.players[scope]
-            if updated and (revision := proposed(self.contract, updated)) and revision != self.player.mission.goals:
-                self.player.retarget(updated)
+            if updated and (revision := strategy.proposed(self.contract, goals)) and revision != self.player.mission.goals:
+                self.player.retarget(goals)
             self.play_summary = self.player.run(adapter, context, readbacks, execute, room, limit=3)
             return self.play_summary
 

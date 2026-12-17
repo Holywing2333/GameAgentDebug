@@ -138,6 +138,10 @@ class Harness:
         self.native_calls = 0
         self.turns = []
         self.diagnostic_observations = deque(maxlen=8)
+        # The short excerpts have a prompt budget. The run-local dependency
+        # index needs the paths of earlier reads even after excerpts rotate.
+        self.diagnostic_paths = set()
+        self.diagnostic_draft = None
         self.baseline_readbacks = {}
         self.discovery_only = {}
         self.startup_request = None
@@ -308,6 +312,8 @@ class Harness:
             output = replay_review.compact_result(output)
         location = {field: value for field, value in spec["args"].items()
                     if field in ("path", "start", "query", "scene", "object", "property", "graph", "node")}
+        if spec["tool"] in ("read", "inspect", "trace_property") and isinstance(location.get("path"), str):
+            self.diagnostic_paths.add(location["path"])
         self.diagnostic_observations.append({"observation_id": self.observation_id, "tool": spec["tool"],
                                              "location": location, "excerpt": output[:700]})
 
@@ -1077,6 +1083,14 @@ class Harness:
                             # an unresolved target here could turn a partial repair green.
                             if retry_checks:
                                 warned_checks.update(issue["reason"] for issue in fresh[:3])
+                                # Keep the validated reasoning fields, never the rejected
+                                # checks, executable proposals, or model-supplied evidence.
+                                summary = report.get("summary")
+                                hypotheses = report["hypotheses"]
+                                if (self.graded and isinstance(summary, str) and summary.strip()
+                                        and all(len(h) <= 80 for h in hypotheses)):
+                                    self.diagnostic_draft = dict(call=self.calls, hypotheses=hypotheses,
+                                                                 summary=summary[:1200])
                                 raise ValueError("Review these check specifications: " + encode(fresh[:3]))
                         if self.interactions:
                             # No unknown tool can supply an observation. Only process the
@@ -1271,6 +1285,10 @@ class Harness:
                 if self.guided_repair and replay_gate and not report_only and turns_left > report_turns + 1:
                     retry = next_action
                 feedback = {"protocol_error": last_error, "instruction": retry}
+                if name == "diagnose" and self.diagnostic_draft:
+                    feedback["unverified_draft"] = self.diagnostic_draft
+                    feedback["instruction"] += (" Reconsider this tentative diagnosis. Correct or omit unsupported "
+                                                "checks. Keep only hypotheses consistent with actual readings.")
             history.extend([{"role": "assistant", "content": assistant_text},
                             {"role": "user", "content": encode(feedback)}])
         detail = f" (last protocol error: {last_error})" if last_error else ""
@@ -1423,6 +1441,33 @@ class Harness:
                  peer_matches=[row["matched"] for row in self.guard_results])
         return rows
 
+    def _survey_references(self, tool, adapter, context, references):
+        """Prefer an evidenced gameplay host for automatic surveys only.
+
+        A model-selected replay or an explicit verification is never redirected.
+        Survey order is determined by the visible manifest, not by a result.
+        """
+        if (not self.explorer or not self.explorer.features.scene_scope or not adapter.linked_scenes
+                or not context.get("public_interface", {}).get("levels")):
+            return references
+        hints = adapter.discover_scene(context, references) if adapter.discover_scene else None
+        previous = (hints or {}).get("scene")
+        linked = adapter.linked_scenes(self.workspace, context, self.diagnostic_paths)
+        if not linked:
+            # A prefab can be common to every level. An observed instance
+            # relationship still identifies its hosts even with no unique file.
+            levels = context["public_interface"]["levels"]
+            if not previous or previous in levels or not adapter.contrast_scope:
+                return references
+            hosts = adapter.contrast_scope(self.workspace, context, {previous}, [])
+            linked = [scene for scene in levels if scene in hosts]
+            if not linked:
+                return references
+        if previous in linked:
+            return references
+        self.log("survey_scope", tool=tool, previous=previous, candidates=linked, selected=linked[0])
+        return linked[:1]
+
     def _discover_scene(self, tool, adapter, context, references):
         limit = self.limits.native_calls
         if adapter.discover_scene is None:
@@ -1460,6 +1505,22 @@ class Harness:
         self.baseline_readbacks[readback.event] = readback
         self.log("scene_discovery", observation_id=readback.event, tool=tool, scene=args.get("scene"))
         return {"request": spec, "discovery": readback.summary()}
+
+    def _diagnostic_reserve(self, tool):
+        """Keep room to investigate measured discrepancies before another blind action sweep."""
+        if not (self.explorer and self.explorer.features.scene_scope
+                and self.reflection_policy.audit_progression):
+            return 0
+        observations = [json.loads(r.output) for r in self.baseline_readbacks.values()
+                        if r.spec["tool"] == tool and r.spec["args"].get("sample_bodies")]
+        observations.extend(data for spec, data in self.discovery_only.values() if spec["tool"] == tool)
+        setup = max((len(row.get("startup_comparisons", ())) for row in observations), default=0)
+        if not setup:
+            return 0
+        readers = sum(any(row.get(key) for row in observations) for key in ("paired_readers", "spatial_readers"))
+        # At most two isolated trials, one call per independent reader probe,
+        # one startup readback, and one repetition of the player input.
+        return min(setup, 2) + readers + 2 + self.verification_reserve()
 
     def _contrast_scenes(self, tool, adapter, discoveries):
         """Charge each native comparison and reserve capacity for candidate verification."""
@@ -1508,6 +1569,8 @@ class Harness:
         if not isinstance(scene, str):
             return False
         tool = spec["tool"]
+        if stage == "reproduce" and limit - self.native_calls - extra <= self._diagnostic_reserve(tool):
+            return True
         if tool not in self.scene_reservations:
             try:
                 context = adapter.context(self.workspace)
@@ -1585,7 +1648,9 @@ class Harness:
                 discoveries = []
                 for tool, adapter in self.interactions.items():
                     if not recovery and tool in context["input_context"]:
-                        discovery = self._discover_scene(tool, adapter, context["input_context"][tool], references)
+                        inputs = context["input_context"][tool]
+                        sites = self._survey_references(tool, adapter, inputs, references)
+                        discovery = self._discover_scene(tool, adapter, inputs, sites)
                         if discovery is not None:
                             discoveries.append(discovery)
                 if discoveries:
@@ -1699,6 +1764,11 @@ class Harness:
                 paths = [row["location"]["path"] for row in self.diagnostic_observations
                          if isinstance(row["location"].get("path"), str)]
                 selected = adapter.contrast_scope(self.workspace, input_context[tool], scoped, paths)
+                if not selected and adapter.linked_scenes and self.explorer and self.explorer.features.scene_scope:
+                    linked = adapter.linked_scenes(self.workspace, input_context[tool], self.diagnostic_paths)
+                    if linked:
+                        selected = linked
+                        self.log("linked_scene_scope", tool=tool, scenes=linked, observed=sorted(scoped))
             if scoped or selected:
                 related = adapter.related_scenes(input_context[tool], scoped)
                 scene_candidates[tool] = {"observed_scope": sorted(scoped), "related_unmeasured": related}
@@ -1729,8 +1799,11 @@ class Harness:
                             if "declaration" in row:
                                 measured.add(row["declaration"]["observation_id"])
         start = self.observation_id
+        choices = (self.explorer.goal_catalog(self.interactions, input_context, self.baseline_readbacks)
+                   if self.explorer else {})
         report = self.stage("progression", {
             "public_progression": references,
+            **choices,
             **({"public_contract": self.contract.brief(), "previous_goals": plan.get("play_goals", [])}
                if self.explorer and self.explorer.features.autonomy else {}),
             "initial_diagnosis": plan.get("summary"),
@@ -1758,6 +1831,8 @@ class Harness:
             audit["summary"] = report["summary"][:1600]
         if report and self.explorer and self.explorer.features.autonomy and isinstance(report.get("play_goals"), list):
             audit["play_goals"] = report["play_goals"][:6]
+            if choices:
+                audit["goal_scope"] = choices["goal_scope"]
         self.log("progression_audit", **audit)
         return audit
 
@@ -2002,6 +2077,9 @@ class Harness:
                     "summary": "The diagnosis has observations and no submitted report. Reproduce the symptom "
                                "or inspect a plausible owner before committing a repair.",
                     "observations": list(self.diagnostic_observations)}
+            if self.diagnostic_draft:
+                plan["unverified_draft"] = self.diagnostic_draft
+                self.log("diagnostic_draft_retained", source_call=self.diagnostic_draft["call"])
             self.log("diagnosis_fallback", reason=self.stage_error, observations=plan["observations"])
         # Measurement records and their archive keys must come from tools on this run.
         for field in ("progression_audit", "unconfirmed_guards", "startup_comparisons",
@@ -2027,7 +2105,11 @@ class Harness:
             plan["progression_audit"] = progression
         if self.contract and plan["reproduction"].get("gap") and self.limits.calls - self.calls >= 12:
             available = self.limits.native_calls
-            if available is None or available - self.native_calls >= self.verification_reserve() + 3:
+            diagnostic = max((self._diagnostic_reserve(tool) for tool in self.interactions), default=0)
+            # A new actionable baseline also needs a candidate-side recheck.
+            if available is not None and diagnostic and available - self.native_calls < diagnostic + 2:
+                self.log("recovery_deferred", reason="measured_discrepancy", reserved=diagnostic)
+            elif available is None or available - self.native_calls >= self.verification_reserve() + 3:
                 self.log("reproduction_recovery", gap=plan["reproduction"]["gap"])
                 plan, before = self._reproduce(plan, before, recovery=True)
         self.frozen_checks = tuple(plan["checks"])

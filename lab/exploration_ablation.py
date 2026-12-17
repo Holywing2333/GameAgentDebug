@@ -42,6 +42,10 @@ def metrics(run, receipt):
         launches.append(report["autonomous"])
     plans = [p for local in launches for p in local["plans"]]
     issued = [e for e in events if e["kind"] == "autonomous_plan"]
+    bindings = [e for e in events if e["kind"] == "goal_binding"]
+    scopes = [e for e in events if e["kind"] in ("survey_scope", "linked_scene_scope")]
+    if (bindings and not {"goal_binding", "autonomy"} <= enabled or scopes and "scene_scope" not in enabled):
+        raise ValueError("Goal or scene selection occurred with its component disabled")
     guards = sum(len(local["dynamics"].get("prerequisites", {})) for local in launches)
     links = sum(len(local["links"].get("observations", [])) for local in launches)
     if (len(issued) != len(plans) or len(plans) != counts.get("autonomous", {}).get("attempts", 0)
@@ -77,6 +81,11 @@ def metrics(run, receipt):
                 reused_prefixes=sum(v["prefix_event"] is not None for v in visits),
                 diagnostic_approaches=len(diagnostics),
                 autonomous_attempts=len(plans), autonomous_steps=counts.get("autonomous", {}).get("confirmed_steps", 0),
+                targeted_plans=sum(bool(e.get("target")) for e in issued),
+                goal_bindings=sum(len(e["accepted"]) for e in bindings),
+                declined_goals=sum(len(e["declined"]) for e in bindings),
+                scene_selections=len(scopes),
+                inverse_subgoals=sum(len(e.get("subgoals", ())) for e in issued),
                 learned_guards=guards, linked_effects=links,
                 conditional_probes=sum("alternatives" in p for p in plans),
                 stopped_probes=sum("probe_stop" in p for p in plans),

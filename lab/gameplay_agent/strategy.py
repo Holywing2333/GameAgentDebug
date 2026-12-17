@@ -7,7 +7,9 @@ from . import behavior, evidence
 
 
 GUIDANCE = (
-    ' Include play_goals in the report, e.g. [{"line":2,"observe":"Node:field","expect":true}]. '
+    ' Include play_goals as a list of objects with line (public outcome line number), '
+    'observe (one exact node:property address), and expect (desired scalar or numeric bounds). '
+    'When goal_choices are present, copy an observe string exactly. Put explanations only in summary. '
     'Start with the earliest measurable change required to reach the outcome, then later milestones. '
     'Use the actual observed scalar type or numeric {min,max}. Never substitute a boolean for a count. '
     'These guide local experiments only. '
@@ -55,6 +57,54 @@ def proposed(contract, proposals):
         if goal not in goals:
             goals.append(goal)
     return goals
+
+
+class Observables:
+    """Local to a single launch. Discovery supplies names, live samples supply types."""
+
+    def __init__(self, contract, fields, samples):
+        self.contract = contract
+        self.fields = set(fields) | {"@scene"}
+        self.last = {k: v for k, v in samples.items()
+                     if k in self.fields and v is not None and evidence._scalar(v)}
+
+    def choices(self):
+        words = set().union(*(behavior._words(self.contract.line(i)) for i in self.contract.goals))
+        def priority(name):
+            return (not bool(behavior._words(name) & words), name not in self.last, name)
+        rows = []
+        for name in sorted(self.fields, key=priority):
+            if _address(name) != name:
+                continue
+            row = {"observe": name}
+            if name in self.last:
+                value = self.last[name]
+                row["type"] = "number" if evidence._number(value) else "bool" if type(value) is bool else "string"
+            rows.append(row)
+            if len(rows) == 16:
+                break
+        return rows
+
+    def bind(self, items):
+        """No fuzzy field selection, type coercion or automatic expected values."""
+        accepted, declined = [], []
+        for index, item in enumerate(items[:6] if isinstance(items, list) else ()):
+            raw = item.get("observe") if isinstance(item, dict) else None
+            name = _address(raw)
+            if isinstance(raw, str) and ":" not in raw and "." in raw:
+                matches = {key for key in self.fields if key.replace(":", ".", 1) == raw or key == name}
+                name = next(iter(matches)) if len(matches) == 1 else None
+            if name not in self.fields:
+                reason = "unobserved_address"
+            elif not proposed(self.contract, [{**item, "observe": name}]):
+                reason = "invalid_reference_or_expectation"
+            elif name in self.last and evidence.replay_match(self.last[name], item["expect"]) is None:
+                reason = "incompatible_type"
+            else:
+                accepted.append(dict(observe=name, line=item["line"], expect=item["expect"]))
+                continue
+            declined.append({"index": index, "reason": reason})
+        return accepted, declined
 
 
 def infer(contract, fields):

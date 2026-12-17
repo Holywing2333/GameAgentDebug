@@ -62,6 +62,10 @@ def _normalize_observe(step):
         step = {**step, "node": "."}
     fields = [normalize_read_address(v) for v in (observe if isinstance(observe, list) else [observe])]
     if any(isinstance(field, str) and ":" in field for field in fields):
+        # The scene path belongs to the running scene even when the other
+        # members explicitly name different nodes. No step or sample is added.
+        if "node" not in step or default_root:
+            fields = [".:@scene" if field == "@scene" else field for field in fields]
         if not all(isinstance(field, str) and field.count(":") == 1 for field in fields):
             raise ValueError('Use a separate observation step for each node path or address every field, '
                              'e.g. {"observe":[".:field","@autoload/Name:field"]}.')

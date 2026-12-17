@@ -792,6 +792,53 @@ class GodotReplay:
         return sorted(order, key=lambda uri: (uri not in direct, uri not in reads))[:3]
 
     @staticmethod
+    def linked_scenes(workspace, context, references):
+        """Rank authored launch sites by actual dependencies, keeping ties as experiments.
+
+        A common dependency alone cannot distinguish a scene. Count a nested
+        script only through a real PackedScene instance in the visible source.
+        """
+        catalog = context.get("scene_resources", {})
+        project = PurePosixPath(context.get("project", "."))
+        declared = context.get("public_interface", {}).get("levels", ())
+        names = list(dict.fromkeys(uri for uri in (declared or catalog)
+                                   if uri in context.get("scenes", ()) and uri.endswith(".tscn")))
+        if not references or not names:
+            return []
+        seen = set(references)
+        support = {}
+        for uri in names[:32]:
+            local = str(project / uri.removeprefix("res://"))
+            try:
+                with workspace.path(local).open(encoding="utf-8-sig") as stream:
+                    lines = stream.read(128000).splitlines()
+            except (ValueError, OSError):
+                continue
+            links = {}
+            assets = set(catalog.get(uri, ())) | {uri, local}
+            for line in lines:
+                if line.startswith("[ext_resource "):
+                    fields = dict(re.findall(r'(\w+)="([^"]+)"', line))
+                    if fields.get("type") == "PackedScene" and fields.get("id") and fields.get("path"):
+                        links[fields["id"]] = fields["path"]
+                elif line.startswith("[node "):
+                    match = re.search(r'\binstance=ExtResource\("([^"]+)"\)', line)
+                    if match and (child := links.get(match[1])):
+                        assets.update((child, str(project / child.removeprefix("res://"))))
+                        assets.update(catalog.get(child, ()))
+            support[uri] = assets & seen
+        if not support:
+            return []
+        common = set.intersection(*support.values()) if len(support) > 1 else set()
+        best = max(len(items - common) for items in support.values())
+        if not best:
+            return []
+        ranked = [uri for uri, items in support.items() if len(items - common) == best]
+        # No catalog order is evidence of a correct answer. An oversized tie
+        # cannot be compared fairly with the bounded number of survey slots.
+        return ranked if len(ranked) <= 3 else []
+
+    @staticmethod
     def discover_scene(context, references):
         """Build a passive native request when public observations identify one scene."""
         project = context.get("project")

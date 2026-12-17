@@ -171,6 +171,7 @@ def assemble(args, run):
                                           trial_components=None if args.no_component_trials else trial_components,
                                           related_scenes=replay.related_scenes, discover_scene=replay.discover_scene,
                                           contrast_scope=replay.contrast_scope,
+                                          linked_scenes=replay.linked_scenes,
                                           trial_slots=trial_slots,
                                           contrast_scenes=None if args.no_scene_contrast else contrast_scenes,
                                           trial_contrasts=None if args.no_scene_trials else trial_contrasts))

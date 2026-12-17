@@ -179,6 +179,34 @@ class PlanTests(unittest.TestCase):
             h.scene_reservations.clear()  # configuration is fixed for the lifetime of a run
             self.assertTrue(h._reserve_scene_probe("reproduce", spec, extra=1))
 
+    def test_contrast_cost_is_repriced_after_each_passive_survey(self):
+        from gameplay_agent.scene_contrast import contrast_demand
+        root = Path(self.enterContext(TemporaryDirectory()))
+        h = Harness(SimpleNamespace(engine="test", prompt=RULES, progression=["note"]),
+                    Workspace(root), None, Modules(), Limits(native_calls=12), root,
+                    guided_repair=True, reflection_policy="interaction-review")
+        h.explorer = SimpleNamespace(features=exploration.Features())
+        h.interactions = {"play":SimpleNamespace(contrast_scenes=True, trial_contrasts=True,
+            context=lambda _: {}, related_scenes=lambda *_:["b","c"], contrast_demand=contrast_demand)}
+        def discovery(scene, visible):
+            spec = dict(tool="play", args=dict(scene=scene, sample_bodies=True))
+            return SimpleNamespace(spec=spec, input_samples=(), calibration=True,
+                output=json.dumps(dict(survey_targets=dict(movers=[{}] if visible else [], sensors=[]))))
+        a = discovery("a", True)
+        h.baseline_readbacks[1] = a
+        h.native_calls = 2
+        self.assertFalse(h._reserve_scene_probe("reproduce", a.spec))
+        self.assertTrue(h._reserve_scene_probe("reproduce", a.spec, extra=1))
+        self.assertEqual(h.scene_reservations["play"], 9)
+        h.native_calls += 1
+        h.baseline_readbacks[2] = discovery("b", False)
+        self.assertFalse(h._reserve_scene_probe("reproduce", a.spec, extra=1))
+        self.assertEqual(h.scene_reservations["play"], 6)
+        h.explorer.features = exploration.Features.select(["contrast_budget"])
+        h._reserve_scene_probe("reproduce", a.spec)
+        self.assertEqual(h.scene_reservations["play"], 4)
+        self.assertIsNone(contrast_demand([discovery("a",False)],2))
+
     def test_launch_anchor_survives_an_unrelated_survey(self):
         def book(c, context, rows, **kw):
             return skills.SkillBook("io",dict(project=".",scene=rows[-1].name),["dial"],60,[],compound=True)

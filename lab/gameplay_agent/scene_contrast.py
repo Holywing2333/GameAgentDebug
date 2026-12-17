@@ -256,12 +256,26 @@ def _support_contrasts(sensors, readings, source, motions):
                    "evidence": "vertical ray missed at sensor and hit at same-elevation controls near owner"}
 
 
+def _targets(discovery):
+    targets = json.loads(discovery.output).get("survey_targets")
+    if targets and (targets["movers"] or targets["sensors"]):
+        return targets
+
+
+def contrast_demand(discoveries, missing):
+    """Price a measurement and one possible isolated trial per comparable site."""
+    comparable = sum(bool(_targets(d)) for d in discoveries)
+    if comparable:
+        sites = comparable + missing
+        return dict(measurements=sites, trials=sites)
+
+
 def contrast_scenes(discoveries, replay, trace):
     """Group pre-write discovery results. Only the harness can execute a probe or read a declaration."""
     motions, leads = [], []
     for discovery in discoveries:
-        targets = json.loads(discovery.output).get("survey_targets")
-        if not targets or not (targets["movers"] or targets["sensors"]):
+        targets = _targets(discovery)
+        if not targets:
             continue
         for sensor in targets["sensors"]:
             if approach := _run_up(sensor, targets["movers"]):

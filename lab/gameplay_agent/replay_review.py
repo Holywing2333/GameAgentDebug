@@ -174,6 +174,8 @@ class InteractionReplay:
     skill_book: Callable | None = None
     # Optional passive comparison sites linked to assets already read on this run.
     linked_scenes: Callable | None = None
+    # Optional prospective cost of investigating related launches, before a write.
+    contrast_demand: Callable | None = None
 
 
 @dataclass(frozen=True)

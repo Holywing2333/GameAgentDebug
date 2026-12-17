@@ -148,7 +148,7 @@ def assemble(args, run):
         from gameplay_agent.godot import (DESCRIPTION, INPUT_EXAMPLE, GodotReplay, calibrate_interaction,
                                         exploratory_read, interaction_samples, planned_interaction, startup_readback,
                                         survey_on_launch, survey_on_read)
-        from gameplay_agent.scene_contrast import contrast_scenes
+        from gameplay_agent.scene_contrast import contrast_scenes, contrast_demand
         from gameplay_agent import approach, paired_readers, skills, spatial_readers, transition_window
         from gameplay_agent.component_trials import trial_components
         from gameplay_agent.scene_trials import trial_contrasts, trial_slots
@@ -173,6 +173,7 @@ def assemble(args, run):
                                           contrast_scope=replay.contrast_scope,
                                           linked_scenes=replay.linked_scenes,
                                           trial_slots=trial_slots,
+                                          contrast_demand=contrast_demand,
                                           contrast_scenes=None if args.no_scene_contrast else contrast_scenes,
                                           trial_contrasts=None if args.no_scene_trials else trial_contrasts))
         modules.replay_tools.add("godot_replay")

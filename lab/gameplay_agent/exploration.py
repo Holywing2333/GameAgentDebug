@@ -39,6 +39,7 @@ class Features:
     sequences: bool = True
     actionability: bool = True
     relative_goals: bool = True
+    contrast_budget: bool = True
 
     @classmethod
     def select(cls, disabled=(), *, evidence_graph=True):
@@ -56,7 +57,7 @@ class Features:
                          scene_scope=False, goal_binding=False, affordances=False, inverse=False,
                          continuity=False, adaptive_budget=False, goal_recovery=False, milestones=False,
                          history=False, duration=False, paired_replay=False, sequences=False, actionability=False,
-                         relative_goals=False)
+                         relative_goals=False, contrast_budget=False)
         if any(a.route_control for a in adapters.values()):
             return manual
         return replace(manual, planner=False, controller=False)

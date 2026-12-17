@@ -1641,10 +1641,23 @@ class Harness:
                 return False
             if not neighbors:
                 return False
-            # One survey per unseen site. Charge follow-ups only for actual findings.
-            # Preserve a diagnostic comparison, candidate replay and a retry.
             unsurveyed = min(2, len(set(neighbors) - surveyed))
             reserve = unsurveyed + 3 + self.verification_reserve()
+            forecast = getattr(adapter, "contrast_demand", None)
+            if forecast and self.explorer.features.contrast_budget:
+                family = {scene, *neighbors[:2]}
+                # An action in a scene does not replace a passive survey of that scene.
+                rows = {r.spec["args"]["scene"]:r for r in self.baseline_readbacks.values()
+                        if r.spec["tool"] == tool and r.calibration and not r.input_samples
+                        and r.spec["args"].get("sample_bodies") and r.spec["args"].get("scene") in family}
+                missing = len(family - rows.keys())
+                if work := forecast(rows.values(), missing):
+                    pair = int(self.explorer.features.paired_replay and not self.reserve_pair)
+                    reserve = self._trial_reserve(None, work["trials"], surveys=missing,
+                                                  measurements=work["measurements"], pair=pair)
+                    if self.scene_reservations.get(tool) != reserve:
+                        self.log("contrast_budget", tool=tool, surveys=missing, **work, pair=pair,
+                                 required=reserve, remaining=limit-self.native_calls)
             self.scene_reservations[tool] = reserve
             return limit - self.native_calls - extra <= reserve
         if tool not in self.scene_reservations:
@@ -1912,13 +1925,13 @@ class Harness:
         self.log("progression_audit", **audit)
         return audit
 
-    def _trial_reserve(self, plan, pending):
+    def _trial_reserve(self, plan, pending, *, surveys=0, measurements=0, pair=0):
         """Protect mandatory checks and witnessed progress before optional comparisons."""
         if not self.guided_repair:
             checks = [request_key(s) for s in self.frozen_checks if s["tool"] in self.modules.replay_tools]
             return pending + (len(set(checks)) if self.reflection_policy.share_observations else len(checks))
-        needed = pending + self.verification_reserve()
-        if (self.reserve_pair and self.explorer.features.adaptive_budget
+        needed = surveys + measurements + pending + pair + self.verification_reserve()
+        if (plan is not None and self.reserve_pair and self.explorer.features.adaptive_budget
                 and needed > self.limits.native_calls - self.native_calls):
             pair = plan["reproduction"]["observed_interaction"]
             baseline = pair["readback"]["observation_id"]

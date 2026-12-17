@@ -3,8 +3,8 @@ from dataclasses import dataclass
 import json
 import math
 
-from . import approach, behavior, evidence
-from .godot import MAX_READS
+from . import approach, behavior, evidence, temporal
+from .godot import MAX_MONITORS, MAX_READS
 from .replay import MAX_STEP_FRAMES, normalize_steps
 
 
@@ -95,6 +95,8 @@ class SkillBook:
         self.learned = []
         self.arrivals = {}
         self.extensions = {}
+        self.windows = {}
+        self.autoloads = ()
 
     def configure(self, contract, mission, hints):
         self.focus = [g.signal for g in mission.goals if g.signal != "@scene"]
@@ -145,6 +147,7 @@ class SkillBook:
             return name
 
     def refresh(self, contract, context, rows):
+        self.autoloads = context.get("autoloads", ())
         if self.compound and not self.navigation:
             proposal = approach.propose(contract, context, rows)
             if proposal:
@@ -202,11 +205,36 @@ class SkillBook:
             result.update(dict.fromkeys(arrival["alternatives"], 0.8))
         if extension := self.extensions.get(key):
             result[extension["action"]] = 1.2
+        if window := self.windows.get(key):
+            result[window["action"]] = 1.2
         return result
 
+    def add_window(self, state, action, window):
+        """Change only the duration of a single input, never the public success criteria."""
+        original, = self.options[action]
+        frames = window["frames"]
+        if 0 < frames < original["frames"]:
+            name = f"sample:{frames}:{action}"
+            self.options[name] = [{**original, "frames": frames}]
+            self.windows[evidence._signature(state)] = dict(window, action=name)
+
     def contextual_controls(self, state):
-        extension = self.extensions.get(evidence._signature(state))
-        return [extension["action"]] if extension else []
+        key = evidence._signature(state)
+        return [d[key]["action"] for d in (self.extensions, self.windows) if key in d]
+
+    def instrument(self, trial, initial, entry, links):
+        """Monitor delayed effects during a long input without splitting the press."""
+        if not self.compound or not entry:
+            return
+        steps = trial.spec["args"]["steps"]
+        start, end = trial.boundaries[-1]
+        if not any(s.get("frames", s.get("wait", 0)) >= 2*self.hz and "steer" not in s
+                   for s in steps[start:end]):
+            return
+        upstream = links.upstream(entry, self.autoloads)
+        fields = temporal.select_monitors(self.fields, self.focus, initial, entry, upstream, MAX_MONITORS)
+        if fields:
+            trial.spec["args"]["monitor"] = fields
 
     def compile(self, actions, states, *, feedback, initial=None, alternatives=None):
         group = {"observe": [".:@scene", *self.fields]}

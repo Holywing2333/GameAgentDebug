@@ -397,6 +397,11 @@ def repair(harness, state):
         # Give the next role the observed failure and concrete write set, while
         # the ordinary handoff describes the candidate currently on disk.
         focus = {"reflection_subgoal": _handoff(route, after, changed, restored, selected)}
+        if adaptive and not restored and changed:
+            # Candidate numbers count attempts from zero. The evidence graph has
+            # its own revision sequence and may advance several times per attempt.
+            focus["reflection_subgoal"].update(saved_edits=True, attempt_index_base=0,
+                                               evidence_revision=tested_version)
         if route.name == "restore_compile_failure":
             focus["reflection_subgoal"]["rejected_replay"] = comparison
         if guided and not restored and changed:

@@ -172,6 +172,28 @@ class BehaviorLinks:
         names = [g["field"] for r in self._rules for g in r["guards"]]
         return list(dict.fromkeys(names + [r["field"] for r in self._rules]))
 
+    def upstream(self, state, autoloads):
+        """Suggest one readable operand per displayed scalar, never call game code."""
+        if not self._active():
+            return {}
+        result = {}
+        for rule in self._joined(state, state.get("@scene")):
+            for ref in rule.get("reads", ()):
+                owner, _, field = ref.partition(".")
+                if "@autoload/" + owner not in autoloads:
+                    continue
+                if field.endswith(".get"):
+                    # Only a literal dictionary key. Do not guess dynamic indices.
+                    key = re.search(re.escape(ref) + r"""\(\s*["']([A-Za-z_]\w*)["']\s*[,)]""",
+                                    rule["statement"])
+                    if not key or not field[:-4].isidentifier():
+                        continue
+                    field = field[:-4] + "/" + key[1]
+                elif not field.isidentifier() or re.search(re.escape(ref) + r"\s*\(", rule["statement"]):
+                    continue
+                result.setdefault(rule["key"], f"@autoload/{owner}:{field}")
+        return result
+
     def _address(self, path, field, keys, scene):
         """Name-only hints require uniqueness on both sides of the join."""
         known = keys.keys() | self._addresses.get(scene, set())

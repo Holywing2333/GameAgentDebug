@@ -222,6 +222,28 @@ class Dynamics:
                       support=len(events), evidence=sorted(events), disagreement=max(f[5] for f in relevant))
         return result
 
+    def observation_window(self, state, action, contrast):
+        """Plan a shorter measurement if the forecast loses a local signal at a boundary."""
+        if not self.effects or not self.prediction or contrast.get("status") != "observed":
+            return
+        forecast = self.predict(state, action)
+        if (forecast["blocked"] or not forecast["confidence"] or "@scene" not in forecast["effects"]
+                or contrast["active"] not in forecast["evidence"]):
+            return
+        options = []
+        for key, difference in contrast["first_changes"].items():
+            point = difference["active"]
+            if not point or key not in state or key in forecast["state"]:
+                continue
+            tick = point["physics_tick"]
+            if contrast["input_tick"] < tick < difference["through_tick"]:
+                options.append((tick, key))
+        if options:
+            tick, key = min(options)
+            return dict(signal=key, frames=tick-contrast["input_tick"]+1,
+                        forecast_scene=forecast["effects"]["@scene"], confidence=forecast["confidence"],
+                        evidence=[contrast["active"], contrast["control"]])
+
     def rollout(self, state, actions):
         path, confidence = [], 1.
         for action in actions:

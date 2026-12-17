@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from itertools import combinations
 from typing import Callable
 
-from . import behavior, evidence
+from . import behavior, evidence, temporal
 from .evidence_graph import replay_excerpt, request_key
 from .replay import coordinate, samples, scene_path
 
@@ -78,6 +78,21 @@ def compact_handoff(handoff, *, archive=None):
             compact["recorded_replays"] = others
         else:
             compact.pop("recorded_replays")
+    # The last exploratory event need not be the one selected for retest.
+    # Keep its measurements, move only its bulky scene inventory to the archive.
+    if archive is not None and compact.get("recorded_replays"):
+        retained = []
+        for row in compact["recorded_replays"]:
+            oid = row["observation_id"]
+            reduced = {k: v for k, v in row.items() if k not in (
+                "scene_landmarks", "scene_properties", "input_actions", "scene_methods", "setup_signatures")}
+            if (oid != event and oid not in archive and not row.get("archived")
+                    and len(json.dumps(row, ensure_ascii=False)) < 19500
+                    and len(json.dumps(row))-len(json.dumps(reduced)) > 1200):
+                archive[oid] = {"recorded_replay": row}
+                row = {**reduced, "archived": True}
+            retained.append(row)
+        compact["recorded_replays"] = retained
     if archive is None or event in archive or reading.get("archived"):
         return {**handoff, "diagnosis": compact}
 
@@ -190,6 +205,8 @@ class Readback:
         if self.calibration:
             meta["calibration"] = True
         brief = replay_excerpt({"output": self.output, "replay_readback": meta}, limit=1800)
+        if timeline := temporal.timeline(json.loads(self.output)):
+            brief["timeline"] = timeline
         # Bindable rows come from validated replay samples, not arbitrary engine JSON.
         brief["samples"] = [row for row in brief["samples"] if row["sample"] in self.samples]
         if self.input_samples is not None:
@@ -221,6 +238,8 @@ class Readback:
             summary["calibration"] = True
         if contrasts := monitor_contrasts(output.get("monitors", {})):
             summary["diagnostic_contrasts"] = contrasts
+        if output.get("monitors"):
+            summary["timeline"] = temporal.timeline(output)
         return summary
 
 

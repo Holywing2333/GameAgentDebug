@@ -2,7 +2,7 @@
 from collections import Counter
 import json
 
-from . import evidence, skills, strategy
+from . import evidence, skills, strategy, temporal
 from .behavior_links import BehaviorLinks
 from .dynamics import Dynamics
 from .path_search import PathSearch
@@ -27,6 +27,8 @@ class AutonomousPlay:
         self.initial = {"@scene": book.launch["scene"]}
         self.plans, self.seen = [], set()
         self.best = None
+        self.pending_control = None
+        self.contrasts = []
         self.stats = Counter()
         self.completed = False
 
@@ -34,6 +36,7 @@ class AutonomousPlay:
         self.mission = strategy.Mission(self.contract, goals, self.book.fields)
         self.book.configure(self.contract, self.mission, self.links.signals())
         self.best, self.completed = None, False
+        self.pending_control = None
         self.log("autonomous_retarget", mission=self.mission.brief())
 
     def _learn(self, source, action, target, event):
@@ -81,6 +84,8 @@ class AutonomousPlay:
                         self.initial = before
 
     def decide(self):
+        if self.pending_control:
+            return self._withhold()
         mission, book = self.mission, self.book
         use_prefix = self.flags.memory and self.flags.planner
         prefix = mission.prefix if use_prefix else []
@@ -129,12 +134,34 @@ class AutonomousPlay:
                 states.extend([None] * len(extra))
         trial = book.compile(controls, states, feedback=self.flags.controller, initial=self.initial,
                              alternatives=plan.get("alternatives"))
+        if learn_controls:
+            book.instrument(trial, self.initial, current, self.links)
         plan.update(actions=controls, states=states, start=state, target=target,
                     confirmed_prefix=len(prefix), advice=advice)
         if self.flags.prediction:
             # Conditional alternatives are not an unconditional rollout.
             end = plan["alternatives"]["start"]+1 if "alternatives" in plan else len(controls)
             plan["forecast"] = self.model.rollout(state, controls[len(prefix):end])
+        return plan, trial
+
+    def _withhold(self):
+        """Repeat the measured setup. Spend an existing slot varying only the last press."""
+        active, previous, measured = self.pending_control
+        step = previous.boundaries[-1][0]
+        args = active.spec["args"]
+        steps = list(args["steps"])
+        steps[step] = {"wait": steps[step]["frames"]}
+        actions = [*previous.actions[:-1], "wait:interval"]
+        trial = skills.Trial({**active.spec, "args": {**args, "steps": steps}},
+                             actions, previous.checkpoints, previous.boundaries)
+        states = [s for _, _, s in measured[:-1]] + [None]
+        plan = dict(actions=actions, reason="withheld_input", provenance=[active.event],
+                    subgoals=[], predicted=[], states=states, composed=False, start=self.initial,
+                    target=self.mission.target(), confirmed_prefix=0, advice={}, expanded=0,
+                    cost=sum(1 + sum(s.get("frames", s.get("wait", 0)) for s in self.book.options[a])
+                             / self.book.hz for a in actions))
+        if self.flags.prediction:
+            plan["forecast"] = self.model.rollout(self.initial, actions)
         return plan, trial
 
     def record(self, plan, trial, row):
@@ -152,6 +179,24 @@ class AutonomousPlay:
                     dispatched=len(data.get("input_events", [])))
         if data.get("steering"):
             plan["steering"] = data["steering"]
+        if plan["reason"] == "withheld_input":
+            active, previous, original = self.pending_control
+            self.pending_control = None
+            contrast = temporal.contrast(active, row, previous.boundaries[-1][0])
+            source, action, _ = original[-1]
+            if window := self.model.observation_window(source, action, contrast):
+                self.book.add_window(source, action, window)
+                contrast["proposed_window"] = window
+            self.contrasts.append(contrast)
+            self.log("autonomous_contrast", **contrast)
+            # The passive control can teach dynamics, but cannot replace the
+            # interaction as the route to reproduce or advance a player mission.
+            self.stats["confirmed_steps"] += len(actions)
+            self.stats["unmeasured"] += int(len(actions) != len(trial.actions))
+            plan.update(changed=list(dict.fromkeys(k for before, _, after in measured
+                                                   for k in _different(before, after))),
+                        depth=self.mission.depth)
+            return
         if self.flags.controller and self.flags.skills and self.flags.memory and self.flags.planner:
             self.book.feedback(trial, row, measured)
         if not states:
@@ -183,6 +228,11 @@ class AutonomousPlay:
                 self.search.failed(states[-1], trial.actions[len(actions)], row.event)
         self.mission.update(actions, states, row.event, replaying=bool(plan["confirmed_prefix"]))
         self.completed = bool(self.mission.goals and self.mission.depth == len(self.mission.goals))
+        if (self.flags.effects and self.flags.planner and self.flags.memory and self.flags.controller
+                and not self.completed and not self.contrasts and len(measured) == len(trial.actions) > 1
+                and actions[-1].startswith("sustain:") and data.get("monitors")
+                and measured[-1][0].get("@scene") != states[-1].get("@scene")):
+            self.pending_control = row, trial, measured
         changed = list(dict.fromkeys(k for before, _, after in measured for k in _different(before, after)))
         rank = (self.mission.depth, len(changed), len(actions), row.event)
         if self.best is None or rank > self.best[0]:
@@ -230,6 +280,8 @@ class AutonomousPlay:
             feedback = execute(trial.spec, False)
             event = feedback.get("replay_readback", {}).get("observation_id")
             if event not in readbacks:
+                if plan["reason"] == "withheld_input":
+                    self.pending_control = None
                 self.stats["unmeasured"] += 1
                 self.log("autonomous_unmeasured", actions=trial.actions)
                 break
@@ -262,10 +314,18 @@ class AutonomousPlay:
             focus = {last.signal: last.expect}
         if links := self.links.brief(focus):
             result["source_leads"] = links
+        if self.contrasts:
+            result["withheld_input"] = self.contrasts[-1]
+            if (executed := self.plans[-1].get("executed")) and executed[-1].startswith("sample:"):
+                result["window_measurement"] = readbacks[self.plans[-1]["observation_id"]].brief()
+            result["contrast_scope"] = ("Same setup with the final press withheld. A shared transition "
+                                        "or motion drift alone cannot establish the input's effect. "
+                                        "Measure the earliest missing change. Monitors are diagnostic only.")
         return result
 
     def export(self):
         return dict(scope=self.scope, stats=dict(self.stats), mission=self.mission.brief(),
                     arrivals=list(self.book.arrivals.values()), extensions=list(self.book.extensions.values()),
+                    contrasts=self.contrasts,
                     skills=self.book.options, graph=self.search.export(), dynamics=self.model.export(),
                     links=self.links.export(), plans=self.plans)

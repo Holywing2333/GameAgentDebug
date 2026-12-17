@@ -37,6 +37,21 @@ class BehaviorLinkTests(unittest.TestCase):
         page = "\n".join(f"{n}: {s}" for n, s in enumerate(source.splitlines(), start))
         self.graph.capture(self.ws, dict(tool="read", args={"path": path}), page, event)
 
+    def test_monitor_requires_known_singleton_and_static_numeric_address(self):
+        self.read(source="""var output := 0
+var speed := 0
+var offset := 0
+func update():
+    output = int(Meters.readings.get("flow", 0) * 2)
+    speed = Meters.compute()
+    offset = Meters.readings.get(dynamic_name, 0)
+""")
+        state = {".:output": 0, ".:speed": 0, ".:offset": 0}
+        self.assertEqual(self.links.upstream(state, []), {})
+        self.assertEqual(self.links.upstream(state, ["@autoload/Meters"]),
+                         {".:output": "@autoload/Meters:readings/flow"})
+        self.assertEqual(BehaviorLinks(None).upstream(state, ["@autoload/Meters"]), {})
+
     def test_gated_input_and_observed_effects_keep_independent_origins(self):
         self.read()
         self.assertEqual(set(self.links.signals()), {"connected", "spinning", "jammed"})

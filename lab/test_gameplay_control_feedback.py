@@ -47,8 +47,7 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(book.contextual_controls(ready), ["sustain:pump"])
         self.assertFalse(book.contextual_controls(start))
 
-    @unittest.skipUnless(os.getenv("GAMEPLAY_TEST_LINUX_GODOT"), "requires isolated Godot 4")
-    def test_displacement_then_measure_interaction_before_extending_it(self):
+    def play_mill(self, *, change_scene=False):
         root = Path(self.enterContext(TemporaryDirectory()))
         settings = f'config_version=5\n[application]\nrun/main_scene="{SCENE}"\n[input]\n'
         for key in KEYS:
@@ -62,7 +61,8 @@ script = ExtResource("1")
 [node name="Windmill" type="Marker2D" parent="."]
 position = Vector2(128, 0)
 """)
-        (root / "valve.gd").write_text("""extends Node2D
+        (root / "result.tscn").write_text('[gd_scene format=3]\n[node name="Result" type="Node"]\n')
+        script = """extends Node2D
 var indoors := false
 var pressure := 0
 var filled := false
@@ -74,7 +74,12 @@ func _physics_process(_delta):
     if indoors and Input.is_action_pressed("pump"):
         pressure += 1
         filled = pressure >= 120
-""")
+"""
+        if change_scene:
+            script += """        if pressure >= 60:
+            get_tree().change_scene_to_file("res://result.tscn")
+"""
+        (root / "valve.gd").write_text(script)
         workspace = Workspace(root)
         runner = godot.GodotReplay(binary=Path(os.environ["GAMEPLAY_TEST_LINUX_GODOT"]))
         context = runner.input_context(workspace)
@@ -100,6 +105,23 @@ func _physics_process(_delta):
         self.assertEqual(actor.plans[2]["executed"], [book.navigation, "pump"])
         actor.run(adapter, context, rows, execute, lambda _: True, 3)
         self.assertEqual(actor.plans[3]["executed"], [book.navigation, "sustain:pump"])
+        return actor, rows
+
+    @unittest.skipUnless(os.getenv("GAMEPLAY_TEST_LINUX_GODOT"), "requires isolated Godot 4")
+    def test_displacement_then_measure_interaction_before_extending_it(self):
+        actor, _ = self.play_mill()
         self.assertTrue(actor.completed)
         self.assertIs(actor.plans[3]["measured"][-1][".:filled"], True)
         self.assertEqual(actor.mission.witness, 5)
+
+    @unittest.skipUnless(os.getenv("GAMEPLAY_TEST_LINUX_GODOT"), "requires isolated Godot 4")
+    def test_switch_before_hold_ends_is_followed_by_control_and_earlier_read(self):
+        actor, rows = self.play_mill(change_scene=True)
+        self.assertFalse(actor.completed)
+        self.assertEqual(actor.plans[4]["reason"], "withheld_input")
+        self.assertEqual(actor.contrasts[0]["status"], "observed")
+        self.assertIn(".:pressure", actor.contrasts[0]["first_changes"])
+        self.assertEqual(actor.contrasts[0]["proposed_window"]["signal"], ".:pressure")
+        self.assertEqual(actor.brief(rows)["window_measurement"]["observation_id"], 7)
+        self.assertGreater(actor.plans[5]["measured"][-1][".:pressure"], 0)
+        self.assertFalse(actor.plans[5]["measured"][-1][".:filled"])

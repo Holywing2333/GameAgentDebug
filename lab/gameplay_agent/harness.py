@@ -10,7 +10,7 @@ import re
 import time
 from typing import Callable
 
-from . import behavior, evidence, exploration, reflection, replay_review, role_handoff, strategy
+from . import behavior, evidence, exploration, reflection, replay_review, role_handoff, strategy, temporal
 from .edit_delta import EditGuard
 from .evidence_graph import compact_arguments, request_key
 from .graph_sources import EXTRACTORS, relative
@@ -538,9 +538,10 @@ class Harness:
             instruction += (" Prior tool failures are historical. Check how the arguments or candidate have "
                             "changed before retrying. A rejected operation provides no proof of a saved edit.")
         if handoff.get("exploratory_comparison"):
-            instruction += (" The paired observations were measured with an exploratory input sequence. "
-                            "Check whether that sequence reached the reported interaction. Follow the publicly "
-                            "required progression beyond the local repair when the task calls for end-to-end play.")
+            instruction += (" Compare paired player runs at the earliest observed divergence, including scene "
+                            "transition times. The final sample time is not the transition time. A wait-only "
+                            "or different-input run cannot show the effect of a patch on that player sequence. "
+                            "Separate pre-edit evidence from candidate-only observations. Report missing measurements.")
         if handoff.get("scene_trials"):
             instruction += (" A local scene proposal may already be on disk. "
                             "Its local effect does not prove the full interaction. Use the remaining budget for "
@@ -632,6 +633,9 @@ class Harness:
             report_system += (' Include summary, hypotheses, probes, and checks inside report. '
                               'Use [] for probes or checks without a grounded observation. '
                               'Use select only for JSON outputs. Match the actual result shape of that tool.')
+            if self.interactions:
+                report_system += (" Omit placeholder tools. Use only these read tools for probes and checks: "
+                                  + ", ".join(sorted(batch_reads)))
             for key, tool in self.modules.tools.items():
                 if tool.require_target_selector and not tool.writable and key not in self.modules.disabled:
                     report_system += f" Targets using {key} require a select pointer. {tool.description}"
@@ -1074,6 +1078,19 @@ class Harness:
                             if retry_checks:
                                 warned_checks.update(issue["reason"] for issue in fresh[:3])
                                 raise ValueError("Review these check specifications: " + encode(fresh[:3]))
+                        if self.interactions:
+                            # No unknown tool can supply an observation. Only process the
+                            # role's proposals here, before merging developer-owned checks.
+                            known = STATIC_READS | self.modules.tools.keys()
+                            for category in ("checks", "probes"):
+                                accepted = []
+                                for index, item in enumerate(report[category]):
+                                    if item["tool"] in known:
+                                        accepted.append(item)
+                                    else:
+                                        rejected[category].append(dict(index=index, tool=item["tool"],
+                                                                       reason="unregistered tool"))
+                                report[category] = accepted
                         for category, skipped in rejected.items():
                             if skipped:
                                 counter = f"discarded_{category}"
@@ -1332,6 +1349,8 @@ class Harness:
                      if ok else None)
         rows = replay_review.compare_inputs(baseline, candidate) if candidate is not None else []
         result.update(status="exploratory" if rows else "unmeasured", observations=rows)
+        if rows and (span := temporal.comparison(baseline, candidate, replay_review.input_comparison(baseline, candidate))):
+            result["timeline"] = span
         if not ok:
             result["reason"] = output[:500]
             if output.startswith("Replay compilation failed: "):

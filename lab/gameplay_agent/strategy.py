@@ -7,11 +7,13 @@ from . import behavior, evidence
 
 
 GUIDANCE = (
-    ' Optional play_goals in the report: [{"line":2,"observe":"Node:field","expect":true}]. '
+    ' Include play_goals in the report, e.g. [{"line":2,"observe":"Node:field","expect":true}]. '
     'Start with the earliest measurable change required to reach the outcome, then later milestones. '
     'Use the actual observed scalar type or numeric {min,max}. Never substitute a boolean for a count. '
     'These guide local experiments only. '
-    'An uncertain goal may be omitted. Never infer success from a search goal.')
+    'If no public outcome maps to a known reading, give [] and identify the missing measurement. '
+    'Distinguish observing an intermediate event from seeing the expected end state. '
+    'Never infer success from a search goal.')
 
 
 @dataclass(frozen=True)

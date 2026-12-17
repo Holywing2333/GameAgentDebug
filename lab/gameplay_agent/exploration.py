@@ -185,6 +185,9 @@ class Exploration:
         active = {r.event: r for r in readbacks.values() if r.input_samples and not r.calibration and
                   any(r.samples[i]["property"] not in behavior.GEOMETRY for i in r.input_samples) and
                   not any("call" in step for step in normalize_steps(r.spec["args"]["steps"]))}
+        for actor in self.players.values():
+            for pair in actor.contrasts:
+                active.pop(pair["control"], None)
         for route in self.routes:
             visits = [v for v in route["visits"] if v["observation_id"] in active]
             depth = max((v["depth"] for v in visits), default=0)

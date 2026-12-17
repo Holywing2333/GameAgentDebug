@@ -139,9 +139,15 @@ class ScopeTests(unittest.TestCase):
         h = self.harness()
         h.explorer = SimpleNamespace(features=exploration.Features())
         h.baseline_readbacks[2] = SimpleNamespace(spec={"tool":"io","args":{"sample_bodies":True}},
+                           input_samples=[], calibration=True,
                            output=json.dumps({"startup_comparisons":[{}, {}],"paired_readers":[{}]}))
         self.assertEqual(h._diagnostic_reserve("other"), 0)
         self.assertEqual(h._diagnostic_reserve("io"), 5)
+        h.baseline_readbacks[3] = SimpleNamespace(spec={"tool":"io","args":{"sample_bodies":True}},
+                            input_samples=[1], calibration=False, output=json.dumps({"spatial_readers":[{}]}))
+        self.assertEqual(h._diagnostic_reserve("io"), 8)
+        h.reserve_pair = True
+        self.assertEqual(h._diagnostic_reserve("io"), 8)
         h.explorer.features = exploration.Features.select(["scene_scope"])
         self.assertEqual(h._diagnostic_reserve("io"), 0)
 

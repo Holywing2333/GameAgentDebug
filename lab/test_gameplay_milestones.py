@@ -169,6 +169,34 @@ class ProposalTests(unittest.TestCase):
         x.features = exploration.Features.select(["history"])
         self.assertEqual(menu(),"res://other.tscn")
 
+    def test_only_the_provisional_launch_can_follow_a_measured_discrepancy(self):
+        h = self.harness()
+        h.task.progression = ["a", "b", "c"]
+        ctx = {"public_interface":{"levels":h.task.progression}}
+        def sample(event, scene, differences):
+            return SimpleNamespace(spec=dict(tool="play",args=dict(scene=scene,sample_bodies=True)),
+                event=event, calibration=True, input_samples=[],
+                output=json.dumps(dict(startup_comparisons=[{}]*differences,spatial_readers=[{}])))
+        first, peer = sample(1,"a",0), sample(2,"b",2)
+        h.baseline_readbacks.update({1:first, 2:peer})
+        h.explorer.anchors["play"] = first
+        probes = []
+        def discover(tool, adapter, inputs, scenes):
+            probes.extend(scenes)
+            h.baseline_readbacks[3] = sample(3,scenes[0],1)
+            return {"discovery":{"observation_id":3}}
+        h._discover_scene = discover
+        scan = lambda d:h._startup_portfolio("play",SimpleNamespace(trial_components=True),ctx,d)
+        scan({"play_goals":[self.first]})
+        self.assertIs(h.explorer.anchors["play"],first)
+        scan({})
+        self.assertIs(h.explorer.anchors["play"],peer)
+        self.assertEqual(probes,["c"])
+        h.explorer.player = object()
+        h.explorer.anchors["play"] = first
+        scan({})
+        self.assertIs(h.explorer.anchors["play"],first)
+
     def test_visible_interface_and_explicit_progression_create_an_ordered_mission(self):
         c = behavior.Contract.extract("Each transfer should advance the journey.")
         lead = strategy.scene_lead(c,dict(endings={"transfer":"hub"}))

@@ -1567,6 +1567,35 @@ class Harness:
         self.log("scene_discovery", observation_id=readback.event, tool=tool, scene=args.get("scene"))
         return {"request": spec, "discovery": readback.summary()}
 
+    def _startup_portfolio(self, tool, adapter, inputs, diagnosis):
+        """Collect related passive observations before pricing independent reader checks."""
+        levels = inputs.get("public_interface", {}).get("levels", ())
+        if (not self.explorer or not self.explorer.features.contrast_budget
+                or not self.explorer.features.adaptive_budget or not self.explorer.features.scene_scope
+                or not self.reflection_policy.audit_progression or not adapter.trial_components
+                or not getattr(self.task, "progression", ()) or len(levels) < 2):
+            return
+        surveys = {r.spec["args"].get("scene"):r for r in self.baseline_readbacks.values()
+                   if r.spec["tool"] == tool and r.calibration and not r.input_samples
+                   and r.spec["args"].get("sample_bodies") and r.spec["args"].get("scene") in levels}
+        def support(row):
+            data = json.loads(row.output)
+            return len(data.get("startup_comparisons", ())), bool(data.get("paired_readers") or data.get("spatial_readers"))
+        if not any(any(support(r)) for r in surveys.values()):
+            return
+        for scene in levels:
+            if len(surveys) >= 3:
+                break
+            if scene not in surveys and (info := self._discover_scene(tool, adapter, inputs, [scene])):
+                surveys[scene] = self.baseline_readbacks[info["discovery"]["observation_id"]]
+        # A catalog is tentative. Never redirect a role proposal or a live mission.
+        if not diagnosis.get("play_goals") and not self.explorer.player:
+            strongest = max(surveys.values(), key=support)
+            if support(strongest)[0]:
+                self.explorer.anchors[tool] = strongest
+                self.log("startup_scope", tool=tool, observation_id=strongest.event,
+                         surveyed=[r.event for r in surveys.values()])
+
     def _diagnostic_reserve(self, tool):
         """Keep room to investigate measured discrepancies before another blind action sweep."""
         if not (self.explorer and self.explorer.features.scene_scope
@@ -1579,6 +1608,13 @@ class Harness:
         if not setup:
             return 0
         readers = sum(any(row.get(key) for row in observations) for key in ("paired_readers", "spatial_readers"))
+        if self.explorer.features.adaptive_budget and self.explorer.features.contrast_budget:
+            # One measurement and one possible intervention per independent reader.
+            # Once a player probe exists its candidate comparison has a cost too.
+            paired = self.explorer.features.paired_replay and not self.reserve_pair and any(
+                row.spec["tool"] == tool and row.input_samples and not row.calibration
+                for row in self.baseline_readbacks.values())
+            return min(setup, 2) + 2 * readers + 1 + int(paired) + self.verification_reserve()
         # At most two isolated trials, one call per independent reader probe,
         # one startup readback, and one repetition of the player input.
         return min(setup, 2) + readers + 2 + self.verification_reserve()
@@ -1740,6 +1776,7 @@ class Harness:
                         inputs = context["input_context"][tool]
                         sites = self._survey_references(tool, adapter, inputs, references)
                         discovery = self._discover_scene(tool, adapter, inputs, sites)
+                        self._startup_portfolio(tool, adapter, inputs, plan)
                         if discovery is not None:
                             discoveries.append(discovery)
                 if discoveries:

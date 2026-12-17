@@ -641,6 +641,9 @@ class Harness:
                 draft = self.explorer.draft
             system += strategy.GUIDANCE
             report_system += strategy.GUIDANCE
+            if self.explorer.features.actionability:
+                system += strategy.SETUP_GUIDANCE
+                report_system += strategy.SETUP_GUIDANCE
             if self.explorer.features.continuity and self.contract:
                 system += strategy.STAGES
                 report_system += strategy.STAGES
@@ -1909,6 +1912,22 @@ class Harness:
         self.log("progression_audit", **audit)
         return audit
 
+    def _trial_reserve(self, plan, pending):
+        """Protect mandatory checks and witnessed progress before optional comparisons."""
+        if not self.guided_repair:
+            checks = [request_key(s) for s in self.frozen_checks if s["tool"] in self.modules.replay_tools]
+            return pending + (len(set(checks)) if self.reflection_policy.share_observations else len(checks))
+        needed = pending + self.verification_reserve()
+        if (self.reserve_pair and self.explorer.features.adaptive_budget
+                and needed > self.limits.native_calls - self.native_calls):
+            pair = plan["reproduction"]["observed_interaction"]
+            baseline = pair["readback"]["observation_id"]
+            if self.explorer.unconfirmed_probe(baseline):
+                self.reserve_pair = False
+                self.log("input_pair_deprioritized", baseline=baseline, pending_trials=pending)
+                needed -= 1
+        return needed
+
     @phase("localization")
     def _localize(self, plan):
         """Reserve native calls before choosing optional discrimination probes."""
@@ -1922,8 +1941,7 @@ class Harness:
         limit = self.limits.native_calls
         if not pending or limit is None:
             return policy(plan, limit=self.limits.probes, observe=self.observe)
-        checks = [request_key(s) for s in self.frozen_checks if s["tool"] in self.modules.replay_tools]
-        reserve = pending + (len(set(checks)) if self.reflection_policy.share_observations else len(checks))
+        reserve = self._trial_reserve(plan, pending)
         # Never reuse these baseline reads for a candidate after a write.
         reads = {request_key(r.spec): r for r in self.baseline_readbacks.values() if not r.calibration}
 

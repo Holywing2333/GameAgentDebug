@@ -37,6 +37,7 @@ class Features:
     duration: bool = True
     paired_replay: bool = True
     sequences: bool = True
+    actionability: bool = True
 
     @classmethod
     def select(cls, disabled=(), *, evidence_graph=True):
@@ -53,7 +54,7 @@ class Features:
         manual = replace(self, autonomy=False, search=False, effects=False, skills=False, grounding=False,
                          scene_scope=False, goal_binding=False, affordances=False, inverse=False,
                          continuity=False, adaptive_budget=False, goal_recovery=False, milestones=False,
-                         history=False, duration=False, paired_replay=False, sequences=False)
+                         history=False, duration=False, paired_replay=False, sequences=False, actionability=False)
         if any(a.route_control for a in adapters.values()):
             return manual
         return replace(manual, planner=False, controller=False)
@@ -118,11 +119,16 @@ class Exploration:
                 self.anchors[tool] = rows[-1]
             yield scope, adapter, context, book
 
+    def _catalog(self, book, context):
+        settings = book.parameters if self.features.actionability else None
+        return strategy.Observables(self.contract, book.catalog, book.observed, book.keys,
+                                    context.get("scenes", ()), settings)
+
     def goal_catalog(self, adapters, contexts, readbacks):
         if self.features.autonomy and self.features.goal_binding:
             for scope, _, context, book in self.launches(adapters, contexts, readbacks):
                 scenes = context.get("scenes", ())
-                choices = strategy.Observables(self.contract, book.catalog, book.observed, book.keys, scenes)
+                choices = self._catalog(book, context)
                 if self.features.goal_recovery:
                     self.draft = strategy.GoalDraft(scope, choices)
                 return {"goal_scope": list(scope), "goal_choices": choices.choices(),
@@ -143,8 +149,7 @@ class Exploration:
                 updated = None
             goals = diagnosis.get("play_goals")
             if self.features.goal_binding:
-                catalog = strategy.Observables(self.contract, book.catalog, book.observed, book.keys,
-                                               context.get("scenes", ()))
+                catalog = self._catalog(book, context)
                 if diagnosis.get("goal_scope") and tuple(diagnosis["goal_scope"]) != scope:
                     goals = None
                 updated, refused = catalog.bind(updated)
@@ -243,6 +248,14 @@ class Exploration:
             for i, a in enumerate(observed) for b in observed[i+1:]))
         return (relevant, bool(signals), timed, self.memory.reliability(row.event),
                 self.memory.priorities().get(row.event, 0), row.event)
+
+    def unconfirmed_probe(self, event):
+        """Only exploratory actions with an unmet target can yield a diagnostic slot."""
+        for player in self.players.values():
+            for plan in player.plans:
+                if plan.get("observation_id") == event:
+                    return bool(plan.get("target") and not plan.get("depth") and not plan.get("milestone_hits"))
+        return False
 
     def preferred(self, readbacks):
         # Depth is comparable only within one plan. Extra proposed checkpoints

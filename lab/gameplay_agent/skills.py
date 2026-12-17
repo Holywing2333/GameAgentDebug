@@ -94,6 +94,7 @@ class SkillBook:
         self.fields = list(dict.fromkeys(fields))
         self.catalog = tuple(self.fields)
         self.observed = {"@scene": launch["scene"]}
+        self.parameters = {}
         self.launch_samples = {}
         self.focus = []
         self.keys = keys
@@ -367,11 +368,23 @@ def godot_skills(contract, context, rows, *, compound=True):
     book.sources = context.get("scene_resources", {})
     book.bindings = context.get("key_bindings", {})
     book.expanded = expanded
+    # The survey reports inspector settings separately from live readings.
+    # A measured change takes precedence over this initial classification.
+    for row, data in zip(same, records):
+        if row.calibration:
+            for group in data.get("survey_targets", {}).values():
+                if isinstance(group, list):
+                    for item in group:
+                        for field, value in item.get("values", {}).items():
+                            book.parameters[item["node"] + ":" + field] = value
     for row in same:
         for sample in row.samples.values():
             if (sample.get("scene", scene) == scene and sample.get("value") is not None
                     and reading_key(sample) in book.catalog):
                 book.observed.setdefault(reading_key(sample), sample["value"])
+                key = reading_key(sample)
+                if key in book.parameters and book.parameters[key] != sample["value"]:
+                    del book.parameters[key]
                 if sample.get("physics_tick") == 0 and not row.input_samples:
                     book.launch_samples.setdefault(reading_key(sample), sample["value"])
     return book

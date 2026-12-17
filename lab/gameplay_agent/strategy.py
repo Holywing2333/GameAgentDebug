@@ -18,6 +18,10 @@ GUIDANCE = (
     'Distinguish observing an intermediate event from seeing the expected end state. '
     'Never infer success from a search goal.')
 
+SETUP_GUIDANCE = (
+    ' Target a change caused by play, not an edit. Values from setup are diagnostic. '
+    'Only target a setup value if you can propose a specific player action via "via" to change it.')
+
 STAGES = (
     ' For a history-dependent symptom describe up to six ordered changes in ONE fresh session, '
     'including the transition after the last prerequisite. Repeated events need an intervening change. '
@@ -95,23 +99,26 @@ def supported(via, keys):
 class Observables:
     """Local to a single launch. Discovery supplies names, live samples supply types."""
 
-    def __init__(self, contract, fields, samples, keys=(), scenes=()):
+    def __init__(self, contract, fields, samples, keys=(), scenes=(), parameters=None):
         self.contract = contract
         self.keys = keys
         self.scenes = scenes
         self.fields = set(fields) | {"@scene"}
-        self.last = {k: v for k, v in samples.items()
+        self.parameters = parameters or {}
+        self.last = {k: v for k, v in {**self.parameters, **samples}.items()
                      if k in self.fields and v is not None and evidence._scalar(v)}
 
     def choices(self):
         words = set().union(*(behavior._words(self.contract.line(i)) for i in self.contract.goals))
         def priority(name):
-            return (name not in self.last, not bool(behavior._words(name) & words), name)
+            return (name in self.parameters, name not in self.last, not bool(behavior._words(name) & words), name)
         rows = []
         for name in sorted(self.fields, key=priority):
             if _address(name) != name:
                 continue
             row = {"observe": name}
+            if name in self.parameters:
+                row["setup"] = self.parameters[name]
             if name in self.last:
                 value = self.last[name]
                 row["type"] = "number" if evidence._number(value) else "bool" if type(value) is bool else "string"
@@ -153,6 +160,8 @@ class Observables:
                     errors.append("range_already_satisfied")
             if "via" in item and not supported(item["via"], self.keys):
                 errors.append("unsupported_player_sequence")
+            if name in self.parameters and "via" not in item:
+                errors.append("setup_without_input")
             if blocked:
                 errors.append("missing_prerequisite")
             if errors:

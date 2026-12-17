@@ -34,6 +34,16 @@ class ProposalTests(unittest.TestCase):
         self.assertEqual(self.catalog.bind([dict(invalid, line=1, via="ink", expect="dock")])[0][0]["observe"],
                          "@scene")
 
+    def test_unexplained_settings_do_not_block_independent_player_outcomes(self):
+        catalog = strategy.Observables(self.contract, [".:raised",".:marked"], {}, ["lift","ink"],
+                                       parameters={".:raised":False})
+        draft = [{k:v for k,v in g.items() if k!="via"} for g in (self.first,self.last)]
+        accepted, refused = catalog.bind(draft)
+        self.assertEqual(accepted, draft[1:])
+        self.assertEqual(refused[0]["errors"], ["setup_without_input"])
+        self.assertEqual(catalog.bind([self.first])[0], [self.first])
+        self.assertEqual(self.catalog.bind(draft)[0], draft)
+
     def test_keep_valid_prefix_rebind_suffix_and_explicit_clear(self):
         draft = strategy.GoalDraft(("play", ".", SCENE), self.catalog)
         draft.review(dict(play_goals=[self.first, dict(self.last, via="missing")]))
@@ -88,6 +98,23 @@ class ProposalTests(unittest.TestCase):
             mission.update(["lift"]*len(readings), readings, 8, replaying=True, initial=on)
             self.assertEqual(mission.depth,depth)
         self.assertIsNone(mission.witness)
+
+    def test_only_an_unconfirmed_autonomous_pair_yields_to_competing_trials(self):
+        for measured,disabled,expected in [(False,[],False), (True,[],True), (False,["adaptive_budget"],True)]:
+            h = self.harness(disabled)
+            hit = [self.first] if measured else []
+            h.explorer.players["tool"] = SimpleNamespace(plans=[
+                dict(observation_id=7, target={".:raised":True}, depth=0, milestone_hits=hit)])
+            h.reserve_pair = True
+            h.native_calls = h.limits.native_calls - 4
+            h.frozen_checks = [dict(tool="play", args=dict(scene=SCENE,steps=[dict(input=["ink"],frames=5)]))]
+            state = dict(reproduction=dict(observed_interaction=dict(readback=dict(observation_id=7))))
+            self.assertEqual(h._trial_reserve(state, 2), 4)
+            self.assertTrue(h.reserve_pair)
+            self.assertEqual(h._trial_reserve(state, 3), 4 + int(expected))
+            self.assertEqual(h.reserve_pair, expected)
+            self.assertEqual(h.verification_reserve(), 1 + int(expected))
+            self.assertFalse(h.explorer.unconfirmed_probe(8))
 
     def test_revised_control_does_not_repeat_an_already_witnessed_goal(self):
         h = self.harness()

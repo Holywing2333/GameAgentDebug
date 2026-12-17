@@ -8,6 +8,7 @@ import os
 
 from . import evidence
 from .graph_sources import relative
+from .protocol import decode_action
 from .replay import coordinate
 
 
@@ -33,6 +34,53 @@ def _encode(value):
 def request_key(spec):
     """Ignore which field a check selects when identifying its tool invocation."""
     return (spec["tool"], _encode(spec["args"]))
+
+
+class _SourceHistory:
+    """Share a bounded window of active numbered reads across the dialogue."""
+
+    def __init__(self):
+        self.remaining = 7600
+        self.shown = {}
+
+    def page(self, batch, *, latest, batched):
+        # A read batch may have ended in the middle of a line. Never restore
+        # additional lines the role did not receive, even from the same event.
+        text = batch.material
+        if batched and len(text) > 5000:
+            text = text[:5000].rpartition("\n")[0]
+        header, _, body = text.partition("\n")
+        if not header.startswith("[") or not header.endswith(" lines]"):
+            return None
+        path, = batch.depends_on
+        shown = self.shown.setdefault((batch.revision, path), {})
+        lines = body.splitlines()
+        if latest:
+            shown.update(dict.fromkeys(lines, batch.event))
+            return None
+        # Walk newest first. For long pages retain the body and tail rather
+        # than repeatedly paying for declarations at the start of the file.
+        covered = {shown[line] for line in lines if line in shown}
+        kept = []
+        room = min(self.remaining, 4400) - len(_encode(header))
+        for line in reversed(lines):
+            if line in shown:
+                continue
+            cost = len(_encode(line))
+            if cost > room:
+                break
+            room -= cost
+            kept.append(line)
+            shown[line] = batch.event
+        result = {}
+        if kept:
+            result["excerpt"] = "\n".join([header, *reversed(kept)])
+            self.remaining -= len(_encode(result["excerpt"]))
+        if covered:
+            result["also_in_events"] = sorted(covered)
+        if len(kept) < len(lines):
+            result["partial"] = True
+        return result
 
 
 def replay_excerpt(row, *, limit=1250, saved=None):
@@ -276,12 +324,30 @@ class EvidenceGraph:
         self.counts["restores"] += 1
 
     def compact_history(self, history):
-        """Keep the latest tool result whole and summarize older indexed results."""
-        def excerpt(row, threshold):
-            if not isinstance(row, dict) or type(row.get("evidence_event")) is not int or "output" not in row:
+        """Retain the latest result and trade old listings for distinct lines of live code."""
+        sources = _SourceHistory()
+
+        def excerpt(row, spec, *, batched):
+            if not isinstance(row, dict):
+                return row
+            tool = spec.get("tool") if isinstance(spec, dict) else None
+            if type(row.get("evidence_event")) is not int:
+                if not latest and tool == "list" and row.get("ok") and len(row.get("output", "")) > 600:
+                    lines = row["output"].splitlines()
+                    return {"ok": True, "partial": True,
+                            "excerpt": "\n".join([lines[0][:220], "...", lines[-1][-220:]])}
                 return row
             batch = self.batches.get(row["evidence_event"])
             base = {k: row[k] for k in ("ok", "evidence_event", "observed_revision") if k in row}
+            if batch is None and (tool == "read" or row.get("observed_revision") != self.revision):
+                return {**base, "inactive": True}
+            if batch and batch.kind == "source" and batch.material and len(batch.depends_on) == 1:
+                page = sources.page(batch, latest=latest, batched=batched)
+                if page is not None:
+                    return {**base, **page}
+            if latest or "output" not in row:
+                return row
+            threshold = 1000 if batched else 2000
             if "replay_readback" in row or (batch and batch.runtime):
                 if len(_encode(row)) <= threshold:
                     return row
@@ -293,19 +359,33 @@ class EvidenceGraph:
                 return row
             return {**base, "excerpt": row["output"][:400]}
 
-        for message in history[1:-1:2]:
-            content = message["content"]
-            if len(content) <= 2000:
+        for i in range(len(history)-1, 0, -2):
+            latest = i == len(history)-1
+            message = history[i]
+            content = message.get("content", "")
+            if not content.startswith("{"):
                 continue
-            result = json.loads(content)
-            if isinstance(result, dict) and isinstance(result.get("reads"), list):
-                compact = {"reads": [excerpt(row, 1000) for row in result["reads"]]}
+            try:
+                result = json.loads(content)
+            except json.JSONDecodeError:
+                continue
+            try:
+                action, _ = decode_action(history[i-1].get("content", ""))
+            except ValueError:
+                action = {}
+            if isinstance(result.get("reads"), list):
+                specs = action.get("reads", [])
+                rows = result["reads"].copy()
+                for j in reversed(range(len(rows))):
+                    spec = specs[j] if isinstance(specs, list) and j < len(specs) else {}
+                    rows[j] = excerpt(rows[j], spec, batched=True)
+                compact = {**result, "reads": rows}
             else:
-                compact = excerpt(result, 2000)
+                compact = excerpt(result, action, batched=False)
             if compact == result:
                 continue
             summary = _encode(compact)
-            self.counts["compacted_result_chars"] += len(content) - len(summary)
+            self.counts["compacted_result_chars"] += max(0, len(content) - len(summary))
             message["content"] = summary
 
     def compare_changes(self, checkpoint, indices):

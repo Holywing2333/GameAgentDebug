@@ -147,8 +147,14 @@ class BehaviorLinks:
                         self._owners[target["path"], address] = dict(
                             observation_id=batch.event, line=target["line"], scene=subject["path"])
         self._paths = defaultdict(set)
-        self._rules = [r for path, pages in reads.items()
-                       for r in _source(path, _lines(pages), self._paths)]
+        self._rules = []
+        for path, pages in reads.items():
+            lines = _lines(pages)
+            for rule in _source(path, lines, self._paths):
+                # Keep the actual expression. A bare attribute name loses
+                # arithmetic and local operands that can change its meaning.
+                rule["statement"] = lines[rule["write_line"]][0].strip()[:280]
+                self._rules.append(rule)
         self._cached = None
         self._signature = signature
         return True

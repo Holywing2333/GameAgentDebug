@@ -509,15 +509,22 @@ def calibrate_interaction(args, context, symptom):
 def _run_bounded(command, timeout, *, container=None, env=None):
     process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
     tail = bytearray()
-    script_error = False
+    diagnostic = bytearray()
 
     def drain():
-        nonlocal script_error
         with process.stdout as stream:
-            overlap = b""
-            while chunk := stream.read(8192):
-                script_error |= b"SCRIPT ERROR:" in overlap + chunk
-                overlap = chunk[-16:]
+            line_start, location = True, False
+            # A later survey can exceed the entire tail. Keep the first
+            # engine diagnostic and its source location independently.
+            while chunk := stream.readline(8192):
+                if not diagnostic and line_start and chunk.startswith(b"SCRIPT ERROR:"):
+                    diagnostic.extend(chunk[:1700])
+                    location = True
+                elif location:
+                    if chunk.lstrip().startswith(b"at:"):
+                        diagnostic.extend(chunk[:700])
+                    location = False
+                line_start = chunk.endswith(b"\n")
                 tail.extend(chunk)
                 # Optional surveys are reduced only after parsing a complete native result.
                 del tail[:-4 * MAX_RESULT_BYTES]
@@ -538,7 +545,7 @@ def _run_bounded(command, timeout, *, container=None, env=None):
             reader.join(timeout=1)
         raise
     reader.join()
-    return code, bytes(tail), script_error
+    return code, bytes(diagnostic or tail), bool(diagnostic)
 
 
 class GodotReplay:
@@ -872,6 +879,13 @@ class GodotReplay:
             except subprocess.TimeoutExpired:
                 raise TimeoutError("Godot replay timed out.") from None
         if code or script_error:
+            # Only a compiler diagnostic with a project source location
+            # establishes a failed build. Runtime and probe errors differ.
+            if script_error and (issue := re.search(
+                    rb"(?m)^(SCRIPT ERROR: (?:Parse|Compile) Error: [^\r\n]+)\r?\n"
+                    rb"[ \t]*at: GDScript::\w+ \((res://[^\r\n]+:\d+)\)", log)):
+                detail = (issue[2] + b"\n" + issue[1]).decode("utf-8", "replace")
+                raise ValueError("Replay compilation failed: " + detail)
             # Import progress can bury the concise error that the next tool call needs.
             error = next((line.removeprefix(b"REPLAY ERROR: ") for line in reversed(log.splitlines())
                           if line.startswith(b"REPLAY ERROR: ")), log[-2400:])

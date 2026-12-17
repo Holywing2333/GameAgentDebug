@@ -88,17 +88,23 @@ class AutonomousPlay:
         state = history[-1] if history else self.initial
         target = mission.target()
         actions = book.controls(mission, use_prefix=use_prefix)
-        navigation = book.navigation and not any(book.navigation in p["actions"] for p in self.plans)
+        navigation = book.navigation and not any(book.navigation in p.get("executed", ()) for p in self.plans)
+        learn_controls = use_prefix and self.flags.controller and self.flags.skills
 
         def hints(current):
             # Unread but addressable guards have unknown values, never assumed true.
             fields = {**dict.fromkeys(book.fields), **current}
             advice = self.links.advice(fields, target, actions)
-            if navigation:
+            if navigation and current == self.initial:
                 advice[book.navigation] = 1.
+            if learn_controls:
+                for k, weight in book.followups(current).items():
+                    advice[k] = max(weight, advice.get(k, 0))
             return advice
 
         options = dict(max_depth=max(1, 7-len(prefix)), duration_variants=book.duration_variants)
+        if learn_controls:
+            options["contextual_controls"] = book.contextual_controls
         plan = self.search.choose(state, target, actions, self.model, hints, **options)
         if plan and not plan["actions"] and target:
             # A matching launch is not a witnessed goal. Seek a measured contrast.
@@ -141,9 +147,18 @@ class AutonomousPlay:
             states.append(after)
         if measured:
             self.initial = measured[0][0]
-        plan.update(observation_id=row.event, measured=states, executed=actions)
+        data = json.loads(row.output)
+        plan.update(observation_id=row.event, measured=states, executed=actions,
+                    dispatched=len(data.get("input_events", [])))
+        if data.get("steering"):
+            plan["steering"] = data["steering"]
+        if self.flags.controller and self.flags.skills and self.flags.memory and self.flags.planner:
+            self.book.feedback(trial, row, measured)
         if not states:
-            self.search.failed(self.initial, trial.actions[0], row.event)
+            if not plan["dispatched"]:
+                self.search.failed(self.initial, trial.actions[0], row.event)
+            self.log("autonomous_unmeasured", observation_id=row.event, actions=trial.actions,
+                     dispatched=plan["dispatched"], skipped=len(data.get("skipped_steps", [])))
             if plan["confirmed_prefix"]:
                 self.mission.update([], [], row.event, replaying=True)
             self.stats["unmeasured"] += 1
@@ -151,7 +166,8 @@ class AutonomousPlay:
         requested = set(trial.spec["args"]["steps"][0]["observe"]) | {"@scene"}
         stop = plan.get("alternatives", {}).get("start", len(trial.actions))
         drift = next((i for i, (expected, actual) in enumerate(zip(plan["states"][:stop], states))
-                      if expected and any(k not in actual or evidence.replay_match(actual[k], expected[k]) is not True
+                      if expected and any(k not in actual or
+                                          evidence.replay_match(actual[k], skills.learned_gate(expected[k])) is not True
                                           for k in requested.intersection(expected))), None)
         if drift is not None:
             plan["drift"] = drift
@@ -189,6 +205,9 @@ class AutonomousPlay:
             if not picked:
                 break
             plan, trial = picked
+            if self.plans and self.plans[-1].get("measured") == [] and self.plans[-1]["actions"] == trial.actions:
+                self.log("autonomous_deferred", reason="same_unmeasured_controls")
+                break
             if not room(trial.spec):
                 self.log("autonomous_deferred", reason="native_reserve")
                 break
@@ -226,9 +245,17 @@ class AutonomousPlay:
         if self.best:
             row = readbacks[self.best[1]]
             result.update(measured=row.brief(), replay=row.spec)
+            conflicts = []
+            for goal in self.mission.goals:
+                values = [s["value"] for s in row.samples.values() if skills.reading_key(s) == goal.signal]
+                if values and all(evidence.replay_match(v, goal.expect) is None for v in values):
+                    conflicts.append(dict(line=goal.line, signal=goal.signal, observed=values[-1], expect=goal.expect))
+            if conflicts:
+                result["incompatible_goal_types"] = conflicts
         if self.plans:
             result["last_decision"] = {k: v for k, v in self.plans[-1].items()
-                                       if k in ("reason", "actions", "executed", "changed", "drift", "observation_id")}
+                                       if k in ("reason", "actions", "executed", "changed", "drift", "observation_id",
+                                                "dispatched", "steering")}
         focus = self.mission.target()
         if not focus and self.mission.goals:
             last = self.mission.goals[-1]
@@ -239,5 +266,6 @@ class AutonomousPlay:
 
     def export(self):
         return dict(scope=self.scope, stats=dict(self.stats), mission=self.mission.brief(),
+                    arrivals=list(self.book.arrivals.values()), extensions=list(self.book.extensions.values()),
                     skills=self.book.options, graph=self.search.export(), dynamics=self.model.export(),
                     links=self.links.export(), plans=self.plans)

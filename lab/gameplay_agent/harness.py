@@ -1334,6 +1334,8 @@ class Harness:
         result.update(status="exploratory" if rows else "unmeasured", observations=rows)
         if not ok:
             result["reason"] = output[:500]
+            if output.startswith("Replay compilation failed: "):
+                result["failure"] = "compilation"
         self.log("exploratory_input_comparison", **result)
         return result
 

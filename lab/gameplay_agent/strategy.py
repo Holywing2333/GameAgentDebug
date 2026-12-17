@@ -8,8 +8,9 @@ from . import behavior, evidence
 
 GUIDANCE = (
     ' Optional play_goals in the report: [{"line":2,"observe":"Node:field","expect":true}]. '
-    'Give ordered observable subgoals from public_contract, not a route or a solution. '
-    'Use a scalar or numeric {min,max}. These guide local experiments only. '
+    'Start with the earliest measurable change required to reach the outcome, then later milestones. '
+    'Use the actual observed scalar type or numeric {min,max}. Never substitute a boolean for a count. '
+    'These guide local experiments only. '
     'An uncertain goal may be omitted. Never infer success from a search goal.')
 
 

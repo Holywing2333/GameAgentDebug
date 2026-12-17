@@ -42,6 +42,17 @@ def _read(key):
     return {"node": node, "observe": field}
 
 
+def learned_gate(value):
+    """Only for inferred replay gates. Engine JSON rounds fractional values.
+
+    Never apply this envelope to a public goal, explicit predicate or check.
+    """
+    if type(value) is float and not value.is_integer():
+        error = max(1.0, abs(value)) * 1e-14
+        return {"min": value-error, "max": value+error}
+    return value
+
+
 @dataclass
 class Trial:
     spec: dict
@@ -82,6 +93,8 @@ class SkillBook:
         self.navigation = None
         self.interval = None
         self.learned = []
+        self.arrivals = {}
+        self.extensions = {}
 
     def configure(self, contract, mission, hints):
         self.focus = [g.signal for g in mission.goals if g.signal != "@scene"]
@@ -156,6 +169,45 @@ class SkillBook:
             result.extend(self.learned)
         return result
 
+    def feedback(self, trial, row, measured):
+        """Remember when to change control modality, never infer task success."""
+        if not self.navigation:
+            return
+        policy = self.options[self.navigation][0]["steer"]
+        axes = set(policy["x"] + policy["y"])
+        steering = {item["step"]: item for item in json.loads(row.output).get("steering", [])}
+        for i, (before, action, after) in enumerate(measured):
+            if action == self.navigation:
+                result = steering.get(trial.boundaries[i][0], {})
+                if result.get("reason") in ("within_tolerance", "motion_discontinuity", "scene_changed"):
+                    self.arrivals[evidence._signature(after)] = {
+                        "event": row.event, "reason": result["reason"],
+                        "alternatives": [key for key in self.keys if key not in axes]}
+                continue
+            key = evidence._signature(before)
+            arrival = self.arrivals.get(key)
+            if not arrival or action not in arrival["alternatives"] or not self.interval:
+                continue
+            # Extend only an input with its own witnessed, non-positional effect.
+            changed = sorted(k for k in before.keys() & after.keys()
+                             if k != "@scene" and not k.endswith((".x", ".y", ".z"))
+                             and evidence.replay_match(before[k], after[k]) is not True)
+            if changed and before.get("@scene") == after.get("@scene"):
+                self.extensions[key] = dict(event=row.event, action="sustain:" + action, changed=changed)
+
+    def followups(self, state):
+        key = evidence._signature(state)
+        result = {}
+        if arrival := self.arrivals.get(key):
+            result.update(dict.fromkeys(arrival["alternatives"], 0.8))
+        if extension := self.extensions.get(key):
+            result[extension["action"]] = 1.2
+        return result
+
+    def contextual_controls(self, state):
+        extension = self.extensions.get(evidence._signature(state))
+        return [extension["action"]] if extension else []
+
     def compile(self, actions, states, *, feedback, initial=None, alternatives=None):
         group = {"observe": [".:@scene", *self.fields]}
         steps, checkpoints, boundaries = [group], [], []
@@ -172,7 +224,7 @@ class SkillBook:
                 # The next probe is allowed only while the measured context
                 # still agrees with the one for which it was selected.
                 for key, value in alternatives["while_unchanged"].items():
-                    steps.append({**_read(key), "proceed_if": value})
+                    steps.append({**_read(key), "proceed_if": learned_gate(value)})
                     guards.append(key)
                 continue
             if i >= len(states) or not states[i]:
@@ -184,7 +236,7 @@ class SkillBook:
                     continue
                 if key != "@scene" and key in last and evidence.replay_match(last[key], expected[key]) is True:
                     continue
-                steps.append({**_read(key), "proceed_if": expected[key]})
+                steps.append({**_read(key), "proceed_if": learned_gate(expected[key])})
                 guards.append(key)
         # Spend the read budget on gates first. A single shared projection
         # keeps adjacent checkpoints comparable even on a long route.

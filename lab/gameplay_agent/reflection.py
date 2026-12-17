@@ -269,6 +269,8 @@ def repair(harness, state):
         if not setup and guided and policy.audit_progression:
             setup = getattr(harness, "reader_request", None) or getattr(harness, "spatial_request", None)
         protect = policy.restore_passing and (guard_available or setup is not None or bool(previous_guards)
+                                             or (policy.compare_unbound_inputs and
+                                                 bool(state["diagnosis"].get("reproduction", {}).get("observed_interaction")))
                                              or any(row["matched"] is True for row in previous)
                                              or bool(state["diagnosis"].get("progression_audit", {}).get("scene_contrasts")))
         graph = harness.graph
@@ -331,6 +333,14 @@ def repair(harness, state):
                 proof = _outcome(state["before"], after, authority, guard_results, regression=False, local_effect=False)
                 route = Route("review_verified_candidate" if proof == "verified"
                               else "inspect_unverified_candidate")
+            # Rerun the original interaction while the journal can still undo
+            # a broken build. An ordinary missing sample has no veto power.
+            comparison = None
+            if policy.compare_unbound_inputs and changed and not (route.restore and journal.can_restore):
+                comparison = harness.compare_unbound_inputs(state["diagnosis"])
+                if (comparison and comparison.get("failure") == "compilation"
+                        and policy.restore_passing and journal.can_restore):
+                    route = Route("restore_compile_failure", restore=True, defer_review=True)
             restored = bool(route.restore and journal.can_restore and changed)
             tested_version = graph.revision if graph is not None else None
             transitions = tuple(i for i, (a, b) in enumerate(zip(previous, after))
@@ -357,7 +367,8 @@ def repair(harness, state):
                 harness.reflection_usage["rollbacks"] += 1
             live = _live_trials(state, journal)
             tested_outcome = _outcome(state["before"], after, authority, guard_results,
-                                      regression=bool(guard_failures or route.name == "restore_passing_checks"),
+                                      regression=bool(guard_failures or route.name in (
+                                          "restore_passing_checks", "restore_compile_failure")),
                                       local_effect=bool(live and not restored))
             if not restored and (changed or selected is not None):
                 outcome = tested_outcome
@@ -367,10 +378,8 @@ def repair(harness, state):
         if not restored and changed:
             selected = revision
             state.pop("exploratory_comparison", None)
-            if policy.compare_unbound_inputs:
-                comparison = harness.compare_unbound_inputs(state["diagnosis"])
-                if comparison is not None:
-                    state["exploratory_comparison"] = {**comparison, "candidate_revision": selected}
+            if comparison is not None:
+                state["exploratory_comparison"] = {**comparison, "candidate_revision": selected}
             state.pop("startup_review", None)
             if guided and getattr(harness, "startup_request", None):
                 if observed := harness.recheck_startup():
@@ -388,6 +397,8 @@ def repair(harness, state):
         # Give the next role the observed failure and concrete write set, while
         # the ordinary handoff describes the candidate currently on disk.
         focus = {"reflection_subgoal": _handoff(route, after, changed, restored, selected)}
+        if route.name == "restore_compile_failure":
+            focus["reflection_subgoal"]["rejected_replay"] = comparison
         if guided and not restored and changed:
             hints = [row for row in getattr(harness, "joint_conditions", ()) if row["path"] in changed]
             if hints:
@@ -501,19 +512,21 @@ def repair(harness, state):
         if not issues or not can_retry or not _can_revise(harness, revision):
             break
         reserve = harness.verification_reserve() if guided else 0
-        if investigate:
+        retry_pair = investigate or route.name == "restore_compile_failure"
+        if retry_pair:
             tokens = harness.limits.output_tokens
             if tokens is not None and tokens - harness.output_charged < min(512, harness.limits.reply_tokens):
-                harness.log("retry_deferred", reason="insufficient output budget for exploratory follow-up")
+                harness.log("retry_deferred", reason="insufficient output budget for paired replay")
                 break
             if harness.limits.native_calls is not None:
                 reserve += 1  # Leave room to repeat the paired observation after another edit.
         if reserve and harness.limits.native_calls - harness.native_calls < reserve:
             harness.log("retry_deferred", reserve=reserve, reason="insufficient native calls to verify another revision")
             break
+        if retry_pair:
+            harness.reserve_pair = True
         if investigate:
             followed_review = True
-            harness.reserve_pair = True
             attempt["review_followup"] = True
             harness.log("review_followup", revision=revision,
                         candidate_event=state["exploratory_comparison"]["candidate_event"],

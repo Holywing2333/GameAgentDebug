@@ -153,6 +153,15 @@ public void Step() {
         self.assertEqual([s["action"] for s in packet["observations"]], ["ring", "hold:ring"])
         self.assertNotIn("struck", self.links.signals())
 
+    def test_a_derived_signal_preserves_the_observed_calculation(self):
+        self.read(source="var load := 0\nfunc refresh():\n    load = meter.reading * scale\n")
+        self.links.observe({".:load": 2}, "turn", {".:load": 3}, 2)
+        link, = self.links.brief({".:load": 5})["links"]
+        self.assertEqual(link["statement"], "load = meter.reading * scale")
+        self.assertEqual((link["write_line"], link["source_events"]), (3, [1]))
+        self.graph.invalidate("fan.gd")
+        self.assertFalse(self.links.brief({".:load": 5}))
+
     def test_only_same_receiver_guards_and_no_cross_scene_learned_priority(self):
         self.read()
         state = {**STATE, "Panel:connected": True}

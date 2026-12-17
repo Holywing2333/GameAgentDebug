@@ -140,7 +140,8 @@ class PathSearch:
         return (not step.get("blocked"), attained, ready, progress, not path.forecast,
                 not variant, novelty + advice.get(action, 0), gain, -path.cost)
 
-    def choose(self, start, goal, actions, model, advice, *, max_depth=6, duration_variants=()):
+    def choose(self, start, goal, actions, model, advice, *, max_depth=6, duration_variants=(),
+               contextual_controls=None):
         """Search real edges first, then supported forecasts. An unknown ends a probe.
 
         Keep a cost/depth frontier per state: a slightly more expensive short
@@ -169,7 +170,10 @@ class PathSearch:
             expanded += 1
             # A guarded write can become enabled partway through a candidate path.
             hints = advice(state) if callable(advice) else advice
-            for action in actions:
+            allowed = actions
+            if contextual_controls:
+                allowed = dict.fromkeys([*actions, *contextual_controls(state)])
+            for action in allowed:
                 pair = source, action
                 if pair in self.failures:
                     continue

@@ -761,6 +761,9 @@ func _steer(step: Dictionary, index: int, events: Array) -> Dictionary:
 	var epoch := _scene_epoch
 	var changes := 0
 	var reason := "deadline"
+	var previous := Vector2.ZERO
+	var strides: Array[float] = []
+	var movement := {}
 	while true:
 		if current_scene == null or epoch != _scene_epoch:
 			reason = "scene_changed"
@@ -772,6 +775,19 @@ func _steer(step: Dictionary, index: int, events: Array) -> Dictionary:
 			break
 		var difference := target.global_position - actor.global_position
 		_steer_gap = minf(_steer_gap, maxf(absf(difference.x), absf(difference.y)))
+		# A sudden relocation can leave the old destination visible. Release
+		# the keys and resample instead of steering back toward the old point.
+		if not active.is_empty():
+			var stride := previous.distance_to(actor.global_position)
+			if strides.size() >= 3 and stride > maxf(4.0 * float(strides.max()), 2.0 * float(policy.tolerance)):
+				reason = "motion_discontinuity"
+				movement = {"distance": stride, "prior_max": strides.max()}
+				break
+			if stride > 0:
+				strides.append(stride)
+				if strides.size() > 8:
+					strides.pop_front()
+		previous = actor.global_position
 		var wanted := []
 		if absf(difference.x) > float(policy.tolerance):
 			wanted.append(policy.x[int(difference.x > 0)])
@@ -799,7 +815,10 @@ func _steer(step: Dictionary, index: int, events: Array) -> Dictionary:
 		await process_frame
 	if not active.is_empty():
 		_dispatch(active, false, index)
-	return {"step": index, "reason": reason, "physics_tick": _tick(), "changes": changes}
+	var result := {"step": index, "reason": reason, "physics_tick": _tick(), "changes": changes}
+	if not movement.is_empty():
+		result["movement"] = movement
+	return result
 
 
 func _replay() -> void:

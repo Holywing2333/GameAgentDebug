@@ -407,6 +407,72 @@ PrefabInstance:
         self.assertNotIn("end_tick", brief)
         self.assertNotIn("dispatched", brief)
 
+    def test_history_retains_unique_numbered_source_in_place_of_repeated_lists(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        graph, ws = EvidenceGraph(EXTRACTORS), Workspace(root)
+        history = []
+        listing = "\n".join(f"folder/item_{i}.txt" for i in range(300))
+        source = action("read", path="machine.gd")
+        (root / "machine.gd").write_text("\n".join(f"set_state({i})" for i in range(120)))
+
+        def add(spec, result):
+            history.extend([{"content": json.dumps(spec)}, {"content": json.dumps(result)}])
+
+        def read(event, start, limit):
+            output = ws._read("machine.gd", start, limit)
+            graph.capture(ws, source, output, event)
+            return dict(ok=True, output=output, evidence_event=event, observed_revision=0)
+
+        names = action("list", path=".")
+        add(names, dict(ok=True, output=listing))
+        add({"reads": [names, source]}, {"reads": [dict(ok=True, output=listing), read(1, 1, 100)]})
+        add(source, read(2, 1, 100))
+        add(source, read(3, 90, 31))
+        latest = history[-1].copy()
+        graph.compact_history(history)
+        self.assertEqual(history[-1], latest)
+        items = json.loads(history[3]["content"])["reads"]
+        self.assertLess(len(items[0]["excerpt"]), 500)
+        self.assertLess(len(history[1]["content"]), 500)
+        self.assertEqual(items[1]["also_in_events"], [2, 3])
+        self.assertEqual(items[1]["evidence_event"], 1)
+        self.assertNotIn("excerpt", items[1])
+        page = json.loads(history[5]["content"])
+        self.assertEqual(page["also_in_events"], [3])
+        self.assertIn("89: set_state(88)", page["excerpt"])
+        self.assertNotIn("90: set_state(89)", page["excerpt"])
+        original = json.dumps(history)
+        graph.compact_history(history)
+        self.assertEqual(json.dumps(history), original)
+        graph.invalidate("machine.gd")
+        graph.compact_history(history)
+        self.assertNotIn("set_state", json.dumps(history))
+        self.assertTrue(json.loads(history[5]["content"])["inactive"])
+
+    def test_batch_history_never_expands_beyond_visible_lines_or_crosses_files(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        graph, ws = EvidenceGraph(EXTRACTORS), Workspace(root)
+        spec = action("read", path="panel.gd")
+        (root / "panel.gd").touch()
+        text = "[100 lines]\n" + "\n".join(f"{i}: " + "x"*70 for i in range(1, 101))
+        graph.capture(ws, spec, text, 1)
+        read = {"ok": True, "output": text[:5000]+"\n[Batch excerpt. Use a narrower read.]",
+                "evidence_event": 1, "observed_revision": 0}
+        other = action("read", path="sibling.gd")
+        (root / "sibling.gd").touch()
+        graph.capture(ws, other, text, 2)
+        listing = {"ok": True, "output": "a\n"*900}
+        latest = {"reads": [listing, {**read, "evidence_event": 2}]}
+        history = [{"content": json.dumps(x)} for x in
+                   ({"reads": [spec]}, {"reads": [read]}, {"reads": [action("list", path="."), other]}, latest)]
+        graph.compact_history(history)
+        excerpt = json.loads(history[1]["content"])["reads"][0]["excerpt"]
+        self.assertEqual(json.loads(history[-1]["content"]), latest)
+        self.assertTrue(excerpt.endswith(text[:5000].splitlines()[-2]))
+        self.assertTrue(all(line in text[:5000].splitlines()[:-1] for line in excerpt.splitlines()))
+        self.assertNotIn("100: ", excerpt)
+        self.assertLessEqual(len(excerpt), 4500)
+
     def test_history_replaces_old_payload_and_resolves_only_active_observations(self):
         with TemporaryDirectory() as tmp:
             path = Path(tmp)

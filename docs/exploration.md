@@ -109,7 +109,7 @@
 
 | 名称 | 关闭后的行为 |
 |---|---|
-| `memory` | 不保留实测状态图或复用已达前缀。仍可记录已经尝试的动作，独立学习条件与预测。 |
+| `memory` | 不保留实测状态图或复用已达前缀。依赖前缀的连续控制也会停用。仍可记录已尝试动作，独立学习条件与预测。 |
 | `planner` | 自主调度限于单步，不逆推依赖或使用已达前缀。显式路线由复现角色给出线性目标序列。 |
 | `controller` | 单次执行所选前缀和首选后续操作，不在规划的里程碑截停或自动换方案。原有步骤内的 when、until 仍有效。 |
 | `prediction` | 不学习原有条件频率或按偏差排序。关闭自主模块的后继预测和多步推演，条件对照可独立启用。 |
@@ -138,6 +138,50 @@
 | `all` | 关闭以上二十六项。仍运行当前代码，历史版本的精确复现应使用原提交。 |
 
 `--no-evidence-graph` 另外关闭共享证据索引并联动关闭 `memory` 和 `grounding`。关闭自主调度后，依赖该调度的组件也就没有触发机会。单独比较角色组织时，保持同样的开关、工具及总预算，另用 `--single`。
+
+### 分开检查记忆和连续控制
+
+在 0.12.4 中，控制器需要同时启用状态记忆和规划才能将角色指定的操作序列接入搜索。[选择开关](../lab/gameplay_agent/exploration.py)后，检查[自主决策](../lab/gameplay_agent/autonomy.py)中的前缀、控制和阶段操作。下表比较相同初始状态下的首个编译输入。两个装置的名称和指定时长均不同。检查只生成计划，不请求模型或启动引擎。
+
+| 条件 | 指定 465 帧 | 指定 1,920 帧 |
+| --- | --- | --- |
+| 完整或只关闭源码关联 | 465 | 1,920 |
+| 只关闭状态记忆 | 10 | 10 |
+| 只关闭连续控制 | 10 | 10 |
+| C 组配置 | 10 | 10 |
+| 在 C 组配置上只恢复状态记忆 | 465 | 1,920 |
+
+可在仓库根目录运行下列本地 Python 代码。该例检验候选操作是否进入首个计划，不评价操作执行后的结果。
+
+~~~python
+from dataclasses import replace
+import sys
+sys.path.insert(0, "lab")
+from gameplay_agent import autonomy, behavior, exploration, skills
+
+
+def first_press(flags, names, frames):
+    launch = dict(project="example", scene="res://meter.tscn")
+    book = skills.SkillBook("observe", launch, names, 60, [".:cycles"], compound=True)
+    book.launch_samples[".:cycles"] = 0
+    rules = behavior.Contract.extract("Cycles must increase.\n# Controls\n" + " ".join(names))
+    goal = dict(observe=".:cycles", line=1, expect=dict(min=frames, max=frames + 40),
+                via=[dict(input=[names[-1]], frames=frames)])
+    actor = autonomy.AutonomousPlay(flags, rules, None, book, [goal], lambda *args, **kw: None)
+    plan, trial = actor.decide()
+    assert plan["target"] == {".:cycles": goal["expect"]}
+    return next(step["frames"] for step in trial.spec["args"]["steps"] if "input" in step)
+
+
+full = exploration.Features.select()
+off = exploration.Features.select(evidence_graph=False)
+variants = [full, replace(full, grounding=False), replace(full, memory=False),
+            replace(full, continuity=False), off, replace(off, memory=True)]
+for names, frames in [(["paint", "blend", "mix"], 465), (["add", "store", "deliver"], 1920)]:
+    assert [first_press(v, names, frames) for v in variants] == [frames, frames, 10, 10, 10, frames]
+~~~
+
+### 生成和核对配置
 
 [离线对照工具](../lab/exploration_ablation.py)不调用模型、原生引擎或裁判。直接运行可打印二十八种配置的参数，含完整组、二十六个单项关闭组和全关组。传入同一任务同一轮的运行目录可核对支持自主调度的适配器、输入、代码摘要、模型、工具和预算，报告缺失组。支持成组的 `--dry-run` 回执。正式运行和预检分开输入。
 

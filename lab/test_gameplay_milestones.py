@@ -52,6 +52,19 @@ class ProposalTests(unittest.TestCase):
         self.assertFalse(draft.review({"clear_play_goals":True})["retained"])
         self.assertFalse(draft.review({"play_goals":[dict(self.first, line=2),self.last]})["retained"])
 
+    def test_relative_goal_uses_a_measured_counter_not_a_preset_threshold(self):
+        def candidate(text, fields=("Bay:pending_jobs",)):
+            return milestones.counter_goal(behavior.Contract.extract(text), fields)
+        for verb, expected in [("Increase", {"min":8}), ("Decrement", {"max":6})]:
+            rule = verb+" the pending jobs count."
+            c = candidate(rule)
+            self.assertFalse(c.bind({}))
+            self.assertFalse(c.bind({"Bay:pending_jobs":False}))
+            self.assertEqual(c.bind({"Bay:pending_jobs":7}).expect, expected)
+            self.assertIsNone(candidate(rule, ["a:pending_jobs", "b:pending_jobs"]))
+            self.assertIsNone(candidate("Do not "+rule))
+        self.assertIsNone(candidate("Raise pending jobs count. Lower pending jobs count."))
+
     def harness(self, disabled=()):
         folder = Path(self.enterContext(TemporaryDirectory()))
         mods = Modules()
@@ -100,11 +113,13 @@ class ProposalTests(unittest.TestCase):
         self.assertIsNone(mission.witness)
 
     def test_only_an_unconfirmed_autonomous_pair_yields_to_competing_trials(self):
-        for measured,disabled,expected in [(False,[],False), (True,[],True), (False,["adaptive_budget"],True)]:
+        for measured,disabled,expected in [(False,[],False), (True,[],True), (False,["adaptive_budget"],True),
+                                           (None,[],False)]:
             h = self.harness(disabled)
             hit = [self.first] if measured else []
             h.explorer.players["tool"] = SimpleNamespace(plans=[
-                dict(observation_id=7, target={".:raised":True}, depth=0, milestone_hits=hit)])
+                dict(observation_id=7, target={".:raised":True} if measured is not None else {},
+                     depth=0, milestone_hits=hit)])
             h.reserve_pair = True
             h.native_calls = h.limits.native_calls - 4
             h.frozen_checks = [dict(tool="play", args=dict(scene=SCENE,steps=[dict(input=["ink"],frames=5)]))]
@@ -241,6 +256,22 @@ func update():
 
 @unittest.skipUnless(os.getenv("GAMEPLAY_TEST_LINUX_GODOT"), "requires isolated Godot 4")
 class InverseEngineTests(unittest.TestCase):
+    def test_relative_goal_is_proposed_before_reading_the_counter(self):
+        source = """extends Node
+var backlog := 23
+func _physics_process(_delta):
+    if Input.is_action_just_pressed("release"):
+        backlog -= 1
+"""
+        for disabled in ([], ["relative_goals"]):
+            player, _ = boot(Path(self.enterContext(TemporaryDirectory())),source,
+                             actions=["release","look"], disabled=disabled, limit=3,
+                             rules="Decrease the backlog count.\n# Controls\nrelease look")
+            self.assertEqual(player.completed, not disabled)
+            if not disabled:
+                self.assertEqual(player.mission.goals[0].expect, {"max":22})
+                self.assertEqual(player.mission.states[-1][".:backlog"], 22)
+
     def test_public_transfer_rule_alone_reaches_a_repeated_scene_in_one_session(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         def source(key, destination):

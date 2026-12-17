@@ -25,6 +25,12 @@ class AutonomousPlay:
         self.mission = strategy.Mission(contract, goals, book.fields)
         if features.milestones and features.goal_binding and not self.mission.goals and book.scene_lead:
             self.mission.goals = milestones.destinations(book.scene_lead, book.launch["scene"], book.levels, contract)
+        self.counter = None
+        if features.relative_goals and features.goal_binding and not self.mission.goals:
+            self.counter = milestones.counter_goal(contract, book.catalog)
+            if self.counter:
+                self.log("counter_proposed", **vars(self.counter))
+                self._bind_counter(book.launch_samples)
         self._configure_goals()
         self.initial = {"@scene": book.launch["scene"]}
         self.initial.update({k: v for k, v in book.launch_samples.items() if k in book.fields})
@@ -36,6 +42,12 @@ class AutonomousPlay:
         self.stats = Counter()
         self.completed = False
 
+    def _bind_counter(self, launch):
+        if self.counter and (goal := self.counter.bind(launch)):
+            self.mission.goals = [goal]
+            self.counter = None
+            self.log("counter_bound", origin=launch[goal.signal], mission=self.mission.brief())
+
     def _configure_goals(self):
         book = self.book
         remaining = self.mission.goals[self.mission.depth:]
@@ -44,12 +56,14 @@ class AutonomousPlay:
                 and any(g.signal == "@scene" and not g.via for g in remaining)):
             self.probes = milestones.affordances(self.contract, book.keys, book.catalog)
             self.log("strategic_goals", scope=self.scope, mission=self.mission.brief(), probes=self.probes)
-        book.configure(self.contract, self.mission, self.links.signals(), self.probes)
+        focus = [{"signal": self.counter.signal}] if self.counter else self.probes
+        book.configure(self.contract, self.mission, self.links.signals(), focus)
         self.sequences = (list(milestones.sequences(self.contract, book.keys, book.bindings))
                           if self.flags.sequences and self.probes else [])
 
     def retarget(self, goals):
         previous = self.mission
+        self.counter = None
         self.mission = strategy.Mission(self.contract, goals, self.book.fields)
         if self.flags.history and previous.depth:
             prefix = previous.goals[:previous.depth]
@@ -271,6 +285,7 @@ class AutonomousPlay:
             states.append(after)
         if measured:
             self.initial = measured[0][0]
+            self._bind_counter(self.initial)
         data = json.loads(row.output)
         plan.update(observation_id=row.event, launch=self.initial, first_elapsed=trial.first_elapsed(row),
                     measured=states, executed=actions,

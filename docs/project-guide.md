@@ -134,7 +134,7 @@ python -m gameplay_agent.trajectory "$run" --out ..\outputs\review
 
 对需要按键、跳跃、拾取或操作机关的缺陷，可用 `--reflection-policy interaction-review`。Godot 需要配置原生重放适配器。用 `{"input":["jump","move_right"],"frames":16}` 可同时按住工程声明的动作，推进物理帧并释放。角色可以用 `Player:is_on_floor()` 和 `Player:get_platform_velocity().x` 获取 CharacterBody2D 或 CharacterBody3D 的只读状态，再用工程提供的携带、交付或开关值验证结果。自动运行的设备和待机行为可用 `replay-review`。 [Godot 输入](https://docs.godotengine.org/en/stable/classes/class_input.html#class-input-method-parse-input-event) · [CharacterBody2D](https://docs.godotengine.org/en/stable/classes/class_characterbody2d.html) · [CharacterBody3D](https://docs.godotengine.org/en/stable/classes/class_characterbody3d.html)
 
-使用 `--guided-repair --reflection-policy interaction-review` 启用公开依据核验、按需复核和证据分级。0.12.1 的 Godot 适配器支持[自主规划和单项消融](exploration.md)，可按[连续探索说明](continuous-play.md)提出阶段条件。建议在任务文件中列出公开目标，并在 `# Controls` 下写明玩家可用的实际操作名。启用自主探索需要可启动的场景、可用输入及项目时钟。若适配器提供场景清单和资源依赖，可按已读文件定位承载实例的场景。显式重放仍按调用方指定的入口执行。参阅[配置与完整示例](behavior-verification.md)。
+使用 `--guided-repair --reflection-policy interaction-review` 启用公开依据核验、按需复核和证据分级。0.12.2 的 Godot 适配器支持[自主规划和单项消融](exploration.md)，可按[连续探索说明](continuous-play.md)提出阶段条件。建议在任务文件中列出公开目标，并在 `# Controls` 下写明玩家可用的实际操作名。启用自主探索需要可启动的场景、可用输入及项目时钟。若适配器提供场景清单和资源依赖，可按已读文件定位承载实例的场景。显式重放仍按调用方指定的入口执行。参阅[配置与完整示例](behavior-verification.md)。
 
 `events.jsonl` 保存原生输入步骤和物理帧。复现报告按样本索引绑定检查，Harness 在修复后执行同一输入计划。策略依赖场景时须另核对实际按键摘要。其他引擎可通过注册 `Tool.interaction` 接入同样的流程。适配器未提供输入证据时，`usage.json` 记录 `input_evidence: unavailable`，通用重放复核继续运行。
 

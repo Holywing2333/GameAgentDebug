@@ -38,6 +38,7 @@ class Features:
     paired_replay: bool = True
     sequences: bool = True
     actionability: bool = True
+    relative_goals: bool = True
 
     @classmethod
     def select(cls, disabled=(), *, evidence_graph=True):
@@ -54,7 +55,8 @@ class Features:
         manual = replace(self, autonomy=False, search=False, effects=False, skills=False, grounding=False,
                          scene_scope=False, goal_binding=False, affordances=False, inverse=False,
                          continuity=False, adaptive_budget=False, goal_recovery=False, milestones=False,
-                         history=False, duration=False, paired_replay=False, sequences=False, actionability=False)
+                         history=False, duration=False, paired_replay=False, sequences=False, actionability=False,
+                         relative_goals=False)
         if any(a.route_control for a in adapters.values()):
             return manual
         return replace(manual, planner=False, controller=False)
@@ -250,11 +252,11 @@ class Exploration:
                 self.memory.priorities().get(row.event, 0), row.event)
 
     def unconfirmed_probe(self, event):
-        """Only exploratory actions with an unmet target can yield a diagnostic slot."""
+        """An autonomous sample without witnessed progress is an optional comparison."""
         for player in self.players.values():
             for plan in player.plans:
                 if plan.get("observation_id") == event:
-                    return bool(plan.get("target") and not plan.get("depth") and not plan.get("milestone_hits"))
+                    return not (plan.get("depth") or plan.get("milestone_hits"))
         return False
 
     def preferred(self, readbacks):

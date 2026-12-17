@@ -10,6 +10,37 @@ from .replay import MAX_STEP_FRAMES
 from .strategy import Goal
 
 
+@dataclass(frozen=True)
+class CounterGoal:
+    """The direction comes from the public rule. Only the engine supplies the origin."""
+    line: int
+    signal: str
+    direction: int
+
+    def bind(self, launch):
+        value = launch.get(self.signal)
+        if type(value) is int:
+            bound = "min" if self.direction > 0 else "max"
+            return Goal(self.line, self.signal, {bound: value + self.direction}, "public_counter")
+
+
+def counter_goal(contract, fields):
+    """Nominate one unambiguous integer counter to measure before selecting a bound."""
+    choices = {}
+    for i, line in enumerate(contract.lines, 1):
+        if not contract.planning_line(i) or re.search(r"\b(?:never|not|without|avoid)\b|不要|禁止", line, re.I):
+            continue
+        for verb, phrase in re.findall(
+                r"\b(increment|decrement|increase|decrease|raise|lower)\s+(?:the\s+)?"
+                r"([\w -]{2,48}?)\s+(?:count|counter)\b", line, re.I):
+            name = re.sub(r"[ -]+", "_", phrase.casefold())
+            direction = 1 if verb.casefold() in ("increment", "increase", "raise") else -1
+            for key in fields:
+                if key.rpartition(":")[2].casefold() in (name, name+"_count", name+"_counter"):
+                    choices.setdefault((key,direction), CounterGoal(i,key,direction))
+    return next(iter(choices.values())) if len(choices) == 1 else None
+
+
 def destinations(lead, launch, levels, contract):
     """Expand an explicitly repeated transition only along a declared ordered interface."""
     final = Goal(lead["line"], lead["signal"], lead["expect"], lead["origin"])

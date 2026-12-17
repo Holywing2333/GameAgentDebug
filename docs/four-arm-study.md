@@ -2,7 +2,7 @@
 
 [四组配置](../lab/four_arm.json) · [排期与汇总](../lab/gameplay_ablation.py) · [单元测试](../lab/test_gameplay_ablation.py) · [框架与工具权限](gameplay-agent-architecture.md)
 
-本文保留历史版本的分组与评测口径。0.9.1 的[引导式交互复核](behavior-verification.md)沿用[探索组件消融](exploration.md)。本版使用 `--no-evidence-graph` 同时关闭证据索引和状态转移图。独立条件预测仍可启用。比较单项贡献时应另用对应的组件开关，分开报告预算、模拟帧数、耗时、模型用量和实际诊断探测次数。尚无本版正式成绩。
+本文保留历史版本的分组与评测口径。0.10.0 的[引导式交互复核](behavior-verification.md)支持[十一项组件消融](exploration.md)。本版使用 `--no-evidence-graph` 同时关闭证据索引、状态图记录和源码关联。条件学习及预测仍可启用。比较单项贡献时使用相应的组件开关，核对实际触发、原生预算、模拟帧数、耗时与模型用量。本版尚无正式成绩。
 
 ## 分组
 

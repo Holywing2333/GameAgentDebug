@@ -1,9 +1,12 @@
 """Run-local coordination of optional exploration components on the untouched project."""
 
+from collections import Counter
 from dataclasses import asdict, dataclass, fields, replace
 import json
 
 from . import behavior, semantic_review
+from .autonomy import AutonomousPlay
+from .strategy import proposed
 from .replay import normalize_steps
 from .route_control import Controller
 from .route_plan import guide, RoutePlan
@@ -18,20 +21,28 @@ class Features:
     prediction: bool = True
     semantics: bool = True
     handoff: bool = True
+    autonomy: bool = True
+    search: bool = True
+    effects: bool = True
+    skills: bool = True
+    grounding: bool = True
 
     @classmethod
     def select(cls, disabled=(), *, evidence_graph=True):
         excluded = set(disabled)
         if not evidence_graph:
-            excluded.add("memory")
+            excluded.update(("memory", "grounding"))
         return cls(**{key: key not in excluded and "all" not in excluded for key in COMPONENTS})
 
     def available(self, adapters):
         if not adapters:
             return Features.select(["all"])
-        if any(a.route_control for a in adapters.values()):
+        if any(a.route_control and a.skill_book for a in adapters.values()):
             return self
-        return replace(self, planner=False, controller=False)
+        manual = replace(self, autonomy=False, search=False, effects=False, skills=False, grounding=False)
+        if any(a.route_control for a in adapters.values()):
+            return manual
+        return replace(manual, planner=False, controller=False)
 
     def enabled(self):
         return [key for key, value in asdict(self).items() if value]
@@ -58,6 +69,42 @@ class Exploration:
         self.reviews = []
         self.routes = []
         self.approach = None
+        self.player = self.snapshot = self.play_summary = None
+        self.players = {}
+        self.sealed = False
+
+    def play(self, adapters, handoff, graph, readbacks, execute, room):
+        if self.sealed or not self.features.autonomy:
+            return
+        diagnosis = handoff.get("diagnosis", {})
+        updated = diagnosis.get("progression_audit", {}).get("play_goals")
+        goals = updated or diagnosis.get("play_goals")
+        for tool, context in handoff.get("input_context", {}).items():
+            adapter = adapters.get(tool)
+            if not adapter or not adapter.skill_book or not adapter.route_control:
+                continue
+            rows = [r for r in readbacks.values() if r.spec["tool"] == tool]
+            book = adapter.skill_book(self.contract, context, rows, compound=self.features.skills)
+            if not book:
+                continue
+            scope = tool, book.launch["project"], book.launch["scene"]
+            if scope not in self.players:
+                self.players[scope] = AutonomousPlay(self.features, self.contract, graph, book, goals, self.log)
+            self.player = self.players[scope]
+            if updated and (revision := proposed(self.contract, updated)) and revision != self.player.mission.goals:
+                self.player.retarget(updated)
+            self.play_summary = self.player.run(adapter, context, readbacks, execute, room, limit=3)
+            return self.play_summary
+
+    def seal_play(self, readbacks):
+        if self.player and not self.sealed:
+            self.play_summary = self.player.brief(readbacks)
+            self.snapshot = self._launches()
+        self.sealed = True
+
+    def _launches(self):
+        return {"autonomous": self.player.export() if self.player else None,
+                "other_launches": [p.export() for p in self.players.values() if p is not self.player]}
 
     def guidance(self, adapters):
         if not (self.features.planner or self.features.controller):
@@ -154,6 +201,8 @@ class Exploration:
             result["transitions"] = brief
         if self.approach:
             result["diagnostic_approach"] = self.approach
+        if self.play_summary:
+            result["autonomous_play"] = self.play_summary
         if best := self.preferred(readbacks):
             result["pre_edit_event"] = best.event
             if best.event in self.attempts:
@@ -263,10 +312,15 @@ class Exploration:
         return feedback
 
     def usage(self):
+        totals = Counter()
+        for player in self.players.values():
+            totals.update(player.stats)
         return {"enabled": self.features.enabled(), "route_requests": len(self.routes),
+                "autonomous": dict(totals),
                 "route_observations": len(self.attempts), "local_retries": self.retries,
                 "semantic_reviews": len(self.reviews), "memory": self.memory.brief()}
 
     def export(self):
-        return {"schema": 1, "usage": self.usage(), "pre_edit": self.memory.export(), "approach": self.approach,
+        return {"schema": 2, "usage": self.usage(), "pre_edit": self.memory.export(), "approach": self.approach,
+                **(self.snapshot or self._launches()),
                 "routes": self.routes, "reviews": self.reviews}

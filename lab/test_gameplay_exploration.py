@@ -92,7 +92,7 @@ class RouteTests(unittest.TestCase):
                        Limits(native_calls=native, calls=22, revisions=0), self.root,
                        guided_repair=True, reflection_policy="interaction-review")
 
-    def test_six_exclusions_and_no_graph(self):
+    def test_component_exclusions_and_no_graph(self):
         for excluded in [*exploration.COMPONENTS, "all"]:
             args = parser().parse_args(["project", "--source", str(self.root), "--guided-repair",
                                         "--reflection-policy", "interaction-review", "--godot-image", "mock",
@@ -107,7 +107,8 @@ class RouteTests(unittest.TestCase):
         args.without_exploration = ["prediction"]
         modules = assemble(args, self.root)
         self.assertIsNone(modules.graph)
-        self.assertEqual(set(modules.exploration.enabled()), {"planner", "controller", "handoff", "semantics"})
+        self.assertEqual(set(modules.exploration.enabled()), set(exploration.COMPONENTS)
+                         - {"memory", "grounding", "prediction"})
         self.assertIsNone(self.harness([], disabled=["all"]).explorer)
         self.assertEqual(exploration.Features().available({"read": replay_review.InteractionReplay(
             godot.planned_interaction, godot.interaction_samples)}).enabled(),
@@ -252,7 +253,9 @@ class RouteTests(unittest.TestCase):
         usage = h.usage()
         (self.root / "usage.json").write_text(json.dumps(usage))
         (self.root / "exploration.json").write_text(json.dumps(h.explorer.export()))
-        receipt = {"exploration": {"enabled": list(exploration.COMPONENTS)}}
+        # This adapter accepts explicit routes but has no autonomous skill factory.
+        receipt = {"exploration": {"enabled": ["memory", "planner", "controller", "prediction",
+                                              "semantics", "handoff"]}}
         result = metrics(self.root, receipt)
         self.assertEqual((result["native_calls"], result["local_retries"], result["handoffs"]), (3, 1, 1))
         self.assertEqual(result["prior_predictions"], 1)

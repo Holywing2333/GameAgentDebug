@@ -1,0 +1,243 @@
+"""Closed-loop play on an unedited launch. No model calls or scoring authority."""
+from collections import Counter
+import json
+
+from . import evidence, skills, strategy
+from .behavior_links import BehaviorLinks
+from .dynamics import Dynamics
+from .path_search import PathSearch
+from .replay import normalize_steps
+
+
+def _different(source, destination):
+    return [k for k in destination if k in source and evidence.replay_match(source[k], destination[k]) is not True]
+
+
+class AutonomousPlay:
+    """Keep one search and one dynamics model per project, launch and revision."""
+
+    def __init__(self, features, contract, graph, book, goals, log):
+        self.flags, self.contract, self.book, self.log = features, contract, book, log
+        self.scope = (book.tool, book.launch["project"], book.launch["scene"])
+        self.links = BehaviorLinks(graph if features.grounding else None)
+        self.model = Dynamics(effects=features.effects, prediction=features.prediction)
+        self.search = PathSearch(memory=features.memory, planner=features.planner, search=features.search)
+        self.mission = strategy.Mission(contract, goals, book.fields)
+        book.configure(contract, self.mission, self.links.signals())
+        self.initial = {"@scene": book.launch["scene"]}
+        self.plans, self.seen = [], set()
+        self.best = None
+        self.stats = Counter()
+        self.completed = False
+
+    def retarget(self, goals):
+        self.mission = strategy.Mission(self.contract, goals, self.book.fields)
+        self.book.configure(self.contract, self.mission, self.links.signals())
+        self.best, self.completed = None, False
+        self.log("autonomous_retarget", mission=self.mission.brief())
+
+    def _learn(self, source, action, target, event):
+        duration = sum(s.get("frames", s.get("wait", 0)) for s in self.book.options[action])
+        self.search.observe(source, action, target, event, cost=1 + duration/self.book.hz)
+        self.model.observe(source, action, target, event)
+        self.links.observe(source, action, target, event)
+        self.stats["measured_edges"] += 1
+
+    def ingest(self, rows):
+        """Model-driven replays may teach an exact skill with two measured endpoints."""
+        for row in rows:
+            if row.event in self.seen or row.calibration or not row.input_samples or skills.scope(row) != self.scope:
+                continue
+            self.seen.add(row.event)
+            steps = normalize_steps(row.spec["args"]["steps"])
+            if any("call" in s for s in steps):
+                continue
+            data = json.loads(row.output)
+            fired = {e["step"] for e in data["input_events"]}
+            skipped = {e["step"] for e in data.get("skipped_steps", [])}
+            aligned = {row.samples[j]["step"] for j in row.input_samples}
+            # An outstanding press can span samples. A tap while another key
+            # is held must never teach the effect of the tap in isolation.
+            checkpoints, held = [], set()
+            for i, step in enumerate(steps):
+                if "action" in step:
+                    (held.add if step.get("pressed", True) else held.discard)(step["action"])
+                if "observe" in step:
+                    checkpoints.append((i, bool(held)))
+            for (start, busy), (end, pending) in zip(checkpoints, checkpoints[1:]):
+                if busy or pending or end not in aligned:
+                    continue
+                presses = {i for i in range(start+1, end)
+                           if "input" in steps[i] or ("action" in steps[i] and steps[i].get("pressed", True))}
+                if not presses or not presses <= fired or not skipped.isdisjoint(range(start, end+1)):
+                    continue
+                name = self.book.recognize(steps[start+1:end])
+                if not name:
+                    continue
+                before, after = skills.state_at(row, start), skills.state_at(row, end)
+                if before and after:
+                    self._learn(before, name, after, row.event)
+                    if start == 0:
+                        self.initial = before
+
+    def decide(self):
+        mission, book = self.mission, self.book
+        use_prefix = self.flags.memory and self.flags.planner
+        prefix = mission.prefix if use_prefix else []
+        history = mission.states if use_prefix else []
+        state = history[-1] if history else self.initial
+        target = mission.target()
+        actions = book.controls(mission, use_prefix=use_prefix)
+        navigation = book.navigation and not any(book.navigation in p["actions"] for p in self.plans)
+
+        def hints(current):
+            # Unread but addressable guards have unknown values, never assumed true.
+            fields = {**dict.fromkeys(book.fields), **current}
+            advice = self.links.advice(fields, target, actions)
+            if navigation:
+                advice[book.navigation] = 1.
+            return advice
+
+        options = dict(max_depth=max(1, 7-len(prefix)), duration_variants=book.duration_variants)
+        plan = self.search.choose(state, target, actions, self.model, hints, **options)
+        if plan and not plan["actions"] and target:
+            # A matching launch is not a witnessed goal. Seek a measured contrast.
+            plan = self.search.choose(state, {}, actions, self.model, hints, **options)
+        if not plan or not plan["actions"]:
+            return
+        controls = prefix + plan["actions"]
+        states = history + plan["states"]
+        current = states[-2] if len(states) > 1 else state
+        advice = hints(current)
+        if (self.flags.controller and self.flags.skills and plan["reason"] == "probe"
+                and not advice and not plan["subgoals"] and controls[-1] in book.keys
+                and not any(s["kind"] == "forecast" for s in plan["predicted"][:-1])
+                and (not states[-1] or states[-1] == current)):
+            watch = {k: current[k] for k in ["@scene", *book.fields] if k in current}
+            others = [a for a in self.search.untried(current, book.keys) if a != controls[-1]
+                      and not self.model.predict(current, a)["blocked"]]
+            extra = others[:min(3, max(0, 7-len(controls)))]
+            if extra and any(k != "@scene" for k in watch):
+                plan["alternatives"] = dict(start=len(controls)-1, while_unchanged=watch)
+                controls.extend(extra)
+                states.extend([None] * len(extra))
+        trial = book.compile(controls, states, feedback=self.flags.controller, initial=self.initial,
+                             alternatives=plan.get("alternatives"))
+        plan.update(actions=controls, states=states, start=state, target=target,
+                    confirmed_prefix=len(prefix), advice=advice)
+        if self.flags.prediction:
+            # Conditional alternatives are not an unconditional rollout.
+            end = plan["alternatives"]["start"]+1 if "alternatives" in plan else len(controls)
+            plan["forecast"] = self.model.rollout(state, controls[len(prefix):end])
+        return plan, trial
+
+    def record(self, plan, trial, row):
+        self.seen.add(row.event)
+        measured = list(trial.measurements(row))
+        actions, states = [], []
+        for before, action, after in measured:
+            self._learn(before, action, after, row.event)
+            actions.append(action)
+            states.append(after)
+        if measured:
+            self.initial = measured[0][0]
+        plan.update(observation_id=row.event, measured=states, executed=actions)
+        if not states:
+            self.search.failed(self.initial, trial.actions[0], row.event)
+            if plan["confirmed_prefix"]:
+                self.mission.update([], [], row.event, replaying=True)
+            self.stats["unmeasured"] += 1
+            return
+        requested = set(trial.spec["args"]["steps"][0]["observe"]) | {"@scene"}
+        stop = plan.get("alternatives", {}).get("start", len(trial.actions))
+        drift = next((i for i, (expected, actual) in enumerate(zip(plan["states"][:stop], states))
+                      if expected and any(k not in actual or evidence.replay_match(actual[k], expected[k]) is not True
+                                          for k in requested.intersection(expected))), None)
+        if drift is not None:
+            plan["drift"] = drift
+            self.stats["forecast_misses"] += 1
+            if len(actions) < len(trial.actions) or plan["reason"] in ("observed_path", "predicted_path"):
+                self.search.failed(measured[drift][0], actions[drift], row.event)
+        if len(actions) < len(trial.actions):
+            self.stats["cutoffs"] += 1
+            if len(actions) > stop:
+                self.stats["probe_stops"] += 1
+                plan["probe_stop"] = len(actions)-1
+            elif drift is None:
+                self.search.failed(states[-1], trial.actions[len(actions)], row.event)
+        self.mission.update(actions, states, row.event, replaying=bool(plan["confirmed_prefix"]))
+        self.completed = bool(self.mission.goals and self.mission.depth == len(self.mission.goals))
+        changed = list(dict.fromkeys(k for before, _, after in measured for k in _different(before, after)))
+        rank = (self.mission.depth, len(changed), len(actions), row.event)
+        if self.best is None or rank > self.best[0]:
+            self.best = rank, row.event
+        plan.update(changed=changed, depth=self.mission.depth)
+        self.stats["confirmed_steps"] += len(actions)
+        self.log("autonomous_observation", observation_id=row.event, measured=actions, changed=changed,
+                 drift=drift, cut_off=len(actions) < len(trial.actions), goals_reached=self.mission.depth)
+
+    def run(self, adapter, context, readbacks, execute, room, limit):
+        def local_rows():
+            return [r for r in readbacks.values() if skills.scope(r) == self.scope]
+
+        self.ingest(local_rows())
+        for _ in range(limit):
+            if self.completed:
+                break
+            self.book.refresh(self.contract, context, local_rows())
+            picked = self.decide()
+            if not picked:
+                break
+            plan, trial = picked
+            if not room(trial.spec):
+                self.log("autonomous_deferred", reason="native_reserve")
+                break
+            try:
+                valid = adapter.planned(trial.spec["args"])
+            except ValueError as error:
+                self.log("autonomous_deferred", reason=str(error)[:240])
+                break
+            if not valid:
+                break
+            self.log("autonomous_plan", actions=trial.actions, target=plan["target"], reason=plan["reason"],
+                     provenance=plan["provenance"], subgoals=plan["subgoals"],
+                     predicted=plan["states"], advice=plan["advice"], alternatives=plan.get("alternatives"))
+            self.plans.append(plan)
+            self.stats["attempts"] += 1
+            self.stats["multi_step"] += int(len(trial.actions) > 1)
+            self.stats["supported_forecasts"] += sum(bool(v["support"]) for v in plan.get("forecast", ()))
+            self.stats["regressions"] += len(plan["subgoals"])
+            self.stats["composed"] += int(plan["composed"])
+            feedback = execute(trial.spec, False)
+            event = feedback.get("replay_readback", {}).get("observation_id")
+            if event not in readbacks:
+                self.stats["unmeasured"] += 1
+                self.log("autonomous_unmeasured", actions=trial.actions)
+                break
+            self.record(plan, trial, readbacks[event])
+            if not self.flags.controller:
+                break
+        return self.brief(readbacks)
+
+    def brief(self, readbacks):
+        result = dict(mission=self.mission.brief(), attempts=len(self.plans),
+                      instruction="Only real inputs and measurements can support a check. "
+                                  "A reached planning goal is a hypothesis. Verify its public meaning.")
+        if self.best:
+            row = readbacks[self.best[1]]
+            result.update(measured=row.brief(), replay=row.spec)
+        if self.plans:
+            result["last_decision"] = {k: v for k, v in self.plans[-1].items()
+                                       if k in ("reason", "actions", "executed", "changed", "drift", "observation_id")}
+        focus = self.mission.target()
+        if not focus and self.mission.goals:
+            last = self.mission.goals[-1]
+            focus = {last.signal: last.expect}
+        if links := self.links.brief(focus):
+            result["source_leads"] = links
+        return result
+
+    def export(self):
+        return dict(scope=self.scope, stats=dict(self.stats), mission=self.mission.brief(),
+                    skills=self.book.options, graph=self.search.export(), dynamics=self.model.export(),
+                    links=self.links.export(), plans=self.plans)

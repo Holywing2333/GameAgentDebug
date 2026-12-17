@@ -155,6 +155,8 @@ class InteractionReplay:
     route_control: bool = False
     # Derive an optional diagnostic from public text and this adapter's own readbacks.
     approach_probe: Callable | None = None
+    # Optional engine-specific factory for autonomous pre-edit experiments.
+    skill_book: Callable | None = None
 
 
 @dataclass(frozen=True)

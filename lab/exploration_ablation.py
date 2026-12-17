@@ -1,5 +1,6 @@
 """Plan or audit a matched exploration ablation locally. Never starts a solver."""
 
+from collections import Counter
 import argparse
 import json
 from pathlib import Path
@@ -36,6 +37,24 @@ def metrics(run, receipt):
         raise ValueError("Unexpected transition records")
     events = [json.loads(line) for line in (run / "events.jsonl").read_bytes().splitlines() if line.strip()]
     visits = [e for e in events if e["kind"] == "route_observed"]
+    launches = list(report.get("other_launches", []))
+    if report.get("autonomous"):
+        launches.append(report["autonomous"])
+    plans = [p for local in launches for p in local["plans"]]
+    issued = [e for e in events if e["kind"] == "autonomous_plan"]
+    guards = sum(len(local["dynamics"].get("prerequisites", {})) for local in launches)
+    links = sum(len(local["links"].get("observations", [])) for local in launches)
+    if (len(issued) != len(plans) or len(plans) != counts.get("autonomous", {}).get("attempts", 0)
+            or Counter(tuple(p["actions"]) for p in plans) != Counter(tuple(e["actions"]) for e in issued)
+            or launches and "autonomy" not in enabled
+            or any(local["graph"]["edges"] for local in launches) and "memory" not in enabled
+            or any(p["confirmed_prefix"] for p in plans) and not {"memory", "planner"} <= enabled
+            or any("alternatives" in p for p in plans) and not {"controller", "skills", "planner"} <= enabled
+            or any(p["provenance"] for p in plans) and "search" not in enabled
+            or guards and "effects" not in enabled
+            or any("forecast" in p for p in plans) and "prediction" not in enabled
+            or links and "grounding" not in enabled):
+        raise ValueError("Autonomous play disagrees with the execution trace or component switches")
     diagnostics = [v for v in visits if v.get("diagnostic")]
     semantic = [e for e in events if e["kind"] == "semantic_review"]
     transfers = sum(e["kind"] == "exploration_handoff" for e in events)
@@ -57,6 +76,14 @@ def metrics(run, receipt):
                 local_retries=counts.get("local_retries", 0),
                 reused_prefixes=sum(v["prefix_event"] is not None for v in visits),
                 diagnostic_approaches=len(diagnostics),
+                autonomous_attempts=len(plans), autonomous_steps=counts.get("autonomous", {}).get("confirmed_steps", 0),
+                learned_guards=guards, linked_effects=links,
+                conditional_probes=sum("alternatives" in p for p in plans),
+                stopped_probes=sum("probe_stop" in p for p in plans),
+                mixed_trace_plans=sum(p["composed"] for p in plans),
+                forecast_plans=sum(p["reason"] == "predicted_path" for p in plans),
+                forecast_support=sum(bool(s["support"]) for p in plans for s in p.get("forecast", [])),
+                multi_step_plans=sum(len(p["actions"]) > 1 for p in plans),
                 proposed_routes_reached=sum(v["first_unmet"] is None and not v.get("diagnostic") for v in visits),
                 prior_predictions=sum(f["prior_count"] > 0 for f in forecasts),
                 positive_excess=sum(f["excess"] > 0 for f in forecasts),

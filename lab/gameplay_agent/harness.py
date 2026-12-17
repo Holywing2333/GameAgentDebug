@@ -10,7 +10,7 @@ import re
 import time
 from typing import Callable
 
-from . import behavior, evidence, exploration, reflection, replay_review, role_handoff
+from . import behavior, evidence, exploration, reflection, replay_review, role_handoff, strategy
 from .edit_delta import EditGuard
 from .evidence_graph import compact_arguments, request_key
 from .graph_sources import EXTRACTORS, relative
@@ -615,6 +615,9 @@ class Harness:
         report_system = (f"{identity} {role.instruction}\nThis turn is reserved for the final report. "
                          'Return a single JSON object with a "report" field. Use observations already gathered. '
                          "Keep the report short, explicitly state uncertainty, and omit tool actions.")
+        if self.explorer and self.explorer.features.autonomy and name in ("diagnose", "progression"):
+            system += strategy.GUIDANCE
+            report_system += strategy.GUIDANCE
         if name == "interaction_objective" and isinstance(handoff.get("objectives"), dict):
             report_system += " Allowed objective values for this call: " + encode(list(handoff["objectives"]))
             if self.guided_repair:
@@ -847,13 +850,23 @@ class Harness:
             report_turns = 0  # A tight repair budget still allows one persistent action.
         warned_checks = set()
         sampled_structure = False
-        if (name == "reproduce" and self.explorer and "previous_gap" in handoff and allowance >= 2):
+        if name == "reproduce" and self.explorer and allowance >= 2:
             # Keep a fresh baseline attempt as well as the ordinary verification reserve.
-            probe = self.explorer.recover_approach(
-                self.interactions, handoff.get("input_context", {}), self.baseline_readbacks, result,
-                lambda spec: route_room(spec, extra=1))
-            if probe:
-                prefix[1] = {"role": "user", "content": encode({**context, "diagnostic_approach": probe})}
+            def autonomous_room(spec):
+                return route_room(spec, extra=1)
+
+            play = self.explorer.play(self.interactions, handoff, self.graph,
+                                      self.baseline_readbacks, result, autonomous_room)
+            if play and play["attempts"]:
+                prefix[1] = {"role": "user", "content": encode({**context, "autonomous_play": play})}
+                if play.get("measured"):
+                    reserved_replay.clear()
+            elif "previous_gap" in handoff and not any(a.skill_book for a in self.interactions.values()):
+                probe = self.explorer.recover_approach(
+                    self.interactions, handoff.get("input_context", {}), self.baseline_readbacks, result,
+                    autonomous_room)
+                if probe:
+                    prefix[1] = {"role": "user", "content": encode({**context, "diagnostic_approach": probe})}
         decision_recovery = False
         for i in range(allowance + 1):
             if i == allowance and not decision_recovery:
@@ -1394,6 +1407,10 @@ class Harness:
         if adapter.discover_scene is None:
             return None
         args = adapter.discover_scene(context, references)
+        if (args is None and self.explorer and self.explorer.features.autonomy and adapter.skill_book
+                and context.get("main_scene") and context["main_scene"] in context.get("scenes", ())
+                and self.contract.documented_actions(context.get("declared_input_actions", ()))):
+            args = adapter.discover_scene(context, [context["main_scene"]])
         if args is None:
             return None
         if adapter.survey_on_read and args.get("scene") and self.write_journal is None:
@@ -1693,6 +1710,8 @@ class Harness:
         start = self.observation_id
         report = self.stage("progression", {
             "public_progression": references,
+            **({"public_contract": self.contract.brief(), "previous_goals": plan.get("play_goals", [])}
+               if self.explorer and self.explorer.features.autonomy else {}),
             "initial_diagnosis": plan.get("summary"),
             "local_reproduction": plan.get("reproduction", {}),
             "scene_candidates": scene_candidates,
@@ -1716,6 +1735,8 @@ class Harness:
             audit["scene_contrasts"] = contrasts
         if report and isinstance(report.get("summary"), str):
             audit["summary"] = report["summary"][:1600]
+        if report and self.explorer and self.explorer.features.autonomy and isinstance(report.get("play_goals"), list):
+            audit["play_goals"] = report["play_goals"][:6]
         self.log("progression_audit", **audit)
         return audit
 
@@ -1991,6 +2012,7 @@ class Harness:
         self.frozen_checks = tuple(plan["checks"])
         self.pending_checks = ()
         if self.explorer:
+            self.explorer.seal_play(self.baseline_readbacks)
             self.explorer.baseline = tuple(before)
             if guide := self.explorer.handoff(self.baseline_readbacks):
                 plan["exploration"] = guide

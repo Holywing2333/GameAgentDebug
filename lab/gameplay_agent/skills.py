@@ -1,0 +1,222 @@
+"""Ground replay skills in declared player controls and an observed launch."""
+from dataclasses import dataclass
+import json
+import math
+
+from . import approach, behavior, evidence
+from .godot import MAX_READS
+from .replay import MAX_STEP_FRAMES, normalize_steps
+
+
+def addresses(data):
+    for node, fields in data.get("scene_properties", {}).items():
+        for name in fields:
+            yield f"{node}:{name}"
+
+
+def scope(row):
+    args = row.spec["args"]
+    data = json.loads(row.output)
+    return (row.spec["tool"], data.get("resolved_project", args.get("project", ".")),
+            data.get("resolved_scene", args.get("scene")))
+
+
+def reading_key(sample):
+    name = sample["property"]
+    return name if name == "@scene" else sample["node"] + ":" + name
+
+
+def state_at(row, step):
+    samples = [s for s in row.samples.values() if s["step"] == step]
+    state = {reading_key(s): s["value"] for s in samples if "value" in s and s["property"] not in
+             ("@game_seconds", "@physics_tick", "name") and s["property"] not in behavior.GEOMETRY}
+    if samples and samples[0].get("scene"):
+        state["@scene"] = samples[0]["scene"]
+    return state
+
+
+def _read(key):
+    if key == "@scene":
+        return {"observe": key}
+    node, field = key.rsplit(":", 1)
+    return {"node": node, "observe": field}
+
+
+@dataclass
+class Trial:
+    spec: dict
+    actions: list
+    checkpoints: list
+    boundaries: list
+
+    def measurements(self, row):
+        data = json.loads(row.output)
+        fired = {e["step"] for e in data["input_events"]}
+        skipped = {e["step"] for e in data.get("skipped_steps", [])}
+        aligned = {row.samples[i]["step"] for i in row.input_samples or ()}
+        controls = self.spec["args"]["steps"]
+        before = state_at(row, 0)
+        for action, (start, end), step in zip(self.actions, self.boundaries, self.checkpoints, strict=True):
+            if step not in aligned or any(i in skipped for i in range(start, end)):
+                break
+            if any(("input" in controls[i] or "steer" in controls[i]) and i not in fired for i in range(start, end)):
+                break
+            after = state_at(row, step)
+            if not before or not after:
+                break
+            yield before, action, after
+            before = after
+
+
+class SkillBook:
+    """The adapter owns mechanics. The search layer sees opaque IDs."""
+
+    def __init__(self, tool, launch, keys, hz, fields, *, compound):
+        self.tool, self.launch, self.hz = tool, launch, hz
+        self.compound = compound
+        self.fields = list(dict.fromkeys(fields))
+        self.focus = []
+        self.keys = keys
+        self.duration_variants = {"hold:" + k for k in keys} if compound else set()
+        self.options = {key: [{"input": [key], "frames": max(1, round(hz/6))}] for key in keys}
+        self.navigation = None
+        self.interval = None
+        self.learned = []
+
+    def configure(self, contract, mission, hints):
+        self.focus = [g.signal for g in mission.goals if g.signal != "@scene"]
+        words = set().union(*(behavior._words(contract.line(i)) for i in contract.goals))
+        self.fields.sort(key=lambda k: (not bool(behavior._words(k.rsplit(":", 1)[-1]) & words),
+                                        k.rsplit(":", 1)[-1] not in hints, not k.startswith(".:")))
+        self.fields = list(dict.fromkeys(self.focus + self.fields))[:6]
+        if not self.compound:
+            return
+        duration = max((behavior.minimum_seconds(contract.line(i)) for i in contract.goals), default=0)
+        if duration and 0 < duration * self.hz <= MAX_STEP_FRAMES:
+            self.interval = math.ceil(duration * self.hz)
+            self.options["wait:interval"] = [{"wait": self.interval}]
+        for key in self.keys:
+            self.options["hold:" + key] = [{"input": [key], "frames": self.hz}]
+            if self.interval:
+                self.options["sustain:" + key] = [{"input": [key], "frames": self.interval}]
+
+    def recognize(self, steps):
+        """A sequence with no intervening samples is one effect, not a set of independent causes."""
+        if not steps or len(steps) > 12:
+            return
+        held, pressed = set(), False
+        for step in steps:
+            if set(step) == {"input", "frames"} and not held:
+                if not set(step["input"]) <= set(self.keys):
+                    return
+                pressed = True
+            elif "action" in step and step.keys() <= {"action", "pressed", "frames"} and step["action"] in self.keys:
+                if step.get("pressed", True):
+                    held.add(step["action"])
+                    pressed = True
+                elif step["action"] in held:
+                    held.remove(step["action"])
+                else:
+                    return
+            elif set(step) != {"wait"}:
+                return
+        if held or not pressed:
+            return
+        for name, option in self.options.items():
+            if option == steps:
+                return name
+        if self.compound and len(self.learned) < 12:
+            name = f"replay:{len(self.learned)}"
+            self.learned.append(name)
+            self.options[name] = steps
+            return name
+
+    def refresh(self, contract, context, rows):
+        if self.compound and not self.navigation:
+            proposal = approach.propose(contract, context, rows)
+            if proposal:
+                steps = proposal["steps"]
+                self.navigation = "approach:" + steps[0]["steer"]["target"]
+                self.options[self.navigation] = steps
+        if rows:
+            post = json.loads(rows[-1].output).get("after_steering", {})
+            novel = [x for x in addresses(post) if x not in self.fields]
+            self.fields.extend(novel[:max(0, 7-len(self.fields))])
+
+    def controls(self, mission, *, use_prefix=True):
+        result = list(self.keys)
+        if self.navigation:
+            result.insert(0, self.navigation)
+        if self.compound:
+            holds = ["hold:" + name for name in self.keys]
+            if self.interval and mission.prefix and use_prefix:
+                result = ["wait:interval", *result, *("sustain:" + k for k in self.keys), *holds]
+            else:
+                result.extend(holds)
+            result.extend(self.learned)
+        return result
+
+    def compile(self, actions, states, *, feedback, initial=None, alternatives=None):
+        group = {"observe": [".:@scene", *self.fields]}
+        steps, checkpoints, boundaries = [group], [], []
+        guards = []
+        for i, action in enumerate(actions):
+            start = len(steps)
+            steps.extend(self.options[action])
+            boundaries.append((start, len(steps)))
+            checkpoints.append(len(steps))
+            steps.append(group)
+            if not feedback or i == len(actions)-1:
+                continue
+            if alternatives and i >= alternatives["start"]:
+                # The next probe is allowed only while the measured context
+                # still agrees with the one for which it was selected.
+                for key, value in alternatives["while_unchanged"].items():
+                    steps.append({**_read(key), "proceed_if": value})
+                    guards.append(key)
+                continue
+            if i >= len(states) or not states[i]:
+                continue
+            last = states[i-1] if i and states[i-1] else initial or {}
+            expected = states[i]
+            for key in ["@scene", *self.fields]:
+                if key not in expected or key.endswith((".x", ".y")):
+                    continue
+                if key != "@scene" and key in last and evidence.replay_match(last[key], expected[key]) is True:
+                    continue
+                steps.append({**_read(key), "proceed_if": expected[key]})
+                guards.append(key)
+        # Spend the read budget on gates first. A single shared projection
+        # keeps adjacent checkpoints comparable even on a long route.
+        width = (MAX_READS - len(guards)) // (1 + len(actions))
+        if len(group["observe"]) > width:
+            priority = dict.fromkeys([*self.focus, *guards, *self.fields])
+            group["observe"] = [".:@scene", *[k for k in priority if k != "@scene"][:max(0, width-1)]]
+        args = dict(self.launch, steps=steps, allow_partial=True, sample_bodies=True)
+        return Trial({"tool": self.tool, "args": args}, actions, checkpoints, boundaries)
+
+
+def godot_skills(contract, context, rows, *, compound=True):
+    if not rows:
+        return
+    tool, project, scene = scope(rows[-1])
+    if not scene or project != context.get("project", "."):
+        return
+    same = [r for r in rows if scope(r) == (tool, project, scene)
+            and not any("call" in s for s in normalize_steps(r.spec["args"]["steps"]))]
+    records = [json.loads(r.output) for r in same]
+    keys = contract.documented_actions(context.get("declared_input_actions", []))
+    declared = next((r["input_actions"] for r in reversed(records) if r.get("input_actions")), [])
+    keys = [key for key in keys if key in declared]
+    hz = context.get("project_ticks_per_second")
+    if not keys or type(hz) is not int or hz < 1:
+        return
+    fields = [a for data in records for a in addresses(data)]
+    fields.extend(reading_key(s) for r in same for s in r.samples.values()
+                  if s["property"].isidentifier() and s["property"] != "name")
+    for data in records:
+        actors = [m for m in data.get("scene_landmarks", ()) if m.get("class") == "CharacterBody2D"]
+        if len(actors) == 1:
+            fields.extend(actors[0]["node"] + ":global_position." + axis for axis in "xy")
+            break
+    return SkillBook(tool, dict(project=project, scene=scene), keys[:16], hz, fields, compound=compound)

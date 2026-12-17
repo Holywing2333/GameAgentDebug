@@ -6,7 +6,7 @@
 
 [快速开始](#快速开始) · [使用指南](docs/project-guide.md) · [架构与流程](docs/gameplay-agent-architecture.md) · [知识图谱消融](docs/four-arm-study.md)
 
-**0.8.2** 补充角色位移观测，在编辑前检查同一条件的多项输入，并在补修末轮保留修改或维持原候选的选择。启用 `--guided-repair --reflection-policy interaction-review` 后，局部提案与普通编辑接受同一组复测。详见[运行方式、证据等级及边界](docs/behavior-verification.md)。本版尚未进行新一轮官方评测。
+**0.9.0** 加入[长流程探索与六项消融](docs/exploration.md)。使用 `--guided-repair --reflection-policy interaction-review` 和 Godot 适配器时，复现角色可提交目标和前置条件。控制器在游戏中核对条件，复用经实测的操作，遇到阻塞时切换方案。判定仍须通过[独立行为核验](docs/behavior-verification.md)。当前验证限于本地测试，尚无本版官方成绩。
 
 ## 快速开始
 
@@ -43,10 +43,13 @@ flowchart TB
         direction TB
         subgraph TEAM["角色协作"]
             direction LR
-            DIAG["定位 Agent<br/>只读"] -->|假设与检查| FIX["修复 Agent<br/>候选写入"]
+            DIAG["定位 Agent<br/>只读"] -->|假设与检查| PLAY["复现 Agent<br/>适配器可用时"]
+            PLAY -->|实测前提和故障| FIX["修复 Agent<br/>候选写入"]
             FIX -->|按需交接候选与读数| REVIEW["复核 Agent<br/>只读"]
         end
         MEMORY["共享证据图<br/>冻结检查与版本"]
+        PLAY <-->|规划与重放| ROUTES["状态转移图与本地控制器<br/>预测偏差仅用于探索"]
+        ROUTES -->|动作与实测状态| MEMORY
         ROUTER["反思控制<br/>复修子目标与回退"]
         subgraph ADAPTERS["可替换适配"]
             direction LR
@@ -64,8 +67,8 @@ flowchart TB
     classDef roles fill:#e7f1ff,stroke:#6186b7,color:#193255
     classDef knowledge fill:#e4f2ee,stroke:#558e80,color:#153d35
     class INPUT,RESULT,TOOLS,MODELS neutral
-    class DIAG,FIX,REVIEW roles
-    class MEMORY,ROUTER knowledge
+    class DIAG,PLAY,FIX,REVIEW roles
+    class MEMORY,ROUTER,ROUTES knowledge
     style HARNESS fill:#f7fafc,stroke:#9bacc0,color:#25364b
     style TEAM fill:#f1f6fb,stroke:#b7c5d6,color:#25364b
     style ADAPTERS fill:#f4f7fa,stroke:#b7c5d6,color:#25364b
@@ -104,6 +107,6 @@ python -B lab/gameplay_ablation.py --study four --plan
 
 ## 看懂一次修复
 
-`experiment.json` 记录候选位置、可复现输入和验证摘要，`changes.json` 给出按实际文件字节核对的变更。使用 `diagnosis_and_repair.json` 和 `evidence_graph.json` 可以追查为何修改这一处、哪些回归已复测、哪个候选被保留。源工程保留原样。
+`experiment.json` 记录候选位置、可复现输入和验证摘要，`changes.json` 给出按实际文件字节核对的变更。使用 `diagnosis_and_repair.json` 和 `evidence_graph.json` 可以追查为何修改这一处、哪些回归已复测、哪个候选被保留。启用探索时，`exploration.json` 记录修改前的状态转移、规划尝试和各阶段的语义核查。源工程保留原样。
 
 维护和扩展见 [插件接口与验证](docs/gameplay-agent-architecture.md#4-插件接口)。独立评分与配对对照见 [评测适配手册](lab/三基准分段实验运行手册.md#7-自研多智能体-agent-的接入与消融)。

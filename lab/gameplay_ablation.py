@@ -61,6 +61,9 @@ def effort(events, *, graph_disabled=False):
     for number, event in enumerate(events, 1):
         require(event["eid"] == number, "Non-contiguous events")
         if graph_disabled:
+            require(not (event["kind"] == "transition_observed" and "transitions" in event)
+                    and not (event["kind"] == "route_observed" and event.get("prefix_event") is not None),
+                    "Transition memory in the no-graph arm")
             require(event["kind"] != "role_evidence" and not (
                 event["kind"] == "tool_call" and event.get("tool") == "query_evidence" and event.get("ok")
             ), "Graph event in the no-graph arm")

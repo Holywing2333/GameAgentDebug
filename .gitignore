@@ -11,6 +11,7 @@
 
 /docs/*
 !/docs/gameplay-agent-architecture.md
+!/docs/exploration.md
 !/docs/behavior-verification.md
 !/docs/project-guide.md
 !/docs/three-arm-study.md
@@ -28,6 +29,7 @@
 !/lab/run_gameplay_agent.py
 !/lab/gameplay_agent_results.py
 !/lab/gameplay_ablation.py
+!/lab/exploration_ablation.py
 !/lab/three_arm.json
 !/lab/four_arm.json
 !/lab/calibrate.py

@@ -1,0 +1,97 @@
+"""Plan or audit a matched exploration ablation locally. Never starts a solver."""
+
+import argparse
+import json
+from pathlib import Path
+
+from gameplay_agent.exploration import COMPONENTS
+
+PAIRED_FIELDS = ("version", "agent_files", "plugins", "benchmark", "task", "visible_input", "prompt_sha256",
+                 "engine", "provider", "model", "base_url", "api_format", "api_options", "limits",
+                 "single", "review", "guided_repair", "reflection_policy", "probe_policy",
+                 "graph_excluded_sources", "evidence_graph", "ownership", "disabled_tools", "tools",
+                 "developer_checks", "godot_sha256", "godot_image", "component_trial_adapters",
+                 "scene_trials", "scene_contrast_adapters")
+
+
+def matrix():
+    """Arguments to append to one frozen guided interaction command."""
+    return {"full": [], **{"without_" + name: ["--without-exploration", name] for name in (*COMPONENTS, "all")}}
+
+
+def _read(run, name):
+    return json.loads((run / name).read_text(encoding="utf-8-sig"))
+
+
+def metrics(run, receipt):
+    enabled = set(receipt["exploration"]["enabled"])
+    usage = _read(run, "usage.json")
+    report = _read(run, "exploration.json") if enabled else {}
+    counts = usage.get("exploration", {})
+    if set(counts.get("enabled", [])) != enabled or counts != report.get("usage", {}):
+        raise ValueError("Inconsistent active components")
+    data = report.get("pre_edit", {})
+    if (("edges" in data) != ("memory" in enabled)
+            or ("predictions" in data) != ("prediction" in enabled)):
+        raise ValueError("Unexpected transition records")
+    events = [json.loads(line) for line in (run / "events.jsonl").read_bytes().splitlines() if line.strip()]
+    visits = [e for e in events if e["kind"] == "route_observed"]
+    semantic = [e for e in events if e["kind"] == "semantic_review"]
+    transfers = sum(e["kind"] == "exploration_handoff" for e in events)
+    forecasts = [f for group in data.get("predictions", []) for f in group["forecasts"]]
+    # The same input specification is counted once per actual engine invocation.
+    native = sum(e["kind"] == "tool_call" and bool(e.get("native_call")) for e in events)
+    calls = sum(e["kind"] == "model_request" for e in events)
+    if native != usage["native_calls"] or calls != usage["calls"]:
+        raise ValueError("Usage does not match recorded calls")
+    if (counts.get("route_observations", 0) != len(visits)
+            or counts.get("semantic_reviews", 0) != len(semantic)
+            or "handoff" not in enabled and transfers
+            or "controller" not in enabled and counts.get("local_retries")
+            or not {"memory", "planner"} <= enabled and any(v["prefix_event"] is not None for v in visits)):
+        raise ValueError("Observed behavior does not match the ablation")
+    return dict(calls=calls, native_calls=native, tokens=usage["totals"],
+                simulation=usage.get("measured_simulation"), observed_routes=len(visits),
+                local_retries=counts.get("local_retries", 0),
+                reused_prefixes=sum(v["prefix_event"] is not None for v in visits),
+                proposed_routes_reached=sum(v["first_unmet"] is None for v in visits),
+                prior_predictions=sum(f["prior_count"] > 0 for f in forecasts),
+                positive_excess=sum(f["excess"] > 0 for f in forecasts),
+                handoffs=transfers, semantic_reviews=len(semantic),
+                local_verification=receipt.get("verification", {}).get("status"))
+
+
+def compare(runs):
+    """One task and repetition per invocation. A partial block remains visibly partial."""
+    results, reference = {}, None
+    for run in runs:
+        receipt = _read(run, "experiment.json")
+        settings = receipt["exploration"]
+        excluded = settings["excluded"]
+        profile = next((name for name, argv in matrix().items() if argv[1:] == excluded), None)
+        if profile is None or profile in results:
+            raise ValueError("Use one run for each standard ablation per task and repetition")
+        expected = set() if excluded == ["all"] else set(COMPONENTS) - set(excluded)
+        if set(settings["enabled"]) != expected or not settings["route_adapters"]:
+            raise ValueError("This protocol requires a route-capable guided replay for every arm")
+        fields = {k: receipt.get(k) for k in PAIRED_FIELDS}
+        fields.update(dry_run=receipt["dry_run"], route_adapters=settings["route_adapters"])
+        if reference is None:
+            reference = fields
+        drift = [k for k in fields if fields[k] != reference[k]]
+        if drift:
+            raise ValueError("Mismatched paired settings: " + ", ".join(drift))
+        results[profile] = {"status": receipt["status"], "enabled": settings["enabled"]}
+        if receipt["dry_run"]:
+            if receipt["status"] != "prepared" or (run / "events.jsonl").exists():
+                raise ValueError("Invalid dry-run receipt")
+        else:
+            results[profile].update(metrics(run, receipt))
+    return {"arms": results, "missing": sorted(set(matrix()) - set(results))}
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("runs", type=Path, nargs="*", help="Matched run folders. Omit for the arm matrix.")
+    args = parser.parse_args()
+    print(json.dumps(compare(args.runs) if args.runs else matrix(), ensure_ascii=False, indent=2))

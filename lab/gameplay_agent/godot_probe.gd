@@ -828,9 +828,24 @@ func _replay() -> void:
 	var start_epoch := _scene_epoch
 	var start_bodies := _body_positions() if track_bodies else {}
 	var context := _scene_context() if sample_bodies else {}
+	var blocked_at := -1
 	for index in range(spec.steps.size()):
 		var step: Dictionary = spec.steps[index]
 		var condition_result: Dictionary = {}
+		if blocked_at >= 0:
+			# Preserve the original sample indices for comparison on another build.
+			skipped_steps.append({"step": index, "blocked_at": blocked_at, "physics_tick": _tick()})
+			if step.has("observe") or step.has("until"):
+				var source: Dictionary = step.get("until", step)
+				var fields: Array = source.observe if source.observe is Array else [source.observe]
+				for field in fields:
+					var parts := str(field).split(":", true, 1)
+					var missing := _stamp()
+					missing.merge({"step": index, "node": parts[0] if parts.size() == 2 else source.get("node", "."),
+						"property": "until(" + parts[-1] + ")" if step.has("until") else parts[-1],
+						"error": "Prerequisite not reached"})
+					observations.append(missing)
+			continue
 		if step.has("when"):
 			var gate := _test(step.when)
 			if not gate.get("value", false):
@@ -920,6 +935,8 @@ func _replay() -> void:
 					reading.merge({"step": index, "node": node_path, "property": property_name})
 					reading.merge(_stamp())
 					observations.append(reading)
+					if step.has("proceed_if") and (not reading.has("value") or _condition_match(reading.value, step.proceed_if) != true):
+						blocked_at = index
 		if not condition_result.is_empty():
 			if condition_result.has("error") and not spec.get("allow_partial", false):
 				_fail(condition_result.error)

@@ -1,0 +1,212 @@
+"""Run-local coordination of optional exploration components on the untouched project."""
+
+from dataclasses import asdict, dataclass, fields, replace
+import json
+
+from . import behavior, semantic_review
+from .replay import normalize_steps
+from .route_control import Controller
+from .route_plan import guide, RoutePlan
+from .transition_memory import TransitionMemory
+
+
+@dataclass(frozen=True)
+class Features:
+    memory: bool = True
+    planner: bool = True
+    controller: bool = True
+    prediction: bool = True
+    semantics: bool = True
+    handoff: bool = True
+
+    @classmethod
+    def select(cls, disabled=(), *, evidence_graph=True):
+        excluded = set(disabled)
+        if not evidence_graph:
+            excluded.add("memory")
+        return cls(**{key: key not in excluded and "all" not in excluded for key in COMPONENTS})
+
+    def available(self, adapters):
+        if not adapters:
+            return Features.select(["all"])
+        if any(a.route_control for a in adapters.values()):
+            return self
+        return replace(self, planner=False, controller=False)
+
+    def enabled(self):
+        return [key for key, value in asdict(self).items() if value]
+
+
+COMPONENTS = tuple(f.name for f in fields(Features))
+
+
+def resolve(modules, engine, guided, policy):
+    if guided and modules.reflection_policies[policy].input_reproduction:
+        return modules.exploration.available(modules.interaction_replays(engine))
+    return Features.select(["all"])
+
+
+class Exploration:
+    """Read-only observers and native actions share one caller-owned budget."""
+
+    def __init__(self, features, contract, log):
+        self.features, self.contract, self.log = features, contract, log
+        self.memory = TransitionMemory(graph=features.memory, prediction=features.prediction)
+        self.baseline = ()
+        self.attempts = {}
+        self.retries = 0
+        self.reviews = []
+        self.routes = []
+
+    def guidance(self, adapters):
+        if not (self.features.planner or self.features.controller):
+            return ""
+        enabled = [tool for tool, adapter in adapters.items() if adapter.route_control]
+        if not enabled:
+            return ""
+        message = guide(self.features.planner, self.features.controller)
+        return " Route-capable tools: " + ", ".join(enabled) + "." + message
+
+    def observe(self, row, revision):
+        summary = self.memory.observe(row, revision)
+        if summary:
+            self.log("transition_observed", **summary)
+        return summary
+
+    @staticmethod
+    def action_choices(row):
+        """Event-local identifiers for the actual dispatches, including their first tick."""
+        if row.calibration or not row.input_samples:
+            return []
+        first = {}
+        for event in json.loads(row.output).get("input_events", []):
+            for action in event["actions"]:
+                first.setdefault(action, event["physics_tick"])
+        return [{"action_id": i, "action": key, "first_tick": first[key]}
+                for i, key in enumerate(list(first)[:24])]
+
+    def resolve_actions(self, checks, readbacks):
+        """An explicit local ID avoids transcribing controls. Do not infer missing actions."""
+        if not self.features.handoff or not isinstance(checks, list):
+            return checks
+        resolved = []
+        for check in checks:
+            basis = check.get("basis") if isinstance(check, dict) else None
+            if isinstance(basis, dict) and "action_id" in basis and "action" not in basis:
+                event, index = check.get("observation_id"), basis["action_id"]
+                row = readbacks.get(event) if type(event) is int else None
+                choices = self.action_choices(row) if row else []
+                if type(index) is int and 0 <= index < len(choices):
+                    basis = basis.copy()
+                    basis["action"] = choices[basis.pop("action_id")]["action"]
+                    check = {**check, "basis": basis}
+                    self.log("dispatch_binding", observation_id=event, action_id=index, action=basis["action"])
+            resolved.append(check)
+        return resolved
+
+    def review(self, rows, outputs, event_ids, graph):
+        if self.features.semantics:
+            report = semantic_review.review(rows, outputs, event_ids, before=self.baseline, graph=graph)
+            if report:
+                if graph is not None and any("conflict" in f for f in report["findings"]):
+                    graph.bind_checks(rows, event_ids)
+                self.reviews.append(report)
+                self.log("semantic_review", **report)
+
+    def _rank(self, row):
+        """Select a diagnostic replay, never a passing score. Ignore proposed numbers."""
+        signals = {row.samples[i]["property"] for i in row.input_samples} - {"@game_seconds", "@physics_tick"}
+        rules = [self.contract.line(i) for i in self.contract.goals]
+        relevant = any(behavior._words(prop) & behavior._words(rule) for prop in signals for rule in rules)
+        seconds = json.loads(row.output).get("replay_timing", {}).get("game_seconds")
+        horizon = max((behavior.minimum_seconds(rule) for rule in rules), default=0)
+        timed = bool(horizon and isinstance(seconds, (float, int)) and seconds >= horizon)
+        return (relevant, bool(signals), timed, self.memory.reliability(row.event),
+                self.memory.priorities().get(row.event, 0), row.event)
+
+    def preferred(self, readbacks):
+        # Depth is comparable only within one plan. Extra proposed checkpoints
+        # cannot outrank another route with a public outcome.
+        active = {r.event: r for r in readbacks.values() if r.input_samples and not r.calibration and
+                  not any("call" in step for step in normalize_steps(r.spec["args"]["steps"]))}
+        for route in self.routes:
+            visits = [v for v in route["visits"] if v["observation_id"] in active]
+            depth = max((v["depth"] for v in visits), default=0)
+            for v in visits:
+                if v["depth"] < depth:
+                    active.pop(v["observation_id"])
+        return max(active.values(), key=self._rank, default=None)
+
+    def handoff(self, readbacks):
+        if not self.features.handoff:
+            return {}
+        result = {}
+        if brief := self.memory.brief():
+            result["transitions"] = brief
+        if best := self.preferred(readbacks):
+            result["pre_edit_event"] = best.event
+            if best.event in self.attempts:
+                result["milestones"] = self.attempts[best.event]
+            result["guidance"] = ("Use the first unmet prerequisite to plan the next measurement. "
+                                  "Reproduce from launch. Repetition, surprise and reaching a proposed "
+                                  "milestone cannot establish correctness.")
+        if self.reviews:
+            review = self.reviews[-1]
+            result["probe"] = review["next_probe"]
+            result["statuses"] = [f["status"] for f in review["findings"]]
+        return result
+
+    def run_route(self, action, context, adapter, readbacks, execute, room):
+        if not adapter.route_control or not (self.features.planner or self.features.controller):
+            raise ValueError("Use ordinary replay steps for this tool.")
+        args = action["args"].copy()
+        route = args.pop("route")
+        if args.keys() - {"scene", "project", "monitor", "sample_bodies", "allow_partial"}:
+            raise ValueError("Use route in place of steps on a replay. Omit preflight and setup calls.")
+        plan = RoutePlan.build(route, self.contract, context, self.features.planner)
+        tool = action["tool"]
+        driver = Controller(plan, tool, args, self.memory, readbacks,
+                            planning=self.features.planner, feedback=self.features.controller)
+        self.routes.append({"tool": tool, "args": args, "route": route, "visits": driver.visits})
+        previous, feedback = [], {}
+        for attempt in range(3):
+            try:
+                trial = driver.validate(adapter.planned)
+            except ValueError as exc:
+                if not previous:
+                    raise
+                feedback["branch_stopped"] = str(exc)[:320]
+                break
+            if trial.spec in previous or not room(trial.spec):
+                if not feedback:
+                    raise ValueError("No spare engine calls for exploration. Preserve checks and report the gap.")
+                break
+            previous.append(trial.spec)
+            if attempt:
+                self.retries += 1
+            feedback = execute(trial.spec, False)
+            event = feedback.get("replay_readback", {}).get("observation_id")
+            if event not in readbacks:
+                break
+            retry = driver.update(trial, readbacks[event])
+            self.attempts[event] = driver.visits[-1]
+            self.log("route_observed", **driver.visits[-1])
+            if not retry:
+                break
+        feedback["route_visits"] = list(driver.visits)
+        if driver.visits:
+            best = self.preferred({v["observation_id"]: readbacks[v["observation_id"]] for v in driver.visits})
+            if not best:
+                return feedback
+            if best.event != driver.visits[-1]["observation_id"] or not feedback.get("ok"):
+                feedback["earlier_replay"] = best.brief()
+        return feedback
+
+    def usage(self):
+        return {"enabled": self.features.enabled(), "route_requests": len(self.routes),
+                "route_observations": len(self.attempts), "local_retries": self.retries,
+                "semantic_reviews": len(self.reviews), "memory": self.memory.brief()}
+
+    def export(self):
+        return {"schema": 1, "usage": self.usage(), "pre_edit": self.memory.export(),
+                "routes": self.routes, "reviews": self.reviews}

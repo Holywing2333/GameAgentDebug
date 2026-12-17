@@ -15,7 +15,7 @@ import subprocess
 import sys
 from uuid import uuid4
 
-from gameplay_agent import __version__, evidence
+from gameplay_agent import __version__, evidence, exploration
 from gameplay_agent.benchmarks import NoEditsError, prepare, finalize
 from gameplay_agent.evidence_graph import DESCRIPTION as GRAPH_DESCRIPTION, EvidenceGraph
 from gameplay_agent.harness import BudgetExceeded, Harness, Limits, Modules, Tool
@@ -104,6 +104,8 @@ def parser(*, project_only=False):
     p.add_argument("--reflection-policy", default="evidence",
                    help="evidence, replay-review, interaction-review, linear or a registered reflection policy")
     p.add_argument("--no-evidence-graph", action="store_true", help="Disable evidence indexing and retrieval")
+    p.add_argument("--without-exploration", choices=(*exploration.COMPONENTS, "all"), action="append",
+                   default=[], help="Disable one guided exploration component. Repeat to combine exclusions.")
     p.add_argument("--graph-exclude-source", action="append", default=[],
                    help="Leave one evidence source out of the graph while keeping its tool enabled")
     p.add_argument("--max-probes", type=int, default=3)
@@ -128,6 +130,8 @@ def parser(*, project_only=False):
 
 def assemble(args, run):
     modules = Modules()
+    modules.exploration = exploration.Features.select(getattr(args, "without_exploration", ()),
+                                                      evidence_graph=not args.no_evidence_graph)
     if getattr(args, "no_interaction_objectives", False):
         modules.roles.pop("interaction_objective", None)
     if not args.no_ownership:
@@ -153,7 +157,7 @@ def assemble(args, run):
             DESCRIPTION, False, replay.run, native=True, requires_engine=replay.requires_engine,
             replay_observed=observed_after_step,
             interaction=InteractionReplay(planned_interaction, interaction_samples, replay.input_context,
-                                          engine="godot", calibrate=calibrate_interaction,
+                                          engine="godot", calibrate=calibrate_interaction, route_control=True,
                                           input_example=INPUT_EXAMPLE, survey_on_read=survey_on_read,
                                           startup_readback=startup_readback,
                                           survey_on_launch=survey_on_launch,
@@ -294,6 +298,11 @@ def run_cell(args):
         bugfix_package = task.benchmark == "swe-game" and task.metadata.get("mode") == "bugfix"
         before_files = {} if (project or bugfix_package) and not args.dry_run else None
         receipt.update(task=task.task_id, engine=task.engine, task_metadata=task.metadata,
+                       exploration={"excluded": args.without_exploration,
+                                    "enabled": exploration.resolve(modules, task.engine, args.guided_repair,
+                                                                   args.reflection_policy).enabled(),
+                                    "route_adapters": sorted(k for k, v in modules.interaction_replays(task.engine).items()
+                                                             if v.route_control)},
                        workspace=str(task.workspace), visible_input=fingerprint(task.workspace, file_hashes=before_files),
                        prompt_sha256=hashlib.sha256(task.prompt.encode("utf-8")).hexdigest(),
                        limits=asdict(limits), tools=sorted((BUILTIN_TOOLS | modules.tools.keys()) - modules.disabled),
@@ -367,6 +376,8 @@ def run_cell(args):
     finally:
         if harness:
             usage = generation_usage or harness.usage()
+            if harness.explorer:
+                save_json(run / "exploration.json", harness.explorer.export())
             save_json(run / "usage.json", usage)
             receipt["returned_models"] = sorted({turn["model"] for turn in harness.turns})
         receipt["finished_utc"] = datetime.now(timezone.utc).isoformat()

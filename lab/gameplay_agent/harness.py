@@ -10,7 +10,7 @@ import re
 import time
 from typing import Callable
 
-from . import behavior, evidence, reflection, replay_review, role_handoff
+from . import behavior, evidence, exploration, reflection, replay_review, role_handoff
 from .edit_delta import EditGuard
 from .evidence_graph import compact_arguments, request_key
 from .graph_sources import EXTRACTORS, relative
@@ -88,6 +88,7 @@ class Modules:
         self.disabled = set()
         self.replay_tools = set()
         self.trial_editors = {}
+        self.exploration = exploration.Features()
 
     def interaction_replays(self, engine):
         available = self.replay_tools - self.disabled
@@ -121,6 +122,9 @@ class Harness:
         self.check_authority = None
         self.graded = guided_repair and self.reflection_policy.input_reproduction
         self.contract = behavior.Contract.for_task(task) if self.graded and self.interactions else None
+        features = modules.exploration.available(self.interactions)
+        self.explorer = (exploration.Exploration(features, self.contract, self.log)
+                         if self.contract and features.enabled() else None)
         self.guards = {}
         self.guard_results = []
         self.reflection_usage = {"policy": reflection_policy, "shared_check_reads": 0,
@@ -640,6 +644,9 @@ class Harness:
                               "do not label the location as proof of that outcome.")
         if name == "reproduce" and self.contract:
             report_system += behavior.BINDING
+            if self.explorer and self.explorer.features.handoff:
+                report_system += (' You may replace basis.action with basis.action_id from action_choices in the '
+                                  'SAME observation. Use the action that actually triggered the tested behavior.')
         replay_scope = ("a continuous input route covering the required interval" if self.contract
                         else "a small native replay")
         replay_system = (f"{identity} Reproduce the symptom on the original candidate with {replay_scope}. "
@@ -657,6 +664,14 @@ class Harness:
         if self.contract and name == "reproduce":
             replay_system += behavior.ROUTE
             system += behavior.ROUTE + behavior.BINDING
+            if self.explorer:
+                guide = self.explorer.guidance(self.interactions)
+                replay_system += guide
+                system += guide
+        if self.explorer and name in ("repair", "review") and handoff.get("diagnosis", {}).get("exploration"):
+            system += (" The exploration record describes the untouched build. Inspect the earliest unmet "
+                       "prerequisite and compare it with current semantic evidence. Separate a different action "
+                       "stream from identical-input recovery. A suspected writer still needs a causal check.")
         context = {"engine": self.task.engine, "task_prompt": self.task.prompt, "handoff": handoff}
         prefix = [{"role": "system", "content": system}, {"role": "user", "content": encode(context)}]
         edit_guard = EditGuard() if writable and self.guided_repair else None
@@ -768,6 +783,12 @@ class Harness:
                         feedback["replay_readback"] = readback.summary()
                         if self.contract:
                             feedback["input_coverage"] = self.contract.coverage(self.baseline_readbacks)
+                        if self.explorer and adapter:
+                            if self.explorer.features.handoff:
+                                feedback["action_choices"] = self.explorer.action_choices(readback)
+                            revision = self.graph.revision if self.graph is not None else 0
+                            if summary := self.explorer.observe(readback, revision):
+                                feedback["transition"] = summary
                     elif self.interactions.get(spec["tool"]) is not None:
                         try:
                             decoded = json.loads(output)
@@ -785,6 +806,15 @@ class Harness:
             if graph_queries and self.observation_id in self.graph.batches:
                 feedback.update(evidence_event=self.observation_id, observed_revision=self.graph.revision)
             return feedback
+
+        def route_room(spec):
+            limit = self.limits.native_calls
+            # The baseline replan rechecks retained regressions before freezing.
+            # Price that pass and another for the candidate plus the new target.
+            reserve = 2 * self.verification_reserve() + 1
+            return (not self._reserve_scene_probe(name, spec)
+                    and (limit is None or not self.modules.tools[spec["tool"]].native
+                         or limit - self.native_calls > reserve))
 
         # Keep the solver on its live branch. An independent reviewer never
         # inherits the dialogue or a rejected branch's tool responses.
@@ -902,12 +932,17 @@ class Harness:
                                "Use a replay or readback to measure it. If blocked, state the specific blocker. " + edit_help)
             reminder = f"\nStage calls remaining including this turn: {turns_left}. {next_action}"
             if self.contract and name == "reproduce" and (report_only or contrast):
-                measured = next((r for r in reversed(self.baseline_readbacks.values())
-                                 if r.input_samples and not r.calibration), None)
+                prefer = self.explorer and self.explorer.features.handoff
+                measured = (self.explorer.preferred(self.baseline_readbacks) if prefer else
+                            next((r for r in reversed(self.baseline_readbacks.values())
+                                  if r.input_samples and not r.calibration), None))
                 if measured:
-                    reminder += ("\nLatest executed replay (supersedes earlier coverage). Use actual sample IDs. "
+                    latest = measured.event == next(reversed(self.baseline_readbacks))
+                    label = "latest_replay" if latest else "preferred_replay"
+                    choices = {"action_choices": self.explorer.action_choices(measured)} if prefer else {}
+                    reminder += ("\nConsider this executed replay. Never combine separate runs. Use actual sample IDs. "
                                  "Monitoring and scene duration alone do not prove entry.\n"
-                                 + encode({"latest_replay": measured.brief(),
+                                 + encode({label: measured.brief(), **choices,
                                            "coverage": self.contract.coverage(self.baseline_readbacks)}))
             if revisit and waiting_for_edit and turns_left == 1:
                 groups = handoff["reflection_subgoal"].get("pre_edit_conditions", ())
@@ -1019,8 +1054,11 @@ class Harness:
                                          **{category: skipped})
                     if name == "reproduce":
                         try:
+                            submitted = report.get("checks")
+                            if self.explorer:
+                                submitted = self.explorer.resolve_actions(submitted, self.baseline_readbacks)
                             checks, reused, rejected = replay_review.bind_report(
-                                report.get("checks"), self.baseline_readbacks, allow_partial=turns_left == 1,
+                                submitted, self.baseline_readbacks, allow_partial=turns_left == 1,
                                 require_input=bool(self.interactions))
                         except ValueError as exc:
                             self.log("replay_binding_refused", call=self.calls, reason=str(exc)[:320])
@@ -1089,6 +1127,15 @@ class Harness:
                         self.log("read_batch_recovered", stage=name, call=self.calls, reads=len(batch))
                 elif not isinstance(action.get("tool"), str) or not isinstance(action.get("args"), dict):
                     raise ValueError("Expected tool and args, or report")
+                elif (name == "reproduce" and self.explorer and "route" in action["args"]
+                      and action_tool in self.interactions):
+                    adapter = self.interactions[action_tool]
+                    feedback = self.explorer.run_route(
+                        action, handoff.get("input_context", {}).get(action_tool, {}),
+                        adapter, self.baseline_readbacks, result, route_room)
+                    if feedback.get("replay_readback", {}).get("input_sample_count"):
+                        pending_replay.clear()
+                        reserved_replay.clear()
                 else:
                     interaction = self.interactions.get(action_tool)
                     calibrated = None
@@ -1310,6 +1357,8 @@ class Harness:
             self._grade_checks(rows, outputs)
         if self.graph is not None:
             self.graph.bind_checks(rows, event_ids)
+        if self.explorer:
+            self.explorer.review(rows, outputs, event_ids, self.graph)
         self.reflection_usage["shared_check_reads"] += len(specs) - reads
         self.guard_results = measure_guards(self.guards.values(), outputs, observe)
         self.log("check_results", observation_ids=readings[:len(rows)],
@@ -1484,6 +1533,10 @@ class Harness:
                 context["baseline_replay_failure"] = self.baseline_replay_failure
             if recovery and self.contract:
                 context = replay_review.recovery_context(context, self.baseline_readbacks)
+            if self.explorer and (guide := self.explorer.handoff(self.baseline_readbacks)):
+                context["exploration"] = guide
+                if event := guide.get("pre_edit_event"):
+                    context["preferred_replay"] = self.baseline_readbacks[event].brief()
             retry = self.stage("reproduce", context, allowance, allow_incomplete=True, reserve_replay=replay)
             if retry:
                 reused = {request_key(self.baseline_readbacks[event].spec): self.baseline_readbacks[event]
@@ -1544,10 +1597,14 @@ class Harness:
             if self.baseline_readbacks:
                 plan["recorded_replays"] = [next(reversed(self.baseline_readbacks.values())).summary()]
         if self.interactions:
-            for readback in reversed(self.baseline_readbacks.values()):
-                if readback.input_samples and not readback.calibration:
-                    plan["reproduction"]["observed_interaction"] = {"replay": readback.spec, "readback": readback.summary()}
-                    break
+            reproduction = plan["reproduction"]
+            reproduction.pop("observed_interaction", None)
+            readback = (self.explorer.preferred(self.baseline_readbacks)
+                        if self.explorer and self.explorer.features.handoff else
+                        next((r for r in reversed(self.baseline_readbacks.values())
+                              if r.input_samples and not r.calibration), None))
+            if readback:
+                reproduction["observed_interaction"] = {"replay": readback.spec, "readback": readback.summary()}
         return ({**plan, "runtime_observations": observations} if observations else plan), before
 
     @phase("progression")
@@ -1885,7 +1942,7 @@ class Harness:
         for field in ("progression_audit", "unconfirmed_guards", "startup_comparisons",
                       "transition_window", "reader_consistency", "spatial_consistency",
                       "branch_analysis", "runtime_observations", "recorded_replays",
-                      "reproduction", "input_coverage", "check_assessment", "verification_gap"):
+                      "reproduction", "input_coverage", "check_assessment", "verification_gap", "exploration"):
             plan.pop(field, None)
         self._review_check_intent(plan)
         if self.interactions:
@@ -1896,6 +1953,7 @@ class Harness:
             plan["developer_check_count"] = len(self.developer_checks)
         # Capture observations on the untouched copy before granting any write permission.
         before = self.check(plan["checks"])
+        self.pending_checks = tuple(plan["checks"])
         plan, before = self._reproduce(plan, before)
         # Reserve baseline replay capacity during the pre-freeze audit.
         self.pending_checks = tuple(plan["checks"])
@@ -1909,6 +1967,11 @@ class Harness:
                 plan, before = self._reproduce(plan, before, recovery=True)
         self.frozen_checks = tuple(plan["checks"])
         self.pending_checks = ()
+        if self.explorer:
+            self.explorer.baseline = tuple(before)
+            if guide := self.explorer.handoff(self.baseline_readbacks):
+                plan["exploration"] = guide
+                self.log("exploration_handoff", **guide)
         if self.guided_repair:
             ungrounded = [i for i, row in enumerate(before) if i >= len(self.developer_checks)
                           and row["check"]["purpose"] == "regression" and row["matched"] is not True]
@@ -1960,4 +2023,6 @@ class Harness:
             usage["measured_simulation"] = {k: round(v, 6) for k, v in self.simulation.items()}
         if self.graph is not None:
             usage["evidence_graph"] = self.graph.counts.copy()
+        if self.explorer:
+            usage["exploration"] = self.explorer.usage()
         return usage

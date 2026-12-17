@@ -151,6 +151,8 @@ class InteractionReplay:
     counter_uses: Callable | None = None
     exploratory_read: Callable | None = None
     spatial_probe: Callable | None = None
+    # Accept player-only milestone steps with proceed_if and a measured cutoff.
+    route_control: bool = False
 
 
 @dataclass(frozen=True)

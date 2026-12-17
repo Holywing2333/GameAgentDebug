@@ -120,6 +120,8 @@ def review_followup(attempt, comparison, feedback):
 def _check_summary(rows, indices):
     return [{"check_index": i, "purpose": rows[i]["check"]["purpose"],
              "matched": rows[i]["matched"], "observation": rows[i]["observation"],
+             **({"semantic": rows[i]["assessment"]["semantic"]}
+                if "semantic" in rows[i].get("assessment", {}) else {}),
              **({"unmeasured_reason": rows[i]["unmeasured_reason"]} if "unmeasured_reason" in rows[i] else {})}
             for i in indices]
 

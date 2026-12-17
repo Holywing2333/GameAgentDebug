@@ -63,6 +63,7 @@ const btn=(text,handler,cls)=>{let n=el("button",text,cls);n.onclick=handler;ret
 const pretty=v=>{if(typeof v==="string"){try{v=JSON.parse(v)}catch{return v}}return JSON.stringify(v,null,2)};
 const labels={diagnose:"诊断",repair:"修复",review:"复核",reproduce:"复现",progression:"流程审计",checks:"检查",harness:"编排",
  baseline:"冻结基线",handoff:"交接报告",role_evidence:"图谱证据交接",candidate_checks:"候选复测",reflection_decision:"保留决策",protocol_error:"协议错误",
+ exploration_handoff:"探索证据交接",transition_observed:"实测转移",semantic_review:"行为语义核查",route_observed:"路径执行",
  attempt_start:"修复尝试",check_results:"检查结果",scene_trial:"场景试改",baseline_replan:"基线重测",localization:"定位",
  reverse_edit_warning:"反向写入待确认",edit_warning:"执行路径复核",edit_unchanged:"内容未变，保留证据",repair_checkpoint:"修复决策",
  source_guard_preflight:"回归条件预检",source_target_preflight:"修复目标预检",baseline_guard_mismatch:"原版回归条件未确认",
@@ -71,7 +72,7 @@ const labels={diagnose:"诊断",repair:"修复",review:"复核",reproduce:"复�
 const nameOf=s=>Object.hasOwn(labels,s)?labels[s]:s;
 let index,selected,onlyIssues=false,visible=[];
 const result=r=>r.result||r.data;
-const isCheck=r=>/check|baseline|decision|trial|handoff|attempt|deferred|role_evidence|guard_preflight|edit_unchanged|startup_comparisons|startup_review|transition_sample|scene_discovery/.test(r.kind);
+const isCheck=r=>/check|baseline|decision|trial|handoff|attempt|deferred|role_evidence|guard_preflight|edit_unchanged|startup_comparisons|startup_review|transition_sample|scene_discovery|semantic_review|route_observed|transition_observed/.test(r.kind);
 function label(r){
  const d=result(r),id=r.call!=null?"#"+r.call+" ":"";
  if(r.kind==="model")return id+nameOf(r.stage)+" · "+(d.model||"请求");
@@ -82,6 +83,9 @@ function hint(r){
  const d=result(r),a=d.args||{};
  if(r.issue)return r.issue;
  if(r.kind==="model")return d.content||"";
+ if(r.kind==="route_observed")return "观测 #"+d.observation_id+" · 已达 "+d.depth+"/"+d.order.length+(d.first_unmet?" · 首个未达 "+d.first_unmet:"");
+ if(r.kind==="transition_observed")return "观测 #"+d.observation_id+(d.transitions!=null?" · 转移 "+d.transitions:"")+(d.excess!=null?" · 偏差增量 "+d.excess:"");
+ if(r.kind==="semantic_review")return d.findings.map(f=>"观测 #"+f.observation_id+" · "+f.status).join(" / ");
  if(r.kind==="role_evidence")return nameOf(r.stage)+" · 源码 "+d.source_files+" · 蓝图 "+d.graph_files+(d.possible_calls?" · 跨文件调用线索 "+d.possible_calls:"")+(d.guard_dependencies?" · 条件写入线索 "+d.guard_dependencies:"")+" · "+fmt(d.chars)+" 字符";
  if(r.kind==="startup_comparisons")return (d.matches||[]).map(m=>m.node+" · "+m.script+" (#"+m.observation_id+")").join(" / ");
  if(r.kind==="component_trial")return d.path+" · "+d.experiment+" · "+(d.reason||d.decision?.reason||d.status);

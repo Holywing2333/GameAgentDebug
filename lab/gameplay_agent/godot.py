@@ -258,7 +258,10 @@ def _compile(args):
             observations += 1
         elif "call" in step or "observe" in step:
             field = "call" if "call" in step else "observe"
-            allowed = {field, "node", "args", "capture"} if field == "call" else {field, "node"}
+            allowed = {field, "node", "args", "capture"} if field == "call" else {field, "node", "proceed_if"}
+            if "proceed_if" in step:
+                _validate_condition({"node": step.get("node", "."), "observe": step[field],
+                                     "expect": step["proceed_if"]})
             name = PROPERTY if field == "observe" else r"[A-Za-z_]\w*"
             if "wait" in step:
                 raise ValueError('Put {"wait": N} in its own step before the call or observation.')
@@ -287,6 +290,9 @@ def _compile(args):
                 observations += len(members)
         else:
             raise ValueError("Each step must specify call, action, input, wait, steer, observe, watch or ray.")
+    if (any("proceed_if" in step for step in normalized)
+            and any("call" in step or "ray" in step for step in normalized)):
+        raise ValueError("A gated route uses player controls and scalar observations only.")
     if frames > MAX_FRAMES or not 1 <= observations <= MAX_READS:
         raise ValueError(f"Planned {observations} observations, {frames} frames. "
                          f"Use 1-{MAX_READS} observations and at most {MAX_FRAMES} frames.")
@@ -350,7 +356,17 @@ def interaction_samples(args, output):
         readings = samples(args, output)
         result = json.loads(output)
         skipped = {row["step"] for row in result.get("skipped_steps", [])}
-        if not skipped <= {i for i, step in enumerate(steps) if "when" in step}:
+        # A failed milestone suppresses the complete suffix. Independently
+        # reconstruct the cutoff from the actual value, never from a claimed ID.
+        gated = set()
+        for sample in readings:
+            spec = steps[sample["step"]]
+            if "proceed_if" in spec and ("value" not in sample or
+                    evidence.replay_match(sample["value"], spec["proceed_if"]) is not True):
+                gated = set(range(sample["step"] + 1, len(steps)))
+                break
+        if (not gated <= skipped or any(r["step"] in gated and "value" in r for r in readings)
+                or not skipped - gated <= {i for i, step in enumerate(steps) if "when" in step}):
             return frozenset()
         expected = {i: _presses(step) for i, step in enumerate(steps) if i not in skipped and _presses(step)}
         pending = {i for i in expected if "steer" not in steps[i]}

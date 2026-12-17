@@ -454,6 +454,8 @@ def repair(harness, state):
                 context.pop("repair", None)
                 context["review_scope"] = (
                     "Independently inspect the changed paths and measurements. Seek a counterexample. "
+                    "For each relevant untouched prerequisite, state whether its current definition "
+                    "can still block the public outcome, and cite the observed line or missing evidence. "
                     "A repeated policy with different executed inputs cannot establish an identical-input effect.")
             if guided and harness.repair_failures:
                 context["prior_tool_failures"] = list(harness.repair_failures)

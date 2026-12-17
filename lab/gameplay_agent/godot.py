@@ -19,7 +19,7 @@ from pathlib import Path, PurePosixPath
 
 from . import evidence
 from .startup_flow import godot_comparisons
-from .replay import MAX_STEP_FRAMES, normalize_steps, observation_members, samples
+from .replay import MAX_STEP_FRAMES, normalize_read_address, normalize_steps, observation_members, samples
 
 
 MAX_FRAMES = 14400
@@ -45,6 +45,7 @@ INPUT_EXAMPLE = (
 )
 
 
+SINGLETON_EXAMPLE = 'For a declared singleton use {"observe":"@autoload/Name:field"}.'
 DESCRIPTION = (
     'Args {project,scene,steps}. Replay in a fresh Godot 4 instance. Use a res:// scene path and '
     'set project to the workspace-relative Godot folder when needed. Use exact scene-relative node '
@@ -62,14 +63,15 @@ DESCRIPTION = (
     'Query actual collision bodies during physics with {"ray":{"origin":"Trigger","offset":[0,0.25,0],'
     '"delta":[0,-3,0],"mask":1}}. The ray reports distance or null for a miss, and the hit node path when available. '
     'Add "measure":"hit" inside ray for a boolean check. '
-    'Put wait in a separate step. Use {"input":["move_right","jump"],"frames":16} to press '
+    'Wait with {"wait":30} alone. Use {"input":["move_right","jump"],"frames":16} to press '
     'listed InputMap actions together, advance physics, and release them. On CharacterBody2D or '
     'CharacterBody3D, read is_on_floor() and get_platform_velocity().x through observe. '
     'For a single visible axis-aligned Sprite2D on an actor or direct child, visual_span.x or .y gives '
     'the image bounds in the parent frame, or [] if unavailable. This is not a physics shape. '
-    'Hold across steps with {"action":"run","pressed":true}, wait/watch, then {"action":"run","pressed":false}. '
+    'Hold across steps with {"action":"run","pressed":true,"frames":12} until {"action":"run","pressed":false}. '
+    'Optional frames on action advance physics after that press or release. '
     'Root observations @scene (res:// path), @physics_tick, @paused and @game_seconds (unpaused scaled physics '
-    'time, not a script timer) follow scene changes. Read declared autoloads with node:"@autoload/Name". '
+    f'time, not a script timer) follow scene changes. {SINGLETON_EXAMPLE} '
     'For a Dictionary field read a scalar with observe:"field/key". '
     'Optional top-level monitor:["count","Player:health"] summarizes state changes without adding observation slots. '
     'An input or wait can stop early with until:{node:"Player",observe:"position.x",expect:{min:3}}. '
@@ -87,7 +89,8 @@ DESCRIPTION = (
     'after a script call can precede engine synchronization. If a setup call abbreviates the scenario, '
     'identify the starting condition of that replay and keep cold-start evidence separate. In exploratory '
     'replays, allow_partial:true retains available property observations and records each failed read. '
-    'The replay returns declared input_actions, dispatched input_events, and public methods. Set sample_bodies:true '
+    'Use body_motion before/after on input runs to compare actual movement with scene_landmarks. '
+    'A matching path across different scene epochs need not be the same actor. Set sample_bodies:true '
     'to discover exact spatial landmark paths, actor positions, and argument signatures for player and scene root methods.'
 )
 MARKER = b"GAMEPLAY_REPLAY_RESULT="
@@ -136,7 +139,7 @@ def _method_arg(value):
 def _read_address(node, field):
     _node(node)
     if node.startswith("@") and not re.fullmatch(r"@autoload/[A-Za-z_]\w*", node):
-        raise ValueError("Use @autoload/Name for a declared singleton.")
+        raise ValueError(SINGLETON_EXAMPLE)
     if field.startswith("@") and node != ".":
         raise ValueError("Replay clock and scene readings use the root node.")
 
@@ -193,8 +196,7 @@ def _compile(args):
     monitor = args.get("monitor", [])
     if not isinstance(monitor, list) or len(monitor) > MAX_MONITORS:
         raise ValueError(f"monitor accepts up to {MAX_MONITORS} property addresses.")
-    monitor = [item.replace("@scene:", ".:", 1) if isinstance(item, str) and item.startswith("@scene:")
-               else item for item in monitor]
+    monitor = [normalize_read_address(item) for item in monitor]
     for owner, prop in observation_members({"observe": monitor}):
         if not re.fullmatch(PROPERTY, prop):
             raise ValueError("monitor requires a property or Node:property.")
@@ -212,6 +214,11 @@ def _compile(args):
         raise ValueError(f"The expanded replay exceeds {MAX_STEPS} steps.")
     for step in normalized:
         fields = set(step) - {"until", "when"}
+        if "wait" in fields and "frames" in fields:
+            choices = [f'{{"wait":{n}}}' for n in (step["wait"], step["frames"])
+                       if type(n) is int and 1 <= n <= MAX_STEP_FRAMES]
+            raise ValueError('Supply one duration without frames. Use a separate wait step such as '
+                             + (" or ".join(dict.fromkeys(choices)) or '{"wait":30}') + ".")
         for key in step.keys() & {"when", "until"}:
             if fields not in ({"wait"}, {"input", "frames"}) and not (key == "when" and fields == {"steer", "frames"}):
                 raise ValueError(f"{key} requires a wait or input step; steer only accepts when.")
@@ -221,9 +228,13 @@ def _compile(args):
             if type(step["wait"]) is not int or not 1 <= step["wait"] <= MAX_STEP_FRAMES:
                 raise ValueError(f"Wait 1-{MAX_STEP_FRAMES} physics frames per step.")
             frames += step["wait"]
-        elif fields == {"action", "pressed"}:
-            if type(step["pressed"]) is not bool or not isinstance(step["action"], str) or not step["action"]:
+        elif fields in ({"action", "pressed"}, {"action", "pressed", "frames"}):
+            if type(step["pressed"]) is not bool or not isinstance(step["action"], str) or not step["action"].strip():
                 raise ValueError("InputMap step requires an action name and a pressed boolean.")
+            if "frames" in step:
+                if type(step["frames"]) is not int or not 1 <= step["frames"] <= MAX_STEP_FRAMES:
+                    raise ValueError(f"After an action, advance 1-{MAX_STEP_FRAMES} frames or omit frames.")
+                frames += step["frames"]
             if step["pressed"]:
                 held.add(step["action"])
             else:
@@ -254,7 +265,8 @@ def _compile(args):
             members = observation_members(step) if field == "observe" else [(step.get("node", "."), step[field])]
             if (set(step) - allowed or not 1 <= len(members) <= 8 or any(
                     not isinstance(member, str) or not re.fullmatch(name, member) for _, member in members)):
-                raise ValueError("Supply a gameplay method or property name and put the object path in node.")
+                hint = " " + SINGLETON_EXAMPLE if field == "observe" else ""
+                raise ValueError("Supply a gameplay method or property name and put the object path in node." + hint)
             for owner, prop in members:
                 if field == "observe":
                     _read_address(owner, prop)
@@ -323,8 +335,8 @@ def planned_interaction(args):
             pressed = advanced = True
         elif _presses(step):
             pressed = True
-            advanced = False
-        elif pressed and "wait" in step:
+            advanced = "frames" in step
+        elif pressed and ("wait" in step or "action" in step and "frames" in step):
             advanced = True
         if advanced and ("observe" in step or "capture" in step or "until" in step or "ray" in step):
             return True
@@ -396,11 +408,11 @@ def exploratory_read(args):
     if not 1 <= len(steps) <= MAX_STEPS:
         return None
     if (isinstance(steps[-1], dict) and "until" not in steps[-1]
-            and steps[-1].keys() & {"input", "wait", "steer"}):
+            and steps[-1].keys() & {"input", "wait", "steer", "action"}):
         try:
             route = normalize_steps(steps)
             group = next((s for s in reversed(route) if "observe" in s), None)
-            if group and any(_presses(s) for s in route):
+            if group and ("wait" in route[-1] or "frames" in route[-1]) and any(_presses(s) for s in route):
                 # Preserve the original steps and selectors. Append a read only
                 # when it fits the same native bounds as the submitted route.
                 candidate = {"allow_partial": True, **args, "steps": [*steps, group]}
@@ -791,7 +803,8 @@ class GodotReplay:
         wall_budget = min(timeout, MAX_WALL)
         if args.get("preflight"):
             actions = set(settings["declared_input_actions"])
-            requested = {a for step in json.loads(wire)["steps"] for a in _presses(step)}
+            requested = {a for step in json.loads(wire)["steps"]
+                         for a in ([step["action"]] if "action" in step else _presses(step))}
             return json.dumps({"preflight": True, **settings, **replay_plan(args, ticks),
                                "unconfirmed_actions": sorted(requested - actions), "wall_budget": wall_budget})
         start = time.monotonic()

@@ -6,6 +6,7 @@ useful to diagnosis even when it has no power to veto a change.
 """
 from dataclasses import dataclass
 import json
+import math
 from pathlib import PurePosixPath
 import re
 
@@ -24,7 +25,9 @@ ROUTE = (
 BINDING = (
     ' Include "basis" in each check, e.g. {"observation_id":17,"sample":3,"purpose":"target",'
     '"expect":true,"basis":{"line":8,"action":"activate","requires":[{"sample":0,"expect":true}]}}. '
-    "Use the actual line number from public_contract and a recorded action. Requires is optional, "
+    "Use a line from public_contract and copy exactly ONE dispatched action identifier from that same "
+    "observation before the chosen sample. Do not add a description, duration or join action names. "
+    "Never treat a still-pending intermediate result as the desired final outcome. Requires is optional, "
     "except a timed outcome must witness its clock origin as the first prerequisite. Cite the actual "
     "outcome, not a generic nearby sentence. For timed checks measure an independent start signal. "
     "Never promote incidental baseline numbers to regression "
@@ -100,6 +103,7 @@ class Contract:
         """Expose omissions without equating an accepted press with a mechanic working."""
         documented = {name for i in self.controls for name in re.findall(r"\x60([^\x60\n]+)\x60", self.lines[i-1])}
         offered, used, horizons = set(), set(), []
+        minimums = [(i, t) for i in self.goals if (t := minimum_seconds(self.line(i))) > 0]
         for row in readbacks.values():
             data = json.loads(row.output)
             offered.update(data.get("input_actions", []))
@@ -111,7 +115,18 @@ class Contract:
             horizon = {"event": row.event, "game_seconds": timed.get("game_seconds"),
                        "dispatched": sorted(actions)[:16], "aligned_samples": len(row.input_samples or ())}
             if row.input_samples:
-                horizon["last_input_sample_tick"] = row.samples[max(row.input_samples)].get("physics_tick")
+                last = row.samples[max(row.input_samples)]
+                horizon["last_input_sample_tick"] = last.get("physics_tick")
+                # Only rule out intervals longer than the entire measured run. Sufficient
+                # duration by itself says nothing about when an interaction started.
+                seconds, hz = timed.get("game_seconds"), timed.get("ticks_per_second")
+                if evidence._number(seconds):
+                    short = [{"line": i, "minimum_seconds": t,
+                              **({"nominal_ticks_after_entry": math.ceil(t*hz)}
+                                 if evidence._number(hz) and 0 < hz <= 10000 and math.isfinite(t*hz) else {})}
+                             for i, t in minimums if seconds + 1e-6 < t]
+                    if short:
+                        horizon["short_of_public_intervals"] = short[:4]
             if data.get("monitors"):
                 horizon.update(monitor_window(data))
             horizons.append(horizon)
@@ -191,6 +206,41 @@ def _literal_link(rule, sample, expect):
     return all(pair in values for pair in bounds.items())
 
 
+def _requires_hold(rule, action):
+    """Only an explicit sustained control, not an instruction to hold a position."""
+    control = rf"(?<!\w){re.escape(action)}(?!\w)|\b(?:button|key|input|switch|trigger|control)\b"
+    for match in _DURATION.finditer(rule):
+        clause = re.split(r"[.,!?。！？]", rule[:match.start()])[-1][-90:]
+        hold = re.search(r"\bhold(?:ing)?\b|按住|长按", clause, re.I)
+        if hold and (hold[0] in ("按住", "长按") or re.search(control, clause[hold.end():], re.I)
+                     or re.fullmatch(r"\s*(?:for|for at least)?\s*", clause[hold.end():], re.I)):
+            return True
+    return False
+
+
+def _held_for_interval(data, action, start, sample, duration, hz):
+    """Use executed edges. A later press cannot fill an earlier gap."""
+    origin = start["physics_tick"]
+    if "game_seconds" in start and "game_seconds" in sample:
+        # With a variable clock only a witnessed checkpoint can establish elapsed time.
+        end = min(r["physics_tick"] for r in data["observations"]
+                  if r.get("physics_tick") is not None and "game_seconds" in r
+                  and origin <= r["physics_tick"] <= sample["physics_tick"]
+                  and r["game_seconds"] - start["game_seconds"] + 1e-6 >= duration)
+    else:
+        end = origin + math.ceil(duration * hz - 1e-6)
+    held = False
+    for edge in data.get("action_stream", ()):
+        if action not in edge["actions"]:
+            continue
+        tick = edge["physics_tick"]
+        if tick <= origin:
+            held = edge["pressed"] is True
+        elif tick < end and not edge["pressed"]:
+            return False
+    return held
+
+
 def assess(contract, spec, output, *, aligned, tool_ok=True):
     """Re-evaluate the same frozen checks on baseline *and* every candidate."""
     basis = spec.get("basis", {})
@@ -263,6 +313,8 @@ def assess(contract, spec, output, *, aligned, tool_ok=True):
             return reject("clock_without_state")
         if signal(start) == signal(sample):
             return reject("dependent_clock_origin")
+        if _requires_hold(rule, action) and not _held_for_interval(data, action, start, sample, duration, hz):
+            return reject("hold_not_witnessed")
     expected = spec["expect"]
     if sample["property"].startswith("until(") and "until" in steps[sample["step"]]:
         # The Boolean reports a model-proposed condition. Validate the inner

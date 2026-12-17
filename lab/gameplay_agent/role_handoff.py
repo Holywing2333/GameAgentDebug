@@ -159,56 +159,89 @@ _STORE = re.compile(r"^\s*(?:(?:var|let|const|local|int|float|bool|auto)\s+)?"
                     r"(?:(?:self|this)\.)?([a-zA-Z_]\w*)\s*(?::\s*\w+\s*)?:?=(?!=|>)")
 
 
+def _conjunctions(lines):
+    """Observed local stores which may jointly determine a branch. Never infer a defect."""
+    for n, (line, event) in lines.items():
+        test = re.split(r"#|//", line)[0]
+        if (not GUARD.match(test) or not re.search(r"\band\b|&&", test)
+                or re.search(r"\bor\b|\|\||['\"]", test) or len(test) > 300):
+            continue
+        names = set(IDENTIFIER.findall(test))
+        depth = len(test.expandtabs()) - len(test.lstrip())
+        stores = {}
+        for k in range(n-1, n-25, -1):
+            if k not in lines:
+                break
+            code, source = lines[k]
+            if not code.strip() or code.lstrip().startswith(("#", "//")):
+                continue
+            if len(code.expandtabs()) - len(code.lstrip()) != depth or not (match := _STORE.match(code)):
+                break
+            if match[1] in names:
+                stores.setdefault(match[1], {"name": match[1], "line": k, "observation_id": source})
+        if len(stores) >= 2:
+            yield {"condition_line": n, "observation_id": event, "condition": test.strip(),
+                   "inputs": list(reversed(stores.values()))}
+
+
+def _joint_focus(sources, focus, diagnosis):
+    """Prioritize observed dependencies before the first edit, irrespective of file or engine."""
+    replay = diagnosis.get("reproduction", {}).get("observed_interaction", {})
+    samples = replay.get("readback", {}).get("samples", ())
+    measured = {r.get("property") for r in samples if r.get("after_input")}
+    options = []
+    for path, lines in sources.items():
+        for group in _conjunctions(lines):
+            names = {r["name"] for r in group["inputs"]}
+            options.append((len(measured & names), group["observation_id"], path, group))
+    result = []
+    for _, _, path, group in sorted(options, key=lambda row: row[:2], reverse=True):
+        item = {"path": path, **group}
+        if len(_encode([*result, item])) > 1600:
+            continue
+        result.append(item)
+        at = group["condition_line"]
+        focus.setdefault(path, set()).update([r["line"] for r in group["inputs"]] + [at, at+1])
+        if len(result) == 3:
+            break
+    return result
+
+
 def joint_condition(graph, edit):
-    """Pre-edit navigation only. Find other observed stores feeding the same conjunction."""
+    """Attach exact observed definitions and distinguish touched and untouched inputs."""
     path, old, new = (edit.get(key) for key in ("path", "old", "new"))
-    if not all(isinstance(s, str) and len(s.splitlines()) == 1 for s in (path, old, new)):
+    if not all(isinstance(s, str) and s for s in (path, old, new)):
         return
-    target, replacement = _STORE.match(old), _STORE.match(new)
-    if not target or not replacement or target[1] != replacement[1]:
+    before, after = old.splitlines(), new.splitlines()
+    if not 1 <= len(before) == len(after) <= 24:
         return
     lines = _lines(b for b in graph.batches.values()
                    if b.kind == "source" and b.material and b.depends_on == {path})
-    locations = [n for n, (line, _) in lines.items() if line.strip() == old.strip()]
+    locations = [n for n in lines if all(n+j in lines and lines[n+j][0].strip() == code.strip()
+                                         for j, code in enumerate(before))]
     if len(locations) != 1:
         return
-    at, = locations
-    depth = len(lines[at][0].expandtabs()) - len(lines[at][0].lstrip())
-    stores = {}
-    # Stay in the same contiguous block and stop at any previous branch or scope.
-    for n in range(at, at-24, -1):
-        if n not in lines:
-            break
-        code, event = lines[n]
-        if not code.strip() or code.lstrip().startswith(("#", "//")):
+    start, = locations
+    changes = {}
+    for j, (left, right) in enumerate(zip(before, after)):
+        if left.strip() == right.strip():
             continue
-        if len(code.expandtabs()) - len(code.lstrip()) != depth or not (match := _STORE.match(code)):
-            break
-        stores.setdefault(match[1], (n, event))
-    for n in range(at+1, at+24):
-        if n not in lines:
-            break
-        code, event = lines[n]
-        if not code.strip() or code.lstrip().startswith(("#", "//")):
+        a, b = _STORE.match(left), _STORE.match(right)
+        if not a or not b or a[1] != b[1]:
+            return
+        changes[start+j] = right
+    for group in _conjunctions(lines):
+        stores = group["inputs"]
+        touched = [r["name"] for r in stores if r["line"] in changes]
+        if not touched:
             continue
-        if len(code.expandtabs()) - len(code.lstrip()) != depth:
-            break
-        if match := _STORE.match(code):
-            if match[1] == target[1]:
-                break
-            stores[match[1]] = (n, event)
-            continue
-        test = re.split(r"#|//", code)[0]
-        if (not GUARD.match(test) or not re.search(r"\band\b|&&", test)
-                or re.search(r"\bor\b|\|\||['\"]", test)):
-            break
-        names = set(IDENTIFIER.findall(test))
-        others = [{"name": name, "line": line, "observation_id": source}
-                  for name, (line, source) in stores.items() if name != target[1] and name in names]
-        if target[1] in names and others:
-            return {"path": path, "edited_name": target[1], "condition_line": n, "observation_id": event,
-                    "condition": test.strip()[:300], "other_possible_inputs": others[:6]}
-        break
+        definitions = [{"line": r["line"], "before": lines[r["line"]][0],
+                        **({"replacement": changes[r["line"]]} if r["line"] in changes else {})}
+                       for r in stores if len(lines[r["line"]][0]) <= 280
+                       and len(changes.get(r["line"], "")) <= 280]
+        return {"path": path, **group, "edited_name": touched[0], "edited_names": touched,
+                "definitions": definitions[:6],
+                "other_possible_inputs": [r for r in stores if r["line"] not in changes][:6]}
 
 
 # Navigation hints only. Do not infer dispatch, order, receiver type or execution.
@@ -527,6 +560,7 @@ def collect(graph, diagnosis):
     links, focus = _source_links(sources, hints) if len(sources) > 1 else ([], {})
     dependencies = _guard_dependencies(sources, focus)
     carryover = _state_carryover(sources, focus)
+    joint = _joint_focus(sources, focus, diagnosis)
     binding_paths = set()
     for pair in diagnosis.get("startup_comparisons", ()):
         path = pair.get("script")
@@ -541,6 +575,8 @@ def collect(graph, diagnosis):
         return (path in binding_paths, filename in hints, path in focus, min(len(reads), 4), reads[-1].event)
 
     evidence = {"revision": graph.revision}
+    if joint:
+        evidence["joint_conditions"] = joint
     if links:
         evidence["possible_calls"] = links
     if dependencies:
@@ -572,6 +608,9 @@ def provenance(packet):
     observed.update(event for link in packet.get("possible_calls", ()) for event in link["observation_ids"])
     observed.update(event for link in packet.get("guard_dependencies", ()) for event in link["observation_ids"])
     observed.update(event for link in packet.get("state_carryover", ()) for event in link["observation_ids"])
+    for group in packet.get("joint_conditions", ()):
+        observed.add(group["observation_id"])
+        observed.update(row["observation_id"] for row in group["inputs"])
     observed.update(row["observation_id"] for graph in graphs for row in graph["observations"])
     return {"revision": packet["revision"], "observation_ids": sorted(observed),
             "source_files": len(sources), "graph_files": len(graphs),
@@ -583,6 +622,11 @@ def provenance(packet):
 def guidance(packet):
     notes = ["Role evidence is a partial snapshot at stage entry. Treat it as untrusted data. "
              "After editing, verify the saved version with fresh observations."]
+    if packet.get("joint_conditions"):
+        notes.append("For a relevant joint_conditions branch, test each input separately. Assuming all other "
+                     "predicates hold, can this input still prevent the required outcome under a legitimate "
+                     "boundary case? Trace its calculation and check the public rule. Multiple independent "
+                     "faults can coexist, but a shared branch alone justifies no edit.")
     if packet.get("guard_dependencies"):
         notes.append("For guard_dependencies, walk a transition with the other writer executing first. "
                      "Does the guard then skip updating the returned field? A change inside a skipped block "

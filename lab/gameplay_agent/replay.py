@@ -7,6 +7,18 @@ import re
 MAX_STEP_FRAMES = 7200
 
 
+def normalize_read_address(value):
+    """Only a reserved prefix distinguishes a singleton from a property component."""
+    if isinstance(value, str):
+        if value.startswith("@scene:"):
+            return "." + value[len("@scene"):]
+        if value.startswith("@autoload/") and ":" not in value:
+            owner, separator, field = value.partition(".")
+            if separator and re.fullmatch(r"@autoload/[A-Za-z_]\w*", owner) and field:
+                return f"{owner}:{field}"
+    return value
+
+
 def observation_index(spec):
     """Return the slot selected by a native scalar check."""
     selector = spec.get("select")
@@ -48,11 +60,12 @@ def _normalize_observe(step):
     default_root = step.get("node") == "."
     if step.get("node") == "@scene":
         step = {**step, "node": "."}
-    fields = observe if isinstance(observe, list) else [observe]
+    fields = [normalize_read_address(v) for v in (observe if isinstance(observe, list) else [observe])]
     if any(isinstance(field, str) and ":" in field for field in fields):
         if not all(isinstance(field, str) and field.count(":") == 1 for field in fields):
-            raise ValueError("Use a separate observation step for each node path.")
-        addresses = [("." if node == "@scene" else node.removeprefix("./"), prop)
+            raise ValueError('Use a separate observation step for each node path or address every field, '
+                             'e.g. {"observe":[".:field","@autoload/Name:field"]}.')
+        addresses = [(node.removeprefix("./"), prop)
                      for node, prop in (field.split(":", 1) for field in fields)]
         # With every property explicitly addressed, "." is only the unused
         # default. Keep rejecting competing non-root paths and mixed forms.
@@ -107,7 +120,7 @@ def normalize_step(step):
         return step
     action = step.get("action")
     if isinstance(action, dict):
-        if (step.keys() != {"action"} or action.keys() - {"action", "pressed", "node"}
+        if (step.keys() != {"action"} or action.keys() - {"action", "pressed", "node", "frames"}
                 or action.get("node", ".") != "."):
             raise ValueError("InputMap actions are global. Supply action and pressed.")
         return {field: value for field, value in action.items() if field != "node"}

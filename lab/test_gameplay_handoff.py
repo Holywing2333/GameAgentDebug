@@ -58,6 +58,33 @@ class HandoffTest(unittest.TestCase):
         self.graph.invalidate(None)
         self.assertEqual(role_handoff.collect(self.graph, {}), {})
 
+    def test_group_inputs_precede_any_edit_and_multiline_payload_is_explicit(self):
+        before = "    air = available()\n    charge = counter()\n    clutch = active()"
+        text = before + "\n    if clutch and air > low and charge >= reserve:\n        launch()"
+        (self.root / self.path).write_text(text, encoding="utf8")
+        self.capture(2, start=1, limit=2)
+        self.capture(3, start=3)
+        packet = role_handoff.collect(self.graph, {})
+        group, = packet["joint_conditions"]
+        self.assertEqual([r["name"] for r in group["inputs"]], ["air", "charge", "clutch"])
+        self.assertEqual(role_handoff.provenance(packet)["observation_ids"], [2, 3])
+        edit = {"path": self.path, "old": before, "new": before.replace("available", "sample").replace("counter", "count")}
+        hint = role_handoff.joint_condition(self.graph, edit)
+        self.assertEqual(hint["edited_names"], ["air", "charge"])
+        self.assertEqual([x["name"] for x in hint["other_possible_inputs"]], ["clutch"])
+        self.assertEqual(hint["definitions"][0]["replacement"], "    air = sample()")
+        self.assertNotIn("replacement", hint["definitions"][2])
+        self.graph.invalidate(self.path)
+        self.assertIsNone(role_handoff.joint_condition(self.graph, edit))
+        self.assertNotIn("joint_conditions", role_handoff.collect(self.graph, {}))
+
+    def test_group_focus_respects_an_unread_interval(self):
+        source = "a = read()\nb = select()\nreset()\nif a && b:\n    launch()"
+        (self.root / self.path).write_text(source, encoding="utf8")
+        self.capture(1, limit=2)
+        self.capture(2, start=4)
+        self.assertNotIn("joint_conditions", role_handoff.collect(self.graph, {}))
+
     def test_graph_keeps_direction_and_deduplicates(self):
         graph_spec = {"tool": "bp_graph", "args": {"path": self.path, "graph": "Main"}}
         rows = [{"id": "Out", "title": "Emit", "pins": [

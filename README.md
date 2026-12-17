@@ -6,7 +6,7 @@
 
 [快速开始](#快速开始) · [使用指南](docs/project-guide.md) · [架构与流程](docs/gameplay-agent-architecture.md) · [知识图谱消融](docs/four-arm-study.md)
 
-**0.8.1** 保留长回放的实测输入与末次采样，区分计时和状态进入，并允许有配对证据的候选在复核后补修一次。启用 `--guided-repair --reflection-policy interaction-review` 后，局部提案与普通编辑接受同一组复测。详见[运行方式、证据等级及边界](docs/behavior-verification.md)。本版尚未进行新一轮官方评测。
+**0.8.2** 补充角色位移观测，在编辑前检查同一条件的多项输入，并在补修末轮保留修改或维持原候选的选择。启用 `--guided-repair --reflection-policy interaction-review` 后，局部提案与普通编辑接受同一组复测。详见[运行方式、证据等级及边界](docs/behavior-verification.md)。本版尚未进行新一轮官方评测。
 
 ## 快速开始
 

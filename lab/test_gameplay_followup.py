@@ -10,7 +10,7 @@ from gameplay_agent import protocol, reflection, role_handoff
 from gameplay_agent.evidence_graph import EvidenceGraph
 from gameplay_agent.harness import Harness, Limits, Modules, Tool
 from gameplay_agent.providers import Reply
-from gameplay_agent.workspace import Workspace
+from gameplay_agent.workspace import Workspace, WriteJournal
 
 
 class FollowUpTests(unittest.TestCase):
@@ -112,6 +112,28 @@ class FollowUpTests(unittest.TestCase):
             h.verification_pending = h.reserve_pair = False
             self.assertTrue(h.observe({"tool": "play", "args": {}})[0])
             self.assertEqual(h.native_calls, 1)
+
+    def test_last_turn_can_resolve_the_review_or_preserve_the_live_candidate(self):
+        for apply in (True, False):
+            with self.subTest(apply=apply), TemporaryDirectory() as directory:
+                path = Path(directory) / "lever"
+                path.write_text("locked")
+                edit = {"tool": "edit", "args": {"path": "lever", "old": "locked", "new": "free"}}
+                keep = {"report": {"summary": "retain", "blocker": "missing observation"}}
+                turns = iter([{"tool": "read", "args": {"path": "lever"}}, edit if apply else keep])
+                prompts = []
+                def complete(messages, **_):
+                    prompts.append(messages)
+                    return Reply(json.dumps(next(turns)), "local", {})
+                h = Harness(SimpleNamespace(engine="mock", prompt="Check the lever", writable=lambda _: True),
+                            Workspace(path.parent), SimpleNamespace(complete=complete), Modules(),
+                            Limits(calls=2), path.parent, guided_repair=True, reflection_policy="interaction-review")
+                h.write_journal = WriteJournal(h.workspace, None)
+                focus = {"candidate_revision": 0, "subgoal": "address_review_findings"}
+                h.stage("repair", {"reflection_subgoal": focus}, 2, allow_incomplete=True)
+                self.assertIn("A candidate is already saved", prompts[-1][0]["content"])
+                self.assertNotIn("No change saved.", prompts[-1][-1]["content"])
+                self.assertEqual(path.read_text(), "free" if apply else "locked")
 
 
 if __name__ == "__main__":

@@ -68,6 +68,25 @@ class PublicBehavior(unittest.TestCase):
         self.assertEqual(coverage["dispatched_actions"], ["pulse"])
         self.assertEqual(self.contract.brief()["rules"][0]["line"], 5)
 
+    def test_sustained_press_is_not_a_tap_followed_by_idle_time(self):
+        self.contract = behavior.Contract.extract(RULES.replace("After 2", "After holding the switch active for 2"))
+        def check(events, end_seconds=None):
+            stream = [{"physics_tick": t, "actions": ["pulse"], "pressed": flag} for t,flag in events]
+            data = json.loads(recording(action_stream=stream))
+            if end_seconds is not None:
+                for point, seconds in zip(data["observations"], (0, end_seconds)):
+                    point["game_seconds"] = seconds
+            return self.reason(json.dumps(data))
+        self.assertEqual(check([]), "hold_not_witnessed")
+        self.assertEqual(check([(0, True), (1, False), (33, True)]), "hold_not_witnessed")
+        self.assertEqual(check([(0, True), (60, False)]), "observed_at_checkpoint")
+        self.assertEqual(check([(0, True), (60, False)], 2), "hold_not_witnessed")
+        self.assertEqual(check([(0, True), (90, False)], 2), "observed_at_checkpoint")
+        self.assertFalse(behavior._requires_hold("Hold a position for 5 s", "pulse"))
+        self.assertTrue(behavior._requires_hold("Hold pulse for 5 s", "pulse"))
+        self.contract = behavior.Contract.extract(RULES)
+        self.assertEqual(check([(0, True), (1, False)]), "observed_at_checkpoint")
+
     def test_clock_fields_cannot_stand_in_for_entry_even_in_a_condition(self):
         for field in ("@physics_tick", "@game_seconds", "until(@physics_tick)", "until(@game_seconds)"):
             data = json.loads(recording())
@@ -120,6 +139,24 @@ class PublicBehavior(unittest.TestCase):
             self.assertEqual(latest["latest_replay"]["observation_id"], 2)
             self.assertEqual(latest["latest_replay"]["samples"][-1]["sample"], 1)
             self.assertEqual(latest["coverage"]["separate_replays"][-1]["last_input_sample_tick"], 90)
+
+    def test_short_recovery_probe_can_lead_to_a_timed_run_or_grounded_report(self):
+        plan = {**PLAN, "args": {**PLAN["args"], "scene": "res://test.tscn"}}
+        short = {"tool": "play", "args": {**plan["args"], "steps": [
+            {"observe": "active"}, {"input": ["pulse"], "frames": 10}, {"observe": "tally"}]}}
+        with TemporaryDirectory() as directory:
+            ticks = iter([10, 90])
+            turns = iter([short, plan, {"report": {"checks": [dict(TARGET, observation_id=2)]}}])
+            h = self.make_harness(Path(directory), turns, simulate=lambda *_: recording(tick=next(ticks)))
+            report = h.stage("reproduce", {"previous_gap": "no_bound_target"}, 3, reserve_replay={"play"})
+            self.assertEqual(report["replay_events"], [2])
+            prompt = self.messages[1][-1]["content"]
+            self.assertIn("too short", prompt)
+            self.assertIn('"nominal_ticks_after_entry":60', prompt)
+            self.assertEqual(h.native_calls, 2)
+            runs = h.contract.coverage(h.baseline_readbacks)["separate_replays"]
+            self.assertIn("short_of_public_intervals", runs[0])
+            self.assertNotIn("short_of_public_intervals", runs[1])
 
     def test_unobserved_assisted_unlinked_and_wrong_direction(self):
         self.assertEqual(self.reason(recording(input_events=[])), "required_input_missing")
@@ -253,7 +290,10 @@ class PublicBehavior(unittest.TestCase):
             path = root / "counter.txt"
             path.write_text("broken")
             turns = iter([
-                {"report": {"hypotheses": ["writer"], "probes": [], "checks": []}},
+                {"report": {"hypotheses": ["writer"], "probes": [], "checks": [],
+                            "runtime_observations": [{"observation_id": "untrusted-slot"}],
+                            "recorded_replays": [{"value": "untrusted-slot"}],
+                            "verification_gap": "untrusted-slot"}},
                 PLAN, {"report": {"summary": "insufficient accumulation", "checks": [TARGET]}},
                 {"tool": "edit", "args": {"path": path.name, "old": "broken", "new": "fixed"}},
                 {"report": {"summary": "restored"}},
@@ -261,6 +301,7 @@ class PublicBehavior(unittest.TestCase):
             h = self.make_harness(root, turns, simulate=lambda *_: recording(
                 tally=3 if path.read_text() == "fixed" else 1, telemetry="x" * 22000))
             state = h.execute()
+            self.assertNotIn("untrusted-slot", json.dumps(state["diagnosis"]))
             self.assertEqual(h.check_authority, ("behavior",))
             self.assertEqual((state["before"][0]["matched"], state["after"][0]["matched"]), (False, True))
             self.assertEqual(state["reflection"]["outcome"], "verified")

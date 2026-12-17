@@ -1,6 +1,7 @@
 extends SceneTree
 ## One continuous public gameplay route. All limits are checked before launch.
 
+const SCENE_SCAN_LIMIT := 4096
 const COMPONENTS := {
 	TYPE_VECTOR2: "xy", TYPE_VECTOR2I: "xy",
 	TYPE_VECTOR3: "xyz", TYPE_VECTOR3I: "xyz",
@@ -133,7 +134,7 @@ func _scene_methods() -> Dictionary:
 
 func _body_positions() -> Dictionary:
 	var result := {}
-	for actor in _scene_nodes():
+	for actor in _scene_nodes(SCENE_SCAN_LIMIT):
 		if actor is CharacterBody2D or actor is CharacterBody3D:
 			var position: Variant = actor.get("global_position")
 			result[str(current_scene.get_path_to(actor))] = {"position": _value(position),
@@ -376,7 +377,7 @@ func _scene_context() -> Dictionary:
 	var landmarks := []
 	var signatures := {}
 	var properties := {}
-	var nodes := _scene_nodes(4096)
+	var nodes := _scene_nodes(SCENE_SCAN_LIMIT)
 	for node in nodes:
 		if properties.size() < 12:
 			var names := _observable_properties(node)
@@ -818,7 +819,14 @@ func _replay() -> void:
 	var skipped_steps := []
 	var steering := []
 	var sample_bodies: bool = spec.get("sample_bodies", false)
-	var start_bodies := _body_positions() if sample_bodies else {}
+	# Input feedback must still work after the one-time scene survey.
+	var track_bodies := sample_bodies
+	for command in spec.steps:
+		if command.has("input") or command.has("steer") or command.get("pressed", false):
+			track_bodies = true
+			break
+	var start_epoch := _scene_epoch
+	var start_bodies := _body_positions() if track_bodies else {}
 	var context := _scene_context() if sample_bodies else {}
 	for index in range(spec.steps.size()):
 		var step: Dictionary = spec.steps[index]
@@ -865,8 +873,11 @@ func _replay() -> void:
 			_dispatch(actions, press, index)
 			if press:
 				input_events.append({"step": index, "actions": actions, "physics_tick": tick})
-			if step.has("input"):
+			# Advance after dispatch without inserting a new step.
+			# Only input releases itself. A manual press persists across steps.
+			if step.has("frames"):
 				condition_result = await _wait_until(step, int(step.frames))
+			if step.has("input"):
 				_dispatch(actions, false, index)
 		else:
 			if step.has("call"):
@@ -931,8 +942,10 @@ func _replay() -> void:
 		result["skipped_steps"] = skipped_steps
 	if not steering.is_empty():
 		result["steering"] = steering
+	if track_bodies:
+		result["body_motion"] = {"before": start_bodies, "after": _body_positions(),
+			"before_epoch": start_epoch, "after_epoch": _scene_epoch}
 	if sample_bodies:
-		result["body_motion"] = {"before": start_bodies, "after": _body_positions()}
 		result.merge(context)
 	print("GAMEPLAY_REPLAY_RESULT=", JSON.stringify(result))
 	quit(0)

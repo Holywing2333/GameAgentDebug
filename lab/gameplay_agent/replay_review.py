@@ -39,6 +39,84 @@ def index_baseline(handoff):
     return {**handoff, "diagnosis": {**plan, "progression_audit": compact}}, archive
 
 
+def _replay_scope(plan, reading, context):
+    """Keep scene links for executed inputs, frozen requests and alternative branches."""
+    tool = reading["tool"]
+    run = plan["reproduction"].get("observed_interaction", {})
+    scenes = {context.get("main_scene"), run.get("replay", {}).get("args", {}).get("scene"),
+              reading.get("location", {}).get("scene")}
+    for field in ("samples", "scene_events"):
+        scenes.update(row.get("scene") for row in reading.get(field, ()))
+    for field in ("checks", "probes"):
+        for spec in plan.get(field, ()):
+            scene = spec.get("args", {}).get("scene")
+            if spec["tool"] == tool and isinstance(scene, str):
+                scenes.add(scene)
+    branches = plan.get("progression_audit", {}).get("scene_candidates", {}).get(tool, {})
+    for field in ("observed_scope", "contrast_scope", "related_unmeasured"):
+        scenes.update(branches.get(field, ()))
+    return scenes
+
+
+def compact_handoff(handoff, *, archive=None):
+    """Shorten a repair or review prompt. Never change a check, sample, or stored plan."""
+    plan = handoff.get("diagnosis", {})
+    reproduction = plan.get("reproduction", {})
+    run = reproduction.get("observed_interaction")
+    rows = plan.get("runtime_observations", [])
+    # A frozen failing target has bound event IDs instead of an exploratory run.
+    reading = run["readback"] if run else next(
+        (row for row in reversed(rows) if row["observation_id"] in reproduction.get("events", ())), None)
+    if not reading:
+        return handoff
+    event, tool = reading["observation_id"], reading["tool"]
+    compact = plan.copy()
+    # A prior failure can cause the very same readback to appear a second time.
+    if run and reading in plan.get("recorded_replays", ()):
+        others = [row for row in plan["recorded_replays"] if row != reading]
+        if others:
+            compact["recorded_replays"] = others
+        else:
+            compact.pop("recorded_replays")
+    if archive is None or event in archive or reading.get("archived"):
+        return {**handoff, "diagnosis": compact}
+
+    contexts = reproduction.get("input_context", {})
+    context = contexts.get(tool, {})
+    scope = _replay_scope(plan, reading, context)
+    focused = context.copy()
+    if "scenes" in context:
+        focused["scenes"] = [name for name in context["scenes"] if name in scope]
+    if "scene_resources" in context:
+        focused["scene_resources"] = {k: v for k, v in context["scene_resources"].items() if k in scope}
+    preview = reading.copy()
+    for field in ("scene_methods", "setup_signatures", "scene_properties", "scene_landmarks"):
+        preview.pop(field, None)
+    if reading.get("input_actions") == context.get("declared_input_actions"):
+        preview.pop("input_actions", None)
+    # Runtime excerpts are prefixes of the same engine response, sometimes cut mid-field.
+    related = [row for row in rows if row["observation_id"] == event and row["tool"] == tool]
+    record = {"input_context": {tool: context}, "runtime_observations": related}
+    if run:
+        record["observed_interaction"] = run
+    # read_baseline returns ordinary tool text. Keep every field inline if retrieval would truncate it.
+    if len(json.dumps({"pre_edit_only": True, "record": record}, ensure_ascii=False, separators=(",", ":"))) > 20000:
+        return {**handoff, "diagnosis": compact}
+    revised = reproduction.copy()
+    if run:
+        revised["observed_interaction"] = {**run, "readback": {**preview, "archived": True}}
+    if focused != context:
+        focused["full_catalog_observation_id"] = event
+        revised["input_context"] = {**contexts, tool: focused}
+    reduced = {**compact, "reproduction": revised}
+    if run and related:
+        reduced["runtime_observations"] = [row for row in rows if row not in related]
+    if len(json.dumps(compact, ensure_ascii=False)) - len(json.dumps(reduced, ensure_ascii=False)) < 240:
+        return {**handoff, "diagnosis": compact}
+    archive[event] = record
+    return {**handoff, "diagnosis": reduced}
+
+
 @dataclass(frozen=True)
 class InteractionReplay:
     """Adapter hooks for planning and proving a native gameplay input."""
@@ -217,7 +295,9 @@ def compact_result(output):
     view["excerpt_by_original_slot"] = {
         i: {k: row[k] for k in ("node", "property", "value", "error", "physics_tick", "game_seconds", "scene")
             if k in row} for i, row in enumerate(rows) if i < 4 or i >= len(rows) - 12}
-    for key in ("scene_events", "skipped_steps", "monitors"):
+    if "body_motion" in data:
+        view["body_motion"] = data["body_motion"]
+    for key in ("body_motion", "scene_events", "skipped_steps", "monitors"):
         if len(json.dumps(view, ensure_ascii=False)) > 8500:
             view.pop(key, None)
     return json.dumps(view, ensure_ascii=False, separators=(",", ":"))

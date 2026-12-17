@@ -6,7 +6,7 @@
 
 [快速开始](#快速开始) · [使用指南](docs/project-guide.md) · [架构与流程](docs/gameplay-agent-architecture.md) · [知识图谱消融](docs/four-arm-study.md)
 
-**0.11.0** 支持在同一次任务中[从玩家输入学习、逆推前提和连续执行](docs/continuous-play.md)。使用 Godot 适配器并启用 `--guided-repair --reflection-policy interaction-review` 后，角色可只提交公开目标，也可提供候选操作。本地规划器结合实测转移、源码条件和数值预测选择操作，按阶段检查实际读数。参阅[探索与单项消融](docs/exploration.md)和[行为核验](docs/behavior-verification.md)。本地测试验证了特定机制，尚无本版的正式评测成绩。
+**0.12.0** 在 Godot 引导式修复中支持[从终局条件推导中间目标](docs/continuous-play.md)。诊断和流程复核角色共享观测目录，检查重试可保留有效目标。规划器追溯已读分支和实测变化，控制器在同次运行中逐段复测。启用 `--guided-repair --reflection-policy interaction-review`。参阅[组件消融](docs/exploration.md)和[行为核验](docs/behavior-verification.md)。本版仅做本地机制验证，暂无独立评测结果。
 
 ## 快速开始
 

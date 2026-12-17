@@ -11,7 +11,7 @@ def _facts(state):
     # Durations, run identities and diagnostic geometry cannot unlock a skill.
     ignored = {"@physics_tick", "@game_seconds", "@steer_gap", "until(@steer_gap)", "@scene_epoch"}
     return {k: v for k, v in state.items() if k.rsplit(":", 1)[-1] not in ignored
-            and (":" in k or not k.startswith("@") or k in ("@scene", "@paused"))}
+            and (":" in k or not k.startswith("@") or k in ("@scene", "@paused", "@history"))}
 
 
 def _value(v):
@@ -20,7 +20,7 @@ def _value(v):
 
 
 def _scope(state):
-    return _value(state["@scene"]) if "@scene" in state else None
+    return (_value(state["@scene"]), state.get("@history")) if "@scene" in state else None
 
 
 @dataclass(frozen=True)
@@ -230,7 +230,7 @@ class Dynamics:
         forecasts = list(_forecasts(source, rows))
         varying = {k for r in rows for k in r.changes}
         # A static scene name cannot certify an unobserved gameplay outcome.
-        relevant = [f for f in forecasts if f[0] in varying or not varying and f[0] != "@scene"]
+        relevant = [f for f in forecasts if f[0] in varying or not varying and f[0] not in ("@scene","@history")]
         if not relevant:
             return result
         events = set().union(*(f[3] for f in relevant))
@@ -249,6 +249,9 @@ class Dynamics:
         successor = dict(state)
         if "@scene" in changes:
             successor = {k: v for k, v in state.items() if k.startswith("@autoload/")}
+            histories = {r.after.get("@history") for r in rows if r.after.get("@scene") == changes["@scene"]}
+            if len(histories) == 1 and None not in histories:
+                successor["@history"] = histories.pop()
         successor.update(changes)
         result.update(state=successor, effects=changes, confidence=confidence, uncertainty=1 - confidence,
                       support=len(events), evidence=sorted(events), disagreement=max(f[5] for f in relevant))

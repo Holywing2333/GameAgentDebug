@@ -29,6 +29,49 @@ def options(mission, book):
     return stages
 
 
+def automatic(plan, proposal, sequences, history, target, book):
+    """Bind a strategic proposal only after search selects the experiment."""
+    if plan["reason"] != "probe":
+        return {}
+    if route := proposal.route(plan["actions"][0], history, target):
+        return inferred(plan, route, book)
+    if len(plan["actions"]) == 1:
+        for probe in plan.get("milestones", ()):
+            if probe["basis"] == "control_probe":
+                for sequence in sequences:
+                    if sequence["actions"][0] == probe["action"]:
+                        return documented(plan, probe, sequence, book)
+    return {}
+
+
+def documented(plan, probe, sequence, book):
+    """A documented continuation is conditional on observing the opening action's effect."""
+    suffix = sequence["actions"][1:]
+    plan["actions"].extend(suffix)
+    plan["states"].extend([None] * len(suffix))
+    plan["cost"] += sum(1 + book.options[k][0]["frames"]/book.hz for k in suffix)
+    plan["documented_sequence"] = sequence
+    return {0: probe["goal"]}
+
+
+def inferred(plan, legs, book):
+    """Compile a proposed causal chain as one conditional experiment."""
+    controls, gates = [], {}
+    for i, leg in enumerate(legs):
+        key = leg["action"]
+        if "frames" in leg:
+            name = f"hold:{leg['frames']}:{key}"
+            book.options[name] = [{"input": [key], "frames": leg["frames"]}]
+            key = name
+        controls.append(key)
+        gates[i] = leg["goal"]
+    plan.update(reason="milestone_route", actions=controls, states=[None] * len(controls),
+                predicted=[], provenance=[], composed=False,
+                cost=sum(1 + sum(s["frames"] for s in book.options[k])/book.hz for k in controls),
+                milestones=[{**g, "action": k} for g, k in zip(legs, controls)])
+    return gates
+
+
 def extend(plan, mission, stages, offset):
     """Keep hypotheses separate from predictions. Return gates indexed by full action index."""
     index = mission.depth

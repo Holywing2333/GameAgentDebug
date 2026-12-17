@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 import hashlib
 import json
 import os
@@ -608,6 +608,7 @@ class GodotReplay:
             lines = stream.read(128_000).splitlines()
         section = main_scene = ""
         actions, autoloads = [], []
+        bindings = defaultdict(set)
         ticks = 60
         for line in lines:
             line = line.strip()
@@ -623,7 +624,15 @@ class GodotReplay:
                 match = re.fullmatch(r'("[^"]+"|[^=\s]+)\s*=\s*\{', line)
                 if match:
                     actions.append(match[1].strip('"'))
+                elif actions:
+                    for event in re.findall(r"Object\(InputEventKey,([^)]*)\)", line):
+                        if re.search(r'"(?:ctrl|shift|alt|meta)_pressed":\s*true', event):
+                            continue
+                        for code in re.findall(r'"(?:physical_)?keycode":\s*(\d{1,3})\b', event):
+                            if chr(int(code)).isascii() and chr(int(code)).isalnum():
+                                bindings[chr(int(code)).upper()].add(actions[-1])
         return {"main_scene": main_scene, "declared_input_actions": actions[:32], "autoloads": autoloads[:24],
+                "key_bindings": {k: next(iter(v)) for k, v in bindings.items() if len(v) == 1},
                 "project_ticks_per_second": ticks, "clock_source": "project.godot or default; confirm replay_timing",
                 "replay_limits": LIMITS.copy()}
 

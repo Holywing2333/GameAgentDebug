@@ -635,7 +635,10 @@ class Harness:
         report_system = (f"{identity} {role.instruction}\nThis turn is reserved for the final report. "
                          'Return a single JSON object with a "report" field. Use observations already gathered. '
                          "Keep the report short, explicitly state uncertainty, and omit tool actions.")
+        draft = goal_review = None
         if self.explorer and self.explorer.features.autonomy and name in ("diagnose", "progression"):
+            if handoff.get("goal_scope") and self.explorer.features.goal_recovery:
+                draft = self.explorer.draft
             system += strategy.GUIDANCE
             report_system += strategy.GUIDANCE
             if self.explorer.features.continuity and self.contract:
@@ -1072,6 +1075,10 @@ class Harness:
                         self.log("replay_action_recovered", stage=name, call=self.calls, tool=action["tool"])
                 report = report_body(action, name)
                 if isinstance(report, dict):
+                    if draft:
+                        goal_review = draft.review(report)
+                        self.log("goal_review", call=self.calls, **goal_review)
+                        report = {**report, "play_goals": draft.goals, "goal_scope": list(draft.scope)}
                     if name == "diagnose":
                         report, rejected = evidence.prepare_diagnosis(report, last_report_turn=turns_left == 1)
                         if self.guided_repair and turns_left > 1 and not sampled_structure and report["checks"]:
@@ -1104,8 +1111,7 @@ class Harness:
                             # an unresolved target here could turn a partial repair green.
                             if retry_checks:
                                 warned_checks.update(issue["reason"] for issue in fresh[:3])
-                                # Keep the validated reasoning fields, never the rejected
-                                # checks, executable proposals, or model-supplied evidence.
+                                # Planning hypotheses have their own validation and lifetime.
                                 summary = report.get("summary")
                                 hypotheses = report["hypotheses"]
                                 if (self.graded and isinstance(summary, str) and summary.strip()
@@ -1306,6 +1312,10 @@ class Harness:
                 if self.guided_repair and replay_gate and not report_only and turns_left > report_turns + 1:
                     retry = next_action
                 feedback = {"protocol_error": last_error, "instruction": retry}
+                if goal_review:
+                    feedback["goal_review"] = goal_review
+                    feedback["instruction"] += (" Retained goals survive omitted or empty play_goals. "
+                                                "Resubmit the complete corrected chain or set clear_play_goals:true.")
                 if name == "diagnose" and self.diagnostic_draft:
                     feedback["unverified_draft"] = self.diagnostic_draft
                     feedback["instruction"] += (" Reconsider this tentative diagnosis. Correct or omit unsupported "
@@ -1388,6 +1398,8 @@ class Harness:
                      if ok else None)
         rows = replay_review.compare_inputs(baseline, candidate) if candidate is not None else []
         result.update(status="exploratory" if rows else "unmeasured", observations=rows)
+        if candidate:
+            result["action_stream"] = replay_review.input_comparison(baseline, candidate)
         if rows and (span := temporal.comparison(baseline, candidate, replay_review.input_comparison(baseline, candidate))):
             result["timeline"] = span
         if not ok:
@@ -1489,6 +1501,26 @@ class Harness:
         self.log("survey_scope", tool=tool, previous=previous, candidates=linked, selected=linked[0])
         return linked[:1]
 
+    def _initial_catalog(self):
+        """Move one survey forward so the first proposal has actual addresses."""
+        if not (self.explorer and self.explorer.features.goal_recovery
+                and self.explorer.features.goal_binding and self.explorer.features.autonomy):
+            return {}
+        for tool, adapter in self.interactions.items():
+            if not (adapter.skill_book and adapter.context and adapter.discover_scene):
+                continue
+            try:
+                ctx = adapter.context(self.workspace)
+            except (ValueError, OSError) as error:
+                self.log("catalog_unavailable", tool=tool, reason=str(error))
+                continue
+            if not self.contract.player_actions(ctx.get("declared_input_actions", ())):
+                continue
+            entry = ctx.get("public_interface", {}).get("levels", [])[:1] or [ctx.get("main_scene")]
+            if entry[0] and self._discover_scene(tool, adapter, ctx, entry):
+                return self.explorer.goal_catalog(self.interactions, {tool: ctx}, self.baseline_readbacks)
+        return {}
+
     def _discover_scene(self, tool, adapter, context, references):
         limit = self.limits.native_calls
         if adapter.discover_scene is None:
@@ -1500,6 +1532,11 @@ class Harness:
             args = adapter.discover_scene(context, [context["main_scene"]])
         if args is None:
             return None
+        if self.explorer and self.explorer.features.goal_recovery:
+            for row in self.baseline_readbacks.values():
+                if row.calibration and row.spec == {"tool": tool, "args": args}:
+                    self.log("scene_discovery_reused", observation_id=row.event, tool=tool, scene=args.get("scene"))
+                    return {"request": row.spec, "discovery": row.summary()}
         if adapter.survey_on_read and args.get("scene") and self.write_journal is None:
             for row in reversed(self.baseline_readbacks.values()):
                 previous = row.spec["args"]
@@ -2105,6 +2142,7 @@ class Harness:
         if self.contract:
             constraints["public_contract"] = self.contract.brief()
             self.log("public_contract", **constraints["public_contract"])
+            constraints.update(self._initial_catalog())
         plan = self.stage("diagnose", constraints, max(1, self.limits.calls // 4), allow_incomplete=True)
         if plan is None:
             if not self.diagnostic_observations:
@@ -2116,6 +2154,8 @@ class Harness:
             if self.diagnostic_draft:
                 plan["unverified_draft"] = self.diagnostic_draft
                 self.log("diagnostic_draft_retained", source_call=self.diagnostic_draft["call"])
+            if self.explorer and self.explorer.draft and self.explorer.draft.goals:
+                plan.update(play_goals=self.explorer.draft.goals, goal_scope=list(self.explorer.draft.scope))
             self.log("diagnosis_fallback", reason=self.stage_error, observations=plan["observations"])
         # Measurement records and their archive keys must come from tools on this run.
         for field in ("progression_audit", "unconfirmed_guards", "startup_comparisons",
@@ -2137,6 +2177,11 @@ class Harness:
         # Reserve baseline replay capacity during the pre-freeze audit.
         self.pending_checks = tuple(plan["checks"])
         self.verification_pending = True
+        pair = plan.get("reproduction", {}).get("observed_interaction")
+        if (self.explorer and self.explorer.features.paired_replay
+                and self.reflection_policy.compare_unbound_inputs and pair):
+            self.reserve_pair = True
+            self.log("input_pair_reserved", baseline=pair["readback"]["observation_id"])
         if (progression := self._audit_progression(plan)) is not None:
             plan["progression_audit"] = progression
         if self.contract and plan["reproduction"].get("gap") and self.limits.calls - self.calls >= 12:

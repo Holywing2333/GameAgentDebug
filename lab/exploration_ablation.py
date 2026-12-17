@@ -43,6 +43,12 @@ def metrics(run, receipt):
     plans = [p for local in launches for p in local["plans"]]
     issued = [e for e in events if e["kind"] == "autonomous_plan"]
     bindings = [e for e in events if e["kind"] == "goal_binding"]
+    drafts = [e for e in events if e["kind"] == "goal_review"]
+    if (drafts and "goal_recovery" not in enabled
+            or any(p.get("milestones") for p in plans) and "milestones" not in enabled
+            or any(p.get("timing") for p in plans) and "duration" not in enabled
+            or any(p.get("documented_sequence") for p in plans) and "sequences" not in enabled):
+        raise ValueError("Planning trace disagrees with the enabled components")
     scopes = [e for e in events if e["kind"] in ("survey_scope", "linked_scene_scope")]
     if (bindings and not {"goal_binding", "autonomy"} <= enabled or scopes and "scene_scope" not in enabled):
         raise ValueError("Goal or scene selection occurred with its component disabled")
@@ -84,6 +90,16 @@ def metrics(run, receipt):
                 diagnostic_approaches=len(diagnostics),
                 autonomous_attempts=len(plans), autonomous_steps=counts.get("autonomous", {}).get("confirmed_steps", 0),
                 targeted_plans=sum(bool(e.get("target")) for e in issued),
+                role_goals_proposed=sum(e["proposed"] for e in drafts),
+                role_goals_retained=sum(len(e["retained"]) for e in
+                                        {d.get("stage_id"): d for d in drafts}.values()),
+                milestones_proposed=sum(len(p.get("milestones", ())) for p in plans),
+                milestones_dispatched=counts.get("autonomous", {}).get("milestones_dispatched", 0),
+                milestones_measured=sum(len(p.get("milestone_hits", ())) for p in plans),
+                measured_goal_depth=sum(local["mission"]["reached"] for local in launches),
+                unbound_pairs_reserved=sum(e["kind"] == "input_pair_reserved" for e in events),
+                identical_unbound_pairs=sum(e["kind"] == "exploratory_input_comparison"
+                                             and e.get("action_stream") == "identical" for e in events),
                 goal_bindings=sum(len(e["accepted"]) for e in bindings),
                 declined_goals=sum(len(e["declined"]) for e in bindings),
                 scene_selections=len(scopes),

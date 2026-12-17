@@ -78,6 +78,12 @@ class Trial:
             yield before, action, after
             before = after
 
+    def first_elapsed(self, row):
+        ticks = {s["step"]: s["physics_tick"] for s in row.samples.values()
+                 if s.get("physics_tick") is not None}
+        if 0 in ticks and self.checkpoints[0] in ticks:
+            return ticks[self.checkpoints[0]] - ticks[0]
+
 
 class SkillBook:
     """The adapter owns mechanics. The search layer sees opaque IDs."""
@@ -103,6 +109,9 @@ class SkillBook:
         self.expanded = False
         self.resampled = {}
         self.scene_lead = None
+        self.levels = ()
+        self.sources = {}
+        self.bindings = {}
 
     def refocus(self, row):
         """End-to-end body motion may suggest new sensors, never a per-input effect."""
@@ -132,14 +141,16 @@ class SkillBook:
         self.catalog = tuple(dict.fromkeys([*self.catalog, *book.catalog]))
         self.observed.update(book.observed)
 
-    def configure(self, contract, mission, hints):
+    def configure(self, contract, mission, hints, probes=()):
         self.focus = [g.signal for g in mission.goals if g.signal != "@scene"]
+        self.focus.extend(p["signal"] for p in probes)
         words = set().union(*(behavior._words(contract.line(i)) for i in contract.goals))
         self.fields = list(self.catalog)
         self.fields.sort(key=lambda k: (self.expanded and k not in self.observed
                                         and k.rsplit(":", 1)[-1] not in hints
                                         and not k.endswith((":global_position.x", ":global_position.y")),
                                         not bool(behavior._words(k.rsplit(":", 1)[-1]) & words),
+                                        bool(probes) and k.rsplit(":", 1)[-1].casefold() not in words,
                                         k.rsplit(":", 1)[-1] not in hints, not k.startswith(".:")))
         persistent = [k for k in self.fields if k.startswith("@autoload/") and k in self.observed][:2]
         self.fields = list(dict.fromkeys(self.focus + (persistent if self.expanded else []) + self.fields))[:6]
@@ -275,10 +286,13 @@ class SkillBook:
         if fields:
             trial.spec["args"]["monitor"] = fields
 
-    def compile(self, actions, states, *, feedback, initial=None, alternatives=None, milestones=None):
+    def compile(self, actions, states, *, feedback, initial=None, alternatives=None, milestones=None, entry=None):
         group = {"observe": [".:@scene", *self.fields]}
         steps, checkpoints, boundaries = [group], [], []
         guards = []
+        for key, value in (entry or {}).items():
+            steps.append({**_read(key), "proceed_if": value})
+            guards.append(key)
         for i, action in enumerate(actions):
             start = len(steps)
             steps.extend(self.options[action])
@@ -349,6 +363,9 @@ def godot_skills(contract, context, rows, *, compound=True):
             fields.extend(actors[0]["node"] + ":global_position." + axis for axis in "xy")
             break
     book = SkillBook(tool, dict(project=project, scene=scene), keys, hz, fields, compound=compound)
+    book.levels = context.get("public_interface", {}).get("levels", ())
+    book.sources = context.get("scene_resources", {})
+    book.bindings = context.get("key_bindings", {})
     book.expanded = expanded
     for row in same:
         for sample in row.samples.values():

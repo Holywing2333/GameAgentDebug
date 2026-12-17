@@ -15,6 +15,8 @@ _PRESS = re.compile(
     r"""\s*\(\s*&?["']([^"']{1,96})["']\s*\)""")
 _FIELD = r"(?:(?:this|self)\.)?([A-Za-z_]\w*)"
 _TEST = re.compile(r"(?:(not\s+|!)\s*)?" + _FIELD + r"(?:\s*(==|!=)\s*(true|false))?")
+_BOUND = re.compile(_FIELD + r"\s*(>=|<=|==)\s*(-?\d+(?:\.\d+)?)")
+_SCENE = re.compile(r"""get_tree\(\)\.change_scene_to_file(?:\.call_deferred)?\(\s*["'](res://[^"']+)["']\s*\)""")
 _WRITE = re.compile(_FIELD + r"\s*(?:[-+*/|&^]?=(?!=|>)|\+\+|--)")
 _DECLARE = re.compile(r"(?:(?:@\w+|public|private|protected|static|export)\s+)*"
                       r"(?:var|bool|int|float|string|double)\s+(\w+)")
@@ -33,6 +35,12 @@ def _condition(text, line, aliases):
             conditions.append({"action": trigger[1], "line": line})
         elif term in aliases:
             conditions.append({**aliases[term], "tested_at": line})
+        elif bound := _BOUND.fullmatch(term):
+            number = float(bound[3])
+            if not -float("inf") < number < float("inf"):
+                return []
+            value = {">=": {"min": number}, "<=": {"max": number}, "==": number}[bound[2]]
+            conditions.append({"field": bound[1], "line": line, "requires": value})
         elif (test := _TEST.fullmatch(term)) and test[2] not in {"true", "false"}:
             required = test[4] != "false"
             if test[3] == "!=":
@@ -51,7 +59,7 @@ def _source(path, lines, declarations):
     aliases = {}
     for n in sorted(lines):
         text = lines[n][0].expandtabs(4)
-        code = re.split(r"#|//", text.strip(), 1)[0].strip()
+        code = re.split(r"#|(?<!:)//", text.strip(), 1)[0].strip()
         if previous != n - 1:
             stack.clear()
             local.clear()
@@ -79,18 +87,19 @@ def _source(path, lines, declarations):
             if not inline.strip():
                 continue
             code = inline.strip()
+        destination = _SCENE.fullmatch(code)
         write = _WRITE.match(code)
         if write:
             aliases.pop(write[1], None)
-        if not write or write[1] in local or any(not clause for _, clause in stack):
+        if (not write and not destination) or (write and write[1] in local) or any(not c for _, c in stack):
             continue
-        field = write[1]
+        field = "@scene" if destination else write[1]
         clauses = [part for _, clause in stack for part in clause]
-        if direct := _PRESS.fullmatch(code[write.end():].strip().rstrip(";")):
+        if write and (direct := _PRESS.fullmatch(code[write.end():].strip().rstrip(";"))):
             clauses.append({"action": direct[1], "line": n})
         inputs = [c for c in clauses if "action" in c]
         guards = [c for c in clauses if "field" in c]
-        if not clauses and path in declarations.get(field, ()):
+        if write and not clauses and path in declarations.get(field, ()):
             # A displayed value may be derived from a different component. Preserve
             # its read dependencies as locations to inspect, never as an input rule.
             rhs = re.sub(r"""["'][^"']*["']""", "", code[write.end():])
@@ -105,6 +114,7 @@ def _source(path, lines, declarations):
         origin.update(c["tested_at"] for c in inputs if "tested_at" in c)
         yield dict(path=path, field=field, write_line=n, guards=guards,
                    source_events=sorted({lines[i][1] for i in origin}),
+                   **({"destination": destination[1]} if destination else {}),
                    **({"action": inputs[0]["action"], "input_line": inputs[0]["line"]} if inputs else {}))
 
 
@@ -214,18 +224,19 @@ class BehaviorLinks:
     def _joined(self, keys, scene):
         for rule in self._rules:
             path = rule["path"]
-            address = self._address(path, rule["field"], keys, scene)
+            address = "@scene" if "destination" in rule else self._address(path, rule["field"], keys, scene)
             if not address:
                 continue
             blocked, missing, guards = False, False, []
             for guard in rule["guards"]:
                 key = self._address(path, guard["field"], keys, scene)
-                if key and key.rpartition(":")[0] != address.rpartition(":")[0]:
+                if key and address != "@scene" and key.rpartition(":")[0] != address.rpartition(":")[0]:
                     key = None  # A local guard cannot read another receiver by bare name.
                 value = keys.get(key)
-                if type(value) is not bool:
+                match = replay_match(value, guard["requires"])
+                if match is None:
                     missing = True
-                elif value != guard["requires"]:
+                elif not match:
                     blocked = True
                 guards.append({**guard, "key": key, **({"before": value} if key in keys else {})})
             readiness = "blocked" if blocked else "unknown" if missing else "consistent"
@@ -263,7 +274,7 @@ class BehaviorLinks:
         focused = direct.copy()
         for row in focused:
             for guard in row["guards"]:
-                if guard.get("before") is guard["requires"]:
+                if replay_match(guard.get("before"), guard["requires"]) is True:
                     continue
                 for source in rules:
                     if (source["path"] == row["path"] and source["key"] == guard["key"]
@@ -271,16 +282,21 @@ class BehaviorLinks:
                         focused.append(source)
         return focused
 
-    def candidates(self, fields, actions):
+    def candidates(self, fields, actions, *, sources=None):
         """Possible writers with resolvable guards, never asserted effects or desired values."""
         if not self._active():
             return []
         candidates = []
         for row in self._joined(fields, fields.get("@scene")):
-            if row.get("action") not in actions or not all(g["key"] for g in row["guards"]):
+            if sources and row["path"] not in sources:
                 continue
-            candidates.append(dict(signal=row["key"], action=row["action"],
+            if row.get("action") not in actions and not ("destination" in row and "action" not in row):
+                continue
+            if not all(g["key"] for g in row["guards"]):
+                continue
+            candidates.append(dict(signal=row["key"], action=row.get("action"),
                                    requires={g["key"]: g["requires"] for g in row["guards"]},
+                                   **({"destination": row["destination"]} if "destination" in row else {}),
                                    source_events=row["source_events"]))
         return candidates
 
@@ -288,6 +304,8 @@ class BehaviorLinks:
         if not self._active():
             return {}
         goals = _goal(goal)
+        if goal and not goals:
+            return {}
         pending = {key: v for key, v in goals.items()
                    if key not in state or replay_match(state[key], v) is not True}
         if goals and not pending:

@@ -4,9 +4,8 @@ from collections import Counter
 from dataclasses import asdict, dataclass, fields, replace
 import json
 
-from . import behavior, semantic_review
+from . import behavior, semantic_review, skills, strategy
 from .autonomy import AutonomousPlay
-from . import strategy
 from .replay import normalize_steps
 from .route_control import Controller
 from .route_plan import guide, RoutePlan
@@ -32,6 +31,12 @@ class Features:
     inverse: bool = True
     continuity: bool = True
     adaptive_budget: bool = True
+    goal_recovery: bool = True
+    milestones: bool = True
+    history: bool = True
+    duration: bool = True
+    paired_replay: bool = True
+    sequences: bool = True
 
     @classmethod
     def select(cls, disabled=(), *, evidence_graph=True):
@@ -47,7 +52,8 @@ class Features:
             return self
         manual = replace(self, autonomy=False, search=False, effects=False, skills=False, grounding=False,
                          scene_scope=False, goal_binding=False, affordances=False, inverse=False,
-                         continuity=False, adaptive_budget=False)
+                         continuity=False, adaptive_budget=False, goal_recovery=False, milestones=False,
+                         history=False, duration=False, paired_replay=False, sequences=False)
         if any(a.route_control for a in adapters.values()):
             return manual
         return replace(manual, planner=False, controller=False)
@@ -80,6 +86,7 @@ class Exploration:
         self.player = self.snapshot = self.play_summary = None
         self.players = {}
         self.anchors = {}
+        self.draft = None
         self.sealed = False
 
     def launches(self, adapters, contexts, readbacks):
@@ -89,8 +96,12 @@ class Exploration:
             if not adapter or not adapter.skill_book or not adapter.route_control:
                 continue
             rows = [r for r in readbacks.values() if r.spec["tool"] == tool]
-            if self.features.continuity and tool in self.anchors:
-                # A deliberate player route may move the launch. A passive survey cannot.
+            active = self.player
+            if (self.features.history and active and active.plans and active.scope[0] == tool and not active.completed
+                    and (active.mission.goals or active.book.scene_lead)):
+                # A separate launch is diagnostic. Keep the original campaign.
+                rows = [r for r in rows if skills.scope(r) == active.scope]
+            elif self.features.continuity and tool in self.anchors:
                 anchor = self.anchors[tool]
                 if rows and getattr(rows[-1], "calibration", False) and anchor in rows:
                     anchor = next((r for r in reversed(rows) if not r.calibration and r.input_samples), anchor)
@@ -109,9 +120,15 @@ class Exploration:
 
     def goal_catalog(self, adapters, contexts, readbacks):
         if self.features.autonomy and self.features.goal_binding:
-            for scope, _, _, book in self.launches(adapters, contexts, readbacks):
-                choices = strategy.Observables(self.contract, book.catalog, book.observed, book.keys)
+            for scope, _, context, book in self.launches(adapters, contexts, readbacks):
+                scenes = context.get("scenes", ())
+                choices = strategy.Observables(self.contract, book.catalog, book.observed, book.keys, scenes)
+                if self.features.goal_recovery:
+                    self.draft = strategy.GoalDraft(scope, choices)
                 return {"goal_scope": list(scope), "goal_choices": choices.choices(),
+                        "scene_choices": scenes,
+                        "catalog_observations": [r.event for r in readbacks.values()
+                                                 if hasattr(r, "event") and skills.scope(r) == scope],
                         "player_controls": book.keys}
         return {}
 
@@ -124,11 +141,16 @@ class Exploration:
             updated = audit.get("play_goals")
             if self.features.goal_binding and audit.get("goal_scope") and tuple(audit["goal_scope"]) != scope:
                 updated = None
-            goals = updated or diagnosis.get("play_goals")
+            goals = diagnosis.get("play_goals")
             if self.features.goal_binding:
-                catalog = strategy.Observables(self.contract, book.catalog, book.observed, book.keys)
-                goals, refused = catalog.bind(goals)
-                self.log("goal_binding", scope=scope, accepted=goals, declined=refused)
+                catalog = strategy.Observables(self.contract, book.catalog, book.observed, book.keys,
+                                               context.get("scenes", ()))
+                if diagnosis.get("goal_scope") and tuple(diagnosis["goal_scope"]) != scope:
+                    goals = None
+                updated, refused = catalog.bind(updated)
+                goals, rejected = catalog.bind(goals)
+                self.log("goal_binding", scope=scope, accepted=updated or goals, declined=refused + rejected)
+            goals = updated or goals
             if scope not in self.players:
                 self.players[scope] = AutonomousPlay(self.features, self.contract, graph, book, goals, self.log)
             self.player = self.players[scope]
@@ -231,6 +253,12 @@ class Exploration:
         for actor in self.players.values():
             for pair in actor.contrasts:
                 active.pop(pair["control"], None)
+        if self.features.paired_replay and self.player:
+            if self.player.mission.witness in active:
+                return active[self.player.mission.witness]
+            for plan in reversed(self.player.plans):
+                if plan.get("milestone_hits") and plan["observation_id"] in active:
+                    return active[plan["observation_id"]]
         for route in self.routes:
             visits = [v for v in route["visits"] if v["observation_id"] in active]
             depth = max((v["depth"] for v in visits), default=0)

@@ -46,25 +46,27 @@ def milestone(key, value, via):
     return dict(line=1, observe=".:"+key, expect=value, via=via)
 
 
-def boot(root, source=PANEL, goals=None, disabled=(), limit=8):
-    project(root, source)
+def boot(root, source=PANEL, goals=None, disabled=(), limit=8, *, actions=MENU, rules=RULES):
+    project(root, source, actions)
     runner = godot.GodotReplay(binary=Path(os.environ["GAMEPLAY_TEST_LINUX_GODOT"]))
     workspace = Workspace(root)
     adapter = replay_review.InteractionReplay(godot.planned_interaction, godot.interaction_samples,
                                                route_control=True, skill_book=skills.godot_skills)
     context = runner.input_context(workspace)
     graph = EvidenceGraph({**EXTRACTORS, "play": EXTRACTORS["godot_replay"]})
-    request = dict(tool="read", args={"path": "console.gd"})
-    graph.capture(workspace, request, workspace.run("read", request["args"], writable=False), 1)
+    sources = sorted(root.glob("*.gd"))
+    for event, script in enumerate(sources,1):
+        request = dict(tool="read", args={"path": script.name})
+        graph.capture(workspace, request, workspace.run("read", request["args"], writable=False), event)
     rows = {}
     def execute(spec, calibration):
-        event = len(rows)+2
+        event = len(sources)+len(rows)+1
         output = runner.run(workspace, spec["args"], 110)
         rows[event] = replay_review.Readback.from_result(event, spec, output, interaction=adapter,
                                                          calibration=calibration)
         return {"replay_readback": {"observation_id": event}}
     execute(dict(tool="play", args=runner.discover_scene(context, [SCENE])), True)
-    rules = behavior.Contract.extract(RULES)
+    rules = behavior.Contract.extract(rules)
     exp = exploration.Exploration(exploration.Features.select(disabled), rules, lambda *a, **kw: None)
     exp.play({"play": adapter}, dict(input_context={"play":context}, diagnosis={"play_goals":goals}),
              graph, rows, execute, lambda _:len(rows)<limit)

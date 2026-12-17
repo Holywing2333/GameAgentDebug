@@ -26,6 +26,7 @@ STAGES = (
     'Optionally add via (one exact player control ID, or a list of up to eight steps of the form '
     '{"input":["ID"],"frames":12} or {"wait":30}) to a goal. It proposes how to reach that goal. '
     'The controller will test the result before continuing. Use only publicly documented controls. '
+    'Input sequences depend on the previous goal unless independent:true starts a new chain. '
     'Do not supply methods, success flags or an independent launch for a later milestone.')
 
 
@@ -45,8 +46,8 @@ def _address(name):
     if not isinstance(name, str) or not name or len(name) > 256:
         return None
     node, _, prop = name.rpartition(":")
-    if name == "@scene":
-        return name
+    if name in ("@scene", ".:@scene"):
+        return "@scene"
     if not re.fullmatch(r"[A-Za-z_]\w*(?:\.[xyzw]|/[A-Za-z_]\w*)?", prop):
         return None
     if node and node != "." and any(s in ("", "..", ".") or "\\" in s or ":" in s for s in node.split("/")):
@@ -94,9 +95,10 @@ def supported(via, keys):
 class Observables:
     """Local to a single launch. Discovery supplies names, live samples supply types."""
 
-    def __init__(self, contract, fields, samples, keys=()):
+    def __init__(self, contract, fields, samples, keys=(), scenes=()):
         self.contract = contract
         self.keys = keys
+        self.scenes = scenes
         self.fields = set(fields) | {"@scene"}
         self.last = {k: v for k, v in samples.items()
                      if k in self.fields and v is not None and evidence._scalar(v)}
@@ -121,33 +123,63 @@ class Observables:
     def bind(self, items):
         """No fuzzy field selection, type coercion or automatic expected values."""
         accepted, declined = [], []
-        for index, item in enumerate(items[:6] if isinstance(items, list) else ()):
+        items = items[:6] if isinstance(items, list) else []
+        ordered = any(isinstance(g, dict) and "via" in g for g in items)
+        blocked = False
+        for index, item in enumerate(items):
+            if isinstance(item, dict) and item.get("independent") is True:
+                blocked = False
             raw = item.get("observe") if isinstance(item, dict) else None
             name = _address(raw)
             if isinstance(raw, str) and ":" not in raw and "." in raw:
                 matches = {key for key in self.fields if key.replace(":", ".", 1) == raw or key == name}
                 name = next(iter(matches)) if len(matches) == 1 else None
+            item = item if isinstance(item, dict) else {}
+            errors = []
             if name not in self.fields:
-                reason = "unobserved_address"
-            elif not proposed(self.contract, [{**item, "observe": name}]):
-                reason = "invalid_reference_or_expectation"
-            elif name in self.last and evidence.replay_match(self.last[name], item["expect"]) is None:
-                reason = "incompatible_type"
-            elif (isinstance(item["expect"], dict) and name in self.last
-                  and evidence.replay_match(self.last[name], item["expect"]) is True
-                  and not any(g["observe"] == name for g in accepted)):
-                reason = "range_already_satisfied"
-            elif "via" in item and not supported(item["via"], self.keys):
-                reason = "unsupported_player_sequence"
+                errors.append("unobserved_address")
+            if not self.contract.planning_line(item.get("line")):
+                errors.append("invalid_reference")
+            value = item.get("expect")
+            if value is None or not (evidence._scalar(value) or evidence._interval(value)):
+                errors.append("invalid_expectation")
+            elif name == "@scene" and self.scenes and value not in self.scenes:
+                errors.append("unknown_scene")
+            elif name in self.last:
+                match = evidence.replay_match(self.last[name], value)
+                if match is None:
+                    errors.append("incompatible_type")
+                elif match and isinstance(value, dict) and not any(g["observe"] == name for g in accepted):
+                    errors.append("range_already_satisfied")
+            if "via" in item and not supported(item["via"], self.keys):
+                errors.append("unsupported_player_sequence")
+            if blocked:
+                errors.append("missing_prerequisite")
+            if errors:
+                declined.append(dict(index=index, reason=errors[0], errors=errors))
+                blocked = ordered
             else:
                 via = {"via": item["via"]} if "via" in item else {}
-                accepted.append(dict(observe=name, line=item["line"], expect=item["expect"], **via))
-                continue
-            declined.append({"index": index, "reason": reason})
-            if any(isinstance(g, dict) and "via" in g for g in items[:6]):
-                # Dropping a prerequisite must not authorize a later input.
-                break
+                accepted.append(dict(observe=name, line=item["line"], expect=value, **via))
+                if ordered and item.get("independent") is True and len(accepted) > 1:
+                    accepted[-1]["independent"] = True
         return accepted, declined
+
+
+class GoalDraft:
+    """Keep validated planning proposals separate from a rejected check packet."""
+
+    def __init__(self, scope, catalog):
+        self.scope, self.catalog = scope, catalog
+        self.goals = []
+
+    def review(self, report):
+        items = report.get("play_goals", [])
+        accepted, declined = self.catalog.bind(items)
+        if accepted or report.get("clear_play_goals") is True:
+            self.goals = accepted
+        return dict(scope=self.scope, proposed=len(items[:6]) if isinstance(items, list) else 0,
+                    retained=self.goals, declined=declined)
 
 
 def scene_lead(contract, interface):
@@ -200,6 +232,19 @@ def infer(contract, fields):
     return []
 
 
+def with_history(measured):
+    """Distinguish revisits without treating a session ID as a transferable state."""
+    path = []
+    for before, action, after in measured:
+        if path:
+            before = {**before, "@history": evidence._signature(path)}
+        if before.get("@scene") != after.get("@scene"):
+            path.append(before.get("@scene"))
+        if path:
+            after = {**after, "@history": evidence._signature(path)}
+        yield before, action, after
+
+
 class Mission:
     """A stage can advance only via ordered samples from a single launch."""
 
@@ -217,7 +262,7 @@ class Mission:
             return {goal.signal: goal.expect}
         return {}
 
-    def update(self, actions, states, event, *, replaying=False):
+    def update(self, actions, states, event, *, replaying=False, initial=None):
         hits = []
         for index, state in enumerate(states):
             if len(hits) >= len(self.goals):
@@ -225,17 +270,21 @@ class Mission:
             goal = self.goals[len(hits)]
             if not goal.matches(state):
                 continue
-            # A persistent value cannot witness a repeated event.
-            earlier = [i for g, i in zip(self.goals, hits) if g.signal == goal.signal
-                       and evidence._signature(g.expect) == evidence._signature(goal.expect)]
-            if earlier and not any(goal.signal in s and evidence.replay_match(s[goal.signal], goal.expect) is False
-                                   for s in states[earlier[-1]+1:index]):
+            # A true value at launch or the previous milestone is not a new event.
+            # Missing samples do not establish departure.
+            start = hits[-1] if hits else -1
+            prior = [initial or {}, *states[:index]]
+            known = [m for s in prior[start+1:] if goal.signal in s
+                     and (m := evidence.replay_match(s[goal.signal], goal.expect)) is not None]
+            repeated = any(g.signal == goal.signal and evidence._signature(g.expect) ==
+                           evidence._signature(goal.expect) for g in self.goals[:len(hits)])
+            if (initial is not None or repeated) and (not known or known[-1]):
                 continue
             hits.append(index)
         # A replayed prefix that drifted must not keep its stale progress.
         if not replaying and len(hits) < self.depth and actions[:len(self.prefix)] != self.prefix:
             return
-        if hits and (len(hits) != self.depth or hits[-1] <= len(self.prefix)-1):
+        if hits and (replaying or len(hits) != self.depth or hits[-1] <= len(self.prefix)-1):
             self.prefix = actions[:hits[-1]+1]
             self.states = states[:hits[-1]+1]
             self.witness, self.hits = event, hits

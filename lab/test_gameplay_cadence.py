@@ -108,6 +108,10 @@ class TimingTests(unittest.TestCase):
         self.assertFalse(h._reserve_scene_probe("reproduce", spec))
         reading.calibration = False
         self.assertTrue(h._reserve_scene_probe("reproduce", spec))
+        h.native_calls = 2
+        self.assertFalse(h._reserve_scene_probe("reproduce", spec))
+        self.assertTrue(h._reserve_scene_probe("reproduce", spec, extra=1))
+        h.native_calls = 3
         h.guided_repair = False
         self.assertFalse(h._reserve_scene_probe("reproduce", spec))
         h.guided_repair = True

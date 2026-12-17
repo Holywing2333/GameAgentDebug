@@ -57,6 +57,7 @@ class Exploration:
         self.retries = 0
         self.reviews = []
         self.routes = []
+        self.approach = None
 
     def guidance(self, adapters):
         if not (self.features.planner or self.features.controller):
@@ -115,12 +116,19 @@ class Exploration:
 
     def _rank(self, row):
         """Select a diagnostic replay, never a passing score. Ignore proposed numbers."""
-        signals = {row.samples[i]["property"] for i in row.input_samples} - {"@game_seconds", "@physics_tick"}
+        signals = {row.samples[i]["property"] for i in row.input_samples} - {
+            "@game_seconds", "@physics_tick"} - behavior.GEOMETRY
         rules = [self.contract.line(i) for i in self.contract.goals]
         relevant = any(behavior._words(prop) & behavior._words(rule) for prop in signals for rule in rules)
-        seconds = json.loads(row.output).get("replay_timing", {}).get("game_seconds")
         horizon = max((behavior.minimum_seconds(rule) for rule in rules), default=0)
-        timed = bool(horizon and isinstance(seconds, (float, int)) and seconds >= horizon)
+        # A long launch alone gives no preference. Reward a possible interval
+        # only between distinct input-aligned readings in this same execution.
+        observed = [row.samples[i] for i in sorted(row.input_samples)
+                    if row.samples[i]["property"] in signals and "game_seconds" in row.samples[i]]
+        timed = bool(horizon and any(
+            (a["node"], a["property"]) != (b["node"], b["property"])
+            and b["game_seconds"] - a["game_seconds"] + 1e-6 >= horizon
+            for i, a in enumerate(observed) for b in observed[i+1:]))
         return (relevant, bool(signals), timed, self.memory.reliability(row.event),
                 self.memory.priorities().get(row.event, 0), row.event)
 
@@ -128,6 +136,7 @@ class Exploration:
         # Depth is comparable only within one plan. Extra proposed checkpoints
         # cannot outrank another route with a public outcome.
         active = {r.event: r for r in readbacks.values() if r.input_samples and not r.calibration and
+                  any(r.samples[i]["property"] not in behavior.GEOMETRY for i in r.input_samples) and
                   not any("call" in step for step in normalize_steps(r.spec["args"]["steps"]))}
         for route in self.routes:
             visits = [v for v in route["visits"] if v["observation_id"] in active]
@@ -143,6 +152,8 @@ class Exploration:
         result = {}
         if brief := self.memory.brief():
             result["transitions"] = brief
+        if self.approach:
+            result["diagnostic_approach"] = self.approach
         if best := self.preferred(readbacks):
             result["pre_edit_event"] = best.event
             if best.event in self.attempts:
@@ -156,7 +167,51 @@ class Exploration:
             result["statuses"] = [f["status"] for f in review["findings"]]
         return result
 
-    def run_route(self, action, context, adapter, readbacks, execute, room):
+    def recover_approach(self, adapters, contexts, readbacks, execute, room):
+        """At most one extra native probe. It cannot satisfy the player's replay obligation."""
+        if self.routes or not (self.features.planner and self.features.controller):
+            return
+        for tool, context in contexts.items():
+            adapter = adapters.get(tool)
+            if not adapter or not adapter.route_control or not adapter.approach_probe:
+                continue
+            rows = [r for r in readbacks.values() if r.spec["tool"] == tool]
+            proposal = adapter.approach_probe(self.contract, context, rows)
+            if not proposal:
+                continue
+            action = proposal.pop("action")
+            if not room(action):
+                self.log("approach_deferred", reason="native_reserve")
+                return
+            self.log("approach_proposed", tool=tool, **proposal)
+            try:
+                feedback = self.run_route(action, context, adapter, readbacks, execute, room, diagnostic=True)
+            except ValueError as error:
+                self.log("approach_deferred", reason=str(error)[:300])
+                return
+            event = feedback.get("replay_readback", {}).get("observation_id")
+            if event not in readbacks:
+                self.log("approach_unmeasured", tool=tool)
+                return
+            row = readbacks[event]
+            data = json.loads(row.output)
+            after = data.get("after_steering", {})
+            before = json.loads(readbacks[proposal["survey"]].output)
+            previous = {item["node"] for item in before["scene_landmarks"]}
+            appeared = [item["node"] for item in after.get("scene_landmarks", [])
+                        if item["node"] not in previous]
+            self.approach = dict(**proposal, tool=tool, observation_id=event,
+                                 launch={k: row.spec["args"][k] for k in ("project", "scene") if k in row.spec["args"]},
+                                 steering=data.get("steering"), motion_after=data.get("body_motion", {}).get("after"),
+                                 scene_after=after.get("scene"), new_nodes=appeared[:8],
+                                 properties_after=after.get("scene_properties", {}),
+                                 input_aligned=bool(row.input_samples), gap=row.samples[0]["value"],
+                                 instruction="This is a geometry probe only. Reuse or vary the steps from launch. "
+                                             "Measure an independent state change before testing a later outcome.")
+            self.log("approach_observed", **self.approach)
+            return self.approach
+
+    def run_route(self, action, context, adapter, readbacks, execute, room, *, diagnostic=False):
         if not adapter.route_control or not (self.features.planner or self.features.controller):
             raise ValueError("Use ordinary replay steps for this tool.")
         args = action["args"].copy()
@@ -164,10 +219,13 @@ class Exploration:
         if args.keys() - {"scene", "project", "monitor", "sample_bodies", "allow_partial"}:
             raise ValueError("Use route in place of steps on a replay. Omit preflight and setup calls.")
         plan = RoutePlan.build(route, self.contract, context, self.features.planner)
+        if not diagnostic and plan.milestones[-1].predicate["observe"] in behavior.GEOMETRY:
+            raise ValueError("Approach geometry is diagnostic. Choose a gameplay outcome for the route goal.")
         tool = action["tool"]
         driver = Controller(plan, tool, args, self.memory, readbacks,
                             planning=self.features.planner, feedback=self.features.controller)
-        self.routes.append({"tool": tool, "args": args, "route": route, "visits": driver.visits})
+        self.routes.append({"tool": tool, "args": args, "route": route, "visits": driver.visits,
+                            "diagnostic": diagnostic})
         previous, feedback = [], {}
         for attempt in range(3):
             try:
@@ -189,9 +247,11 @@ class Exploration:
             if event not in readbacks:
                 break
             retry = driver.update(trial, readbacks[event])
+            if diagnostic:
+                driver.visits[-1]["diagnostic"] = True
             self.attempts[event] = driver.visits[-1]
             self.log("route_observed", **driver.visits[-1])
-            if not retry:
+            if diagnostic or not retry:
                 break
         feedback["route_visits"] = list(driver.visits)
         if driver.visits:
@@ -208,5 +268,5 @@ class Exploration:
                 "semantic_reviews": len(self.reviews), "memory": self.memory.brief()}
 
     def export(self):
-        return {"schema": 1, "usage": self.usage(), "pre_edit": self.memory.export(),
+        return {"schema": 1, "usage": self.usage(), "pre_edit": self.memory.export(), "approach": self.approach,
                 "routes": self.routes, "reviews": self.reviews}

@@ -105,6 +105,22 @@ def _can_revise(harness, revision):
             and (limits.output_tokens is None or harness.output_charged < limits.output_tokens))
 
 
+def may_close_decision(harness):
+    """Spend one otherwise stranded retry call, preserving verification and review."""
+    review = getattr(harness, "decision_reserve", None)
+    limits = harness.limits
+    if review is None or limits.calls - harness.calls <= review:
+        return False
+    if limits.native_calls is not None:
+        native_editor = any(tool.native and tool.writable and key not in harness.modules.disabled
+                            for key, tool in harness.modules.tools.items())
+        if limits.native_calls - harness.native_calls < harness.verification_reserve() + int(native_editor):
+            return False
+    # Price a full decision reply and keep room for a concise independent review.
+    needed = limits.reply_tokens + review * min(512, limits.reply_tokens)
+    return limits.output_tokens is None or limits.output_tokens - harness.output_charged >= needed
+
+
 def review_followup(attempt, comparison, feedback):
     """A paired measurement can warrant more investigation, never a passing verdict."""
     return bool(
@@ -272,8 +288,13 @@ def repair(harness, state):
                     context["prior_tool_failures"] = list(harness.repair_failures)
                 if attempts and guided:
                     context["retry_guidance"] = _retry_context(attempts)
+                # With no candidate or new evidence the adaptive loop cannot start a
+                # revision. Let the first solver finish its decision in the same dialogue.
+                harness.decision_reserve = reserve if guided and adaptive and revision == 0 else None
                 patch = harness.stage("repair", context, remaining, allow_incomplete=True)
+                recovered_decision = harness.calls - initial_call > allowance
             finally:
+                harness.decision_reserve = None
                 harness.write_journal = None
             after = harness.check(specs)
             harness.verification_pending = False
@@ -428,6 +449,8 @@ def repair(harness, state):
                    "rollback_available": journal.can_restore, "review_deferred": deferred,
                    "review_requested": requested, "outcome": tested_outcome, "retained_outcome": outcome,
                    "diagnostic_conflicts": conflicts, "tested_files": digests, "repeated_candidate": repeated}
+        if recovered_decision:
+            attempt["decision_recovery"] = True
         if graph is not None:
             attempt.update(tested_evidence_revision=tested_version, retained_evidence_revision=graph.revision,
                            measured_changes=changes, trigger_changes=triggers)

@@ -37,10 +37,18 @@ class Controller:
                         self.measured.add(_key(path["args"]["steps"]))
 
     def propose(self):
-        source, checkpoints, steps = self.prefix or (None, [], [])
-        checkpoints, steps = list(checkpoints), list(steps)
-        for goal, index in zip(self.plan.milestones, checkpoints):
-            steps[index] = goal.step(not self.feedback)
+        source, gates, prefix = self.prefix or (None, [], [])
+        checkpoints, steps = [], []
+        for index, step in enumerate(prefix):
+            # Keep every grouped read. Recheck each matched field in its own
+            # slot at this same physics instant, before any further controls.
+            count = gates.count(index)
+            if not count or isinstance(step["observe"], list):
+                steps.append(step)
+            for _ in range(count):
+                goal = self.plan.milestones[len(checkpoints)]
+                checkpoints.append(len(steps))
+                steps.append(goal.step(not self.feedback))
         choices = [None] * len(checkpoints)
         for i in range(len(checkpoints), len(self.plan.milestones)):
             goal = self.plan.milestones[i]
@@ -95,7 +103,9 @@ class Controller:
             self.choices[depth] += 1
         # Do not retry the failed operation just because it was supplied twice.
         start = trial.checkpoints[depth - 1] + 1 if depth else 0
-        failed = trial.spec["args"]["steps"][start:trial.checkpoints[depth]]
+        # Preserving a group adds reads before its gate, never a new control.
+        failed = [s for s in trial.spec["args"]["steps"][start:trial.checkpoints[depth]]
+                  if "observe" not in s]
         while self.choices[depth] < len(goals[depth].options):
             if goals[depth].options[self.choices[depth]] != failed:
                 return True

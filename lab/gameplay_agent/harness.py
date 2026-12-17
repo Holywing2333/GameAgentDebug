@@ -666,8 +666,9 @@ class Harness:
             system += behavior.ROUTE + behavior.BINDING
             if self.explorer:
                 guide = self.explorer.guidance(self.interactions)
-                replay_system += guide
-                system += guide
+                if guide:
+                    replay_system = guide.strip() + "\n" + replay_system
+                    system = guide.strip() + "\n" + system
         if self.explorer and name in ("repair", "review") and handoff.get("diagnosis", {}).get("exploration"):
             system += (" The exploration record describes the untouched build. Inspect the earliest unmet "
                        "prerequisite and compare it with current semantic evidence. Separate a different action "
@@ -807,12 +808,12 @@ class Harness:
                 feedback.update(evidence_event=self.observation_id, observed_revision=self.graph.revision)
             return feedback
 
-        def route_room(spec):
+        def route_room(spec, *, extra=0):
             limit = self.limits.native_calls
             # The baseline replan rechecks retained regressions before freezing.
             # Price that pass and another for the candidate plus the new target.
-            reserve = 2 * self.verification_reserve() + 1
-            return (not self._reserve_scene_probe(name, spec)
+            reserve = 2 * self.verification_reserve() + 1 + extra
+            return (not self._reserve_scene_probe(name, spec, extra=extra)
                     and (limit is None or not self.modules.tools[spec["tool"]].native
                          or limit - self.native_calls > reserve))
 
@@ -846,7 +847,17 @@ class Harness:
             report_turns = 0  # A tight repair budget still allows one persistent action.
         warned_checks = set()
         sampled_structure = False
-        for i in range(allowance):
+        if (name == "reproduce" and self.explorer and "previous_gap" in handoff and allowance >= 2):
+            # Keep a fresh baseline attempt as well as the ordinary verification reserve.
+            probe = self.explorer.recover_approach(
+                self.interactions, handoff.get("input_context", {}), self.baseline_readbacks, result,
+                lambda spec: route_room(spec, extra=1))
+            if probe:
+                prefix[1] = {"role": "user", "content": encode({**context, "diagnostic_approach": probe})}
+        decision_recovery = False
+        for i in range(allowance + 1):
+            if i == allowance and not decision_recovery:
+                break
             seconds = self.remaining()
             if self.calls >= self.limits.calls:
                 raise BudgetExceeded("Total model call budget exhausted")
@@ -865,7 +876,7 @@ class Harness:
                     "engine": self.task.engine, "task_prompt": self.task.prompt})}, *history]
                 messages[-1] = {"role": "user", "content": messages[-1]["content"] +
                                 "\nCurrent scene decision handoff:\n" + encode(handoff)}
-            turns_left = allowance - i
+            turns_left = max(1, allowance - i)
             report_only = turns_left <= report_turns
             confirm_undo = edit_guard is not None and edit_guard.pending is not None
             if (waiting_for_edit or confirm_undo) and turns_left == 1:
@@ -896,7 +907,7 @@ class Harness:
                 # Preserve one explicit decision on a proposal instead of spending
                 # the last turn on another read with no opportunity to use it.
                 messages[0] = {"role": "system", "content": decision_system}
-                self.log("repair_checkpoint", stage=name,
+                self.log("repair_decision_recovery" if decision_recovery else "repair_checkpoint", stage=name,
                          reason="review_disposition" if revisit else "no_saved_edit", turns_left=turns_left)
             next_action = "Choose your next action."
             if report_only:
@@ -906,6 +917,10 @@ class Harness:
                                "measure an independent entry signal, then cover that interval and read the "
                                "outcome in one run. If entry is uncertain, change the approach and test it "
                                "first. Return a grounded report if the relevant behavior was already measured.")
+            elif contrast == "entry":
+                next_action = ("Most of this run elapsed after release. No sampled field showed a change. "
+                               "Test the missing transition with a different player replay and read its effect "
+                               "before waiting again. If an independent signal proves entry, report it now.")
             elif contrast:
                 next_action = ("The monitored fields stopped changing. This alone cannot distinguish waiting "
                                "from a missing prerequisite. Try a different short input or measure entry and "
@@ -1099,6 +1114,9 @@ class Harness:
                 if report_only:
                     raise ValueError('This turn requires a JSON object with a "report" field.')
                 action_tool = action.get("tool")
+                if decision_recovery and ("reads" in action or not isinstance(action_tool, str)
+                                          or action_tool not in editors):
+                    raise ValueError("Final decision requires a justified edit or a blocker report.")
                 if replay_gate and (not isinstance(action_tool, str) or action_tool not in replay_gate):
                     raise ValueError("This baseline turn requires a native replay action.")
                 if "reads" in action:
@@ -1194,6 +1212,8 @@ class Harness:
                                 if latest.get("event") == self.observation_id:
                                     if latest.get("quiet_tail_ticks", 0) * 2 > latest.get("end_tick", 0):
                                         contrast_turn = "stationary"
+                                    elif handoff.get("previous_gap") and latest.get("no_sampled_change_during_long_wait"):
+                                        contrast_turn = "entry"
                                     elif handoff.get("previous_gap") and latest.get("short_of_public_intervals"):
                                         contrast_turn = "interval"
                                     if contrast_turn:
@@ -1205,6 +1225,9 @@ class Harness:
                         else:
                             feedback["replay_guidance"] = ("This replay did not measure a value after an action or wait. "
                                                            "Observe the affected state after the relevant step.")
+                if (i + 1 == allowance and i > 0 and waiting_for_edit and not prior_candidate
+                        and not confirm_undo and ("reads" in action or action_tool in batch_reads)):
+                    decision_recovery = reflection.may_close_decision(self)
                 last_error = None
             except (ValueError, KeyError) as exc:
                 last_error = str(exc)
@@ -1431,7 +1454,7 @@ class Harness:
             self.log("scene_contrast_unavailable", tool=tool, reason=str(exc)[:300])
             return None
 
-    def _reserve_scene_probe(self, stage, spec):
+    def _reserve_scene_probe(self, stage, spec, *, extra=0):
         """Prevent a read batch on one scene from consuming the entire interaction budget."""
         limit = self.limits.native_calls
         adapter = self.interactions.get(spec["tool"])
@@ -1462,7 +1485,7 @@ class Harness:
         verify = int(self.guided_repair and any(
             row.spec["tool"] == tool and row.input_samples and not row.calibration
             for row in self.baseline_readbacks.values()))
-        return limit - self.native_calls <= min(self.scene_reservations[tool] + verify, limit - 3)
+        return limit - self.native_calls - extra <= min(self.scene_reservations[tool] + verify, limit - 3)
 
     @phase("reproduction")
     def _reproduce(self, plan, before, *, recovery=False):

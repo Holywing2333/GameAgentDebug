@@ -153,6 +153,8 @@ class InteractionReplay:
     spatial_probe: Callable | None = None
     # Accept player-only milestone steps with proceed_if and a measured cutoff.
     route_control: bool = False
+    # Derive an optional diagnostic from public text and this adapter's own readbacks.
+    approach_probe: Callable | None = None
 
 
 @dataclass(frozen=True)
@@ -382,6 +384,8 @@ def _bound_check(row, readbacks, *, require_input):
         raise ValueError("Choose a measured sample from that replay. Missing or non-scalar observations cannot bind.")
     if readback.calibration:
         raise ValueError("Calibration provides control and actor discovery. Run the reported interaction for a check.")
+    if readback.samples[row["sample"]]["property"] in behavior.GEOMETRY:
+        raise ValueError("Approach geometry is diagnostic. Sample the actual gameplay effect.")
     if row["purpose"] == "target":
         if require_input and row["sample"] not in (readback.input_samples or ()):
             raise ValueError("Choose a target sample taken after recorded gameplay input and a physics step.")

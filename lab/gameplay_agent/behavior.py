@@ -13,6 +13,8 @@ import re
 from . import evidence
 from .replay import normalize_steps, observation_index
 
+GEOMETRY = frozenset(("@steer_gap", "until(@steer_gap)"))
+
 ROUTE = (
     " Use the public controls in the handoff. Work forward from the last reached milestone. "
     "Exercise the action that causes the reported effect and measure that effect, not just motion. "
@@ -99,9 +101,18 @@ class Contract:
     def line(self, n):
         return self.lines[n-1] if type(n) is int and 1 <= n <= len(self.lines) else ""
 
+    def documented_actions(self, offered):
+        """Exact declared identifiers in public control order, with or without Markdown."""
+        names = sorted({key for key in offered if isinstance(key, str) and key}, key=len, reverse=True)
+        if not names:
+            return []
+        # Match the longest declared name at each position. An identifier such
+        # as move_left or move-left does not document an action called move.
+        key = re.compile(r"(?<![\w-])(?<!\w\.)(?:" + "|".join(map(re.escape, names)) + r")(?![\w-]|\.\w)")
+        return list(dict.fromkeys(m[0] for i in self.controls for m in key.finditer(self.line(i))))
+
     def coverage(self, readbacks):
         """Expose omissions without equating an accepted press with a mechanic working."""
-        documented = {name for i in self.controls for name in re.findall(r"\x60([^\x60\n]+)\x60", self.lines[i-1])}
         offered, used, horizons = set(), set(), []
         minimums = [(i, t) for i in self.goals if (t := minimum_seconds(self.line(i))) > 0]
         for row in readbacks.values():
@@ -114,7 +125,19 @@ class Contract:
             timed = data.get("replay_timing", {})
             horizon = {"event": row.event, "game_seconds": timed.get("game_seconds"),
                        "dispatched": sorted(actions)[:16], "aligned_samples": len(row.input_samples or ())}
+            horizon.update(_input_timeline(data))
             if row.input_samples:
+                if minimums and horizon.get("released_tail_ticks", 0) * 2 > timed.get("physics_ticks", 0):
+                    # An opportunity to check entry, never a verdict on a legitimate wait.
+                    seen = {}
+                    for sample in row.samples.values():
+                        prop = sample["property"]
+                        if prop in ("@game_seconds", "@physics_tick") or prop in GEOMETRY:
+                            continue
+                        key = (sample.get("scene_epoch"), sample["node"], prop)
+                        seen.setdefault(key, set()).add((type(sample["value"]), sample["value"]))
+                    if seen and not any(len(values) > 1 for values in seen.values()):
+                        horizon["no_sampled_change_during_long_wait"] = True
                 last = row.samples[max(row.input_samples)]
                 horizon["last_input_sample_tick"] = last.get("physics_tick")
                 # Only rule out intervals longer than the entire measured run. Sufficient
@@ -131,8 +154,51 @@ class Contract:
                 horizon.update(monitor_window(data))
             horizons.append(horizon)
         return {"dispatched_actions": sorted(used)[:32],
-                "documented_untried": sorted((documented & offered) - used)[:32],
+                "documented_untried": [key for key in self.documented_actions(offered) if key not in used][:32],
                 "separate_replays": horizons[-4:]}
+
+
+def _input_timeline(data):
+    """Union of actual holds on the physics clock. This cannot time a gameplay state."""
+    timing = data.get("replay_timing", {})
+    end = timing.get("physics_ticks")
+    stream = data.get("action_stream")
+    if type(end) is not int or end < 0 or not isinstance(stream, list) or not stream:
+        return {}
+    held, presses = set(), []
+    active = previous = 0
+    for edge in stream:
+        if not isinstance(edge, dict):
+            return {}
+        tick, down, keys = edge.get("physics_tick"), edge.get("pressed"), edge.get("actions")
+        if (type(tick) is not int or not previous <= tick <= end or type(down) is not bool
+                or not isinstance(keys, list) or not keys or not all(isinstance(k, str) and k for k in keys)):
+            return {}
+        if held:
+            active += tick - previous
+        if down:
+            if edge.get("step") == -1:  # A scene resume restores an existing hold.
+                if not held.issuperset(keys):
+                    return {}
+            else:
+                presses.append((tick, keys))
+            held.update(keys)
+        elif held.issuperset(keys):
+            held.difference_update(keys)
+        else:
+            return {}
+        previous = tick
+    # The adapter releases outstanding keys at replay end. Do not infer a
+    # missing edge from the requested frames or the final observation.
+    if held or ("input_events" in data and presses != [
+            (e.get("physics_tick"), e.get("actions")) for e in data["input_events"]]):
+        return {}
+    result = {"input_held_ticks": active, "released_tail_ticks": end - previous}
+    hz = timing.get("ticks_per_second")
+    if evidence._number(hz) and 0 < hz <= 10000:
+        result.update(nominal_input_held_seconds=round(active / hz, 6),
+                      nominal_released_tail_seconds=round((end - previous) / hz, 6))
+    return result
 
 
 def monitor_window(data):
@@ -268,6 +334,11 @@ def assess(contract, spec, output, *, aligned, tool_ok=True):
     if tick is None or "value" not in sample:
         return reject("unobserved")
     result.update(physics_tick=tick, property=sample["property"])
+    prerequisites = basis.get("requires", [])
+    # A steering hint is geometry, even when wrapped in a conditional wait.
+    if any(rows[i].get("property") in GEOMETRY
+           for i in [index, *(p["sample"] for p in prerequisites)]):
+        return reject("diagnostic_geometry")
     if not rule:
         return reject("no_public_basis")
     steps = normalize_steps(spec["args"].get("steps", []))
@@ -277,7 +348,6 @@ def assess(contract, spec, output, *, aligned, tool_ok=True):
     if not action or action not in _actions(data, tick):
         return reject("required_input_missing")
 
-    prerequisites = basis.get("requires", [])
     start = None
     for prerequisite in prerequisites:
         i = prerequisite["sample"]

@@ -17,6 +17,7 @@ var _held := {}
 var _stream := []
 var _monitors := {}
 var _known_nodes := {}
+var _steer_gap := INF
 
 
 class PhysicsRay extends Node:
@@ -393,7 +394,11 @@ func _scene_context() -> Dictionary:
 				or node is Marker2D or node is Marker3D):
 			continue
 		var point: Variant = node.get("global_position")
-		landmarks.append({"node": str(current_scene.get_path_to(node)), "class": node.get_class(), "world_position": _components(point)})
+		var landmark := {"node": str(current_scene.get_path_to(node)), "class": node.get_class(),
+			"world_position": _components(point)}
+		if not node.is_visible_in_tree():
+			landmark["visible"] = false
+		landmarks.append(landmark)
 	return {"scene_landmarks": landmarks, "setup_signatures": signatures, "scene_properties": properties,
 		"survey_targets": _survey_targets(nodes), "_startup_state": _startup_state(nodes)}
 
@@ -642,6 +647,10 @@ func _transition() -> void:
 
 func _read(address: String, field: String, condition := false, hint := true) -> Dictionary:
 	match field:
+		"@steer_gap":
+			if not is_finite(_steer_gap):
+				return {"error": "No visible pair observed during the last approach"}
+			return {"value": _steer_gap}
 		"@scene": return {"value": _scene_path()}
 		"@paused": return {"value": paused}
 		"@game_seconds": return {"value": _game_seconds}
@@ -745,13 +754,14 @@ func _dispatch(actions: Array, pressed: bool, step: int) -> void:
 
 func _steer(step: Dictionary, index: int, events: Array) -> Dictionary:
 	# Straight-line feedback on two explicitly addressed visible actors. Only ordinary input changes.
+	_steer_gap = INF
 	var policy: Dictionary = step.steer
 	var end := _tick() + int(step.frames)
 	var active := []
 	var epoch := _scene_epoch
 	var changes := 0
 	var reason := "deadline"
-	while _tick() < end:
+	while true:
 		if current_scene == null or epoch != _scene_epoch:
 			reason = "scene_changed"
 			break
@@ -761,6 +771,7 @@ func _steer(step: Dictionary, index: int, events: Array) -> Dictionary:
 			reason = "visible_nodes_required"
 			break
 		var difference := target.global_position - actor.global_position
+		_steer_gap = minf(_steer_gap, maxf(absf(difference.x), absf(difference.y)))
 		var wanted := []
 		if absf(difference.x) > float(policy.tolerance):
 			wanted.append(policy.x[int(difference.x > 0)])
@@ -768,6 +779,8 @@ func _steer(step: Dictionary, index: int, events: Array) -> Dictionary:
 			wanted.append(policy.y[int(difference.y > 0)])
 		if wanted.is_empty():
 			reason = "within_tolerance"
+			break
+		if _tick() >= end:
 			break
 		if active != wanted:
 			if changes >= 8:
@@ -959,6 +972,10 @@ func _replay() -> void:
 		result["skipped_steps"] = skipped_steps
 	if not steering.is_empty():
 		result["steering"] = steering
+		if current_scene != null:
+			var arrival := _scene_context()
+			result["after_steering"] = {"scene": _scene_path(), "epoch": _scene_epoch,
+				"scene_properties": arrival.scene_properties, "scene_landmarks": arrival.scene_landmarks}
 	if track_bodies:
 		result["body_motion"] = {"before": start_bodies, "after": _body_positions(),
 			"before_epoch": start_epoch, "after_epoch": _scene_epoch}

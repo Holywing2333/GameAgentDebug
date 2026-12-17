@@ -97,7 +97,7 @@ MARKER = b"GAMEPLAY_REPLAY_RESULT="
 PROBE = Path(__file__).with_name("godot_probe.gd")
 # Keep literals representable in Godot builds with single-precision vectors.
 MAX_VECTOR_COMPONENT = 3.4028234663852886e38
-PROPERTY = r"[A-Za-z_]\w*(?:\.[xyzwrgba]|/[A-Za-z_]\w*)?|is_on_floor\(\)|get_platform_velocity\(\)(?:\.[xyz])?|@(?:scene|physics_tick|paused|game_seconds)"
+PROPERTY = r"[A-Za-z_]\w*(?:\.[xyzwrgba]|/[A-Za-z_]\w*)?|is_on_floor\(\)|get_platform_velocity\(\)(?:\.[xyz])?|@(?:scene|physics_tick|paused|game_seconds|steer_gap)"
 COMMAND = """
 set -eu
 mkdir -p /tmp/project
@@ -423,6 +423,22 @@ def exploratory_read(args):
     steps = args["steps"]
     if not 1 <= len(steps) <= MAX_STEPS:
         return None
+    # Only in exploration, expand the ordinary scene-root default alongside
+    # explicit singleton reads. Keep every slot and reject competing owners.
+    expanded = list(steps)
+    for index, step in enumerate(steps):
+        if not isinstance(step, dict) or step.get("node", ".") != ".":
+            continue
+        group = step.get("observe")
+        if not isinstance(group, list) or not all(isinstance(v, str) for v in group):
+            continue
+        fields = [normalize_read_address(v) for v in group]
+        if (any(":" not in v for v in fields) and any(":" in v for v in fields)
+                and all(v.startswith("@autoload/") if ":" in v else re.fullmatch(PROPERTY, v) for v in fields)):
+            expanded[index] = {**step, "observe": [v if ":" in v else ".:" + v for v in fields]}
+    if expanded != steps:
+        adjusted = {**args, "steps": expanded}
+        return exploratory_read(adjusted) or adjusted
     if (isinstance(steps[-1], dict) and "until" not in steps[-1]
             and steps[-1].keys() & {"input", "wait", "steer", "action"}):
         try:
@@ -899,7 +915,8 @@ class GodotReplay:
 
                 encoded = encode()
                 for key in ("scene_properties", "spatial_readers", "paired_readers", "startup_comparisons",
-                            "setup_signatures", "scene_landmarks", "survey_targets", "scene_methods", "body_motion"):
+                            "setup_signatures", "scene_landmarks", "survey_targets", "scene_methods", "body_motion",
+                            "after_steering"):
                     if len(encoded.encode("utf-8")) <= MAX_RESULT_BYTES:
                         break
                     if key in result:

@@ -6,7 +6,7 @@
 
 [快速开始](#快速开始) · [使用指南](docs/project-guide.md) · [架构与流程](docs/gameplay-agent-architecture.md) · [知识图谱消融](docs/four-arm-study.md)
 
-**0.9.0** 加入[长流程探索与六项消融](docs/exploration.md)。使用 `--guided-repair --reflection-policy interaction-review` 和 Godot 适配器时，复现角色可提交目标和前置条件。控制器在游戏中核对条件，复用经实测的操作，遇到阻塞时切换方案。判定仍须通过[独立行为核验](docs/behavior-verification.md)。当前验证限于本地测试，尚无本版官方成绩。
+**0.9.1** 改进[长流程探索与六项消融](docs/exploration.md)。使用 `--guided-repair --reflection-policy interaction-review` 和 Godot 适配器时，若复现缺少有效目标，规划器可用公开规则和实测位移安排一次二维趋近探测。控制器重放分组观测时逐项核对前提。几何距离和按键时长只用于诊断，修复结论仍须通过[独立行为核验](docs/behavior-verification.md)。本版验证限于离线测试，尚无本版官方成绩。
 
 ## 快速开始
 

@@ -36,6 +36,7 @@ def metrics(run, receipt):
         raise ValueError("Unexpected transition records")
     events = [json.loads(line) for line in (run / "events.jsonl").read_bytes().splitlines() if line.strip()]
     visits = [e for e in events if e["kind"] == "route_observed"]
+    diagnostics = [v for v in visits if v.get("diagnostic")]
     semantic = [e for e in events if e["kind"] == "semantic_review"]
     transfers = sum(e["kind"] == "exploration_handoff" for e in events)
     forecasts = [f for group in data.get("predictions", []) for f in group["forecasts"]]
@@ -45,6 +46,7 @@ def metrics(run, receipt):
     if native != usage["native_calls"] or calls != usage["calls"]:
         raise ValueError("Usage does not match recorded calls")
     if (counts.get("route_observations", 0) != len(visits)
+            or len(diagnostics) > 1 or diagnostics and not {"planner", "controller"} <= enabled
             or counts.get("semantic_reviews", 0) != len(semantic)
             or "handoff" not in enabled and transfers
             or "controller" not in enabled and counts.get("local_retries")
@@ -54,7 +56,8 @@ def metrics(run, receipt):
                 simulation=usage.get("measured_simulation"), observed_routes=len(visits),
                 local_retries=counts.get("local_retries", 0),
                 reused_prefixes=sum(v["prefix_event"] is not None for v in visits),
-                proposed_routes_reached=sum(v["first_unmet"] is None for v in visits),
+                diagnostic_approaches=len(diagnostics),
+                proposed_routes_reached=sum(v["first_unmet"] is None and not v.get("diagnostic") for v in visits),
                 prior_predictions=sum(f["prior_count"] > 0 for f in forecasts),
                 positive_excess=sum(f["excess"] > 0 for f in forecasts),
                 handoffs=transfers, semantic_reviews=len(semantic),

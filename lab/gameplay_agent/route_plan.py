@@ -1,12 +1,12 @@
 """Backward planning over proposed milestones. No file or engine access here."""
 
 from dataclasses import dataclass
+from itertools import groupby
 import math
-import re
 
 from . import evidence
 from .behavior import minimum_seconds
-from .replay import normalize_steps, normalize_step
+from .replay import coordinate, normalize_steps, normalize_step
 
 
 def guide(planner, controller):
@@ -127,8 +127,7 @@ class RoutePlan:
         interval = (math.ceil(hz * seconds) if evidence._number(hz) and 0 < hz <= 10000
                     and math.isfinite(hz * seconds) else None)
         declared = context.get("declared_input_actions", ())
-        public = list(dict.fromkeys(key for i in contract.controls
-                                    for key in re.findall(r"`([^`\n]+)`", contract.line(i)) if key in declared))
+        public = contract.documented_actions(declared)
         order = _order(table, route["goal"], planner)
         return cls(line, tuple(_milestone(k, table[k], interval if i else None, declared, public)
                                for i, k in enumerate(order)))
@@ -155,22 +154,45 @@ class RoutePlan:
                     or any(row.spec["args"].get(k, ".") != args.get(k, ".") for k in ("project", "scene"))):
                 continue
             gates = []
-            for i in sorted(row.input_samples):
+            original = normalize_steps(row.spec["args"]["steps"])
+
+            def instant(i):
                 sample = row.samples[i]
-                if gates and sample["step"] <= gates[-1]:
+                return sample["step"], coordinate(sample)
+
+            for (step, _), indices in groupby(sorted(row.input_samples), instant):
+                if gates and step <= gates[-1]:
                     continue
-                goal = self.milestones[len(gates)]
-                if not goal.matches(sample):
+                # A group is simultaneous. Each prerequisite needs a distinct
+                # aligned slot, but column order does not imply causal order.
+                available = list(indices)
+                matched = []
+                for goal in self.milestones[len(gates):-1]:
+                    slot = next((i for i in available if goal.matches(row.samples[i])), None)
+                    if slot is None:
+                        break
+                    available.remove(slot)
+                    matched.append(slot)
+                if not matched:
                     continue
+                # A previously replayed group may already have explicit scalar
+                # checkpoints. Use those readings, including any failure there.
+                if isinstance(original[step].get("observe"), list):
+                    following = original[step+1:step+1+len(matched)]
+                    goals = self.milestones[len(gates):len(gates)+len(matched)]
+                    if len(following) == len(goals) and all(
+                            s in (g.step(False), g.step(True)) for s, g in zip(following, goals)):
+                        continue
+                i = matched[-1]
                 path = memory.prefix(event, i)
                 if not path:
                     break
                 steps = path["args"]["steps"]
-                if (any("ray" in s for s in steps) or not isinstance(steps[-1].get("observe"), str)
+                if (any("ray" in s for s in steps) or "observe" not in steps[-1]
                         or any("proceed_if" in s and j not in gates for j, s in enumerate(steps[:-1]))):
                     break
-                gates.append(sample["step"])
-                rank = (len(gates), memory.reliability(event, i), -sample["physics_tick"],
+                gates.extend([step] * len(matched))
+                rank = (len(gates), memory.reliability(event, i), -row.samples[i]["physics_tick"],
                         priorities.get(event, 0), event)
                 if rank > best:
                     best, choice = rank, (event, list(gates), steps)

@@ -6,6 +6,7 @@ import heapq
 import json
 import os
 
+from . import evidence
 from .graph_sources import relative
 from .replay import coordinate
 
@@ -32,6 +33,74 @@ def _encode(value):
 def request_key(spec):
     """Ignore which field a check selects when identifying its tool invocation."""
     return (spec["tool"], _encode(spec["args"]))
+
+
+def replay_excerpt(row, *, limit=1250, saved=None):
+    """Retain measured replay facts with their original slots, never planned inputs."""
+    def mapping(value):
+        return value if isinstance(value, dict) else {}
+
+    def rows(value):
+        return value if isinstance(value, list) else []
+
+    meta = mapping(row.get("replay_readback"))
+    try:
+        data = mapping(json.loads(row.get("output", "")))
+    except (TypeError, ValueError):  # Batch clipping can split the JSON.
+        data = {}
+    saved = saved or {}
+    timing = mapping(data.get("replay_timing")) or mapping(meta.get("replay_timing"))
+    brief = {k: v for k, v in saved.items() if k != "samples"}
+    brief.update({k: meta[k] for k in ("observation_id", "tool", "calibration", "input_sample_count")
+                  if meta.get(k) is not None and evidence._scalar(meta[k])})
+    for key in ("physics_ticks", "ticks_per_second", "game_seconds"):
+        if evidence._number(timing.get(key)):
+            brief["end_tick" if key == "physics_ticks" else key] = timing[key]
+    # Declared actions and cumulative coverage include keys never pressed in this replay.
+    actions = data.get("dispatched")
+    if isinstance(data.get("input_events"), list):
+        actions = [a for event in data["input_events"] for a in rows(mapping(event).get("actions"))]
+    if isinstance(actions, list):
+        brief["dispatched"] = []
+        for name in sorted({a for a in actions if isinstance(a, str) and a}):
+            if len(_encode([*brief["dispatched"], name])) > min(240, limit // 3):
+                brief["more_actions"] = True
+                break
+            brief["dispatched"].append(name)
+
+    by_slot = {r["sample"]: r for r in saved.get("samples", [])}
+    by_slot.update({int(i): mapping(r) for i, r in mapping(data.get("excerpt_by_original_slot")).items()
+                    if i.isdecimal() and len(i) <= 10})
+    by_slot.update((i, mapping(r)) for i, r in enumerate(rows(data.get("observations"))))
+    for sample in rows(meta.get("samples")):
+        i = mapping(sample).get("sample")
+        if type(i) is int and i >= 0 and "value" in sample:
+            by_slot[i] = sample
+    slots = sorted(i for i, r in by_slot.items() if "error" not in r and
+                   (("value" in r and evidence._scalar(r["value"])) or r.get("detail_omitted")))
+    if slots and type(tick := by_slot[slots[-1]].get("physics_tick")) is int:
+        brief["last_observed_tick"] = tick
+        if brief.get("end_tick", tick) > tick:
+            brief["unobserved_tail_ticks"] = brief["end_tick"] - tick
+    if any("error" in r for r in by_slot.values()):
+        brief["partial_observations"] = True
+    if not brief and not slots:
+        return {}
+    if "evidence_event" in row:
+        brief.setdefault("observation_id", row["evidence_event"])
+    brief["samples"] = []
+    fields = ("step", "node", "property", "physics_tick", "game_seconds", "scene_epoch", "value",
+              "after_input", "observed", "checkpoint", "detail_omitted")
+    for i in reversed(slots[-8:]):
+        item = {"sample": i, **{k: by_slot[i][k] for k in fields if k in by_slot[i]}}
+        room = limit - len(_encode(brief)) - 1
+        if len(_encode(item)) > limit // 2 or (not brief["samples"] and len(_encode(item)) > room):
+            # Never present a clipped value or address as a measured literal.
+            item = {"sample": i, "physics_tick": item.get("physics_tick"), "detail_omitted": True}
+        if len(_encode(item)) > room:
+            break
+        brief["samples"].insert(0, item)
+    return brief
 
 
 def compact_arguments(handoff):
@@ -101,6 +170,7 @@ class Batch:
         # Local material disappears together with the observation on invalidation.
         # Keep it out of graph exports and compact query results.
         self.material = None
+        self.recorded_replay = None
         self.partial = False
         self.root = self.node("tool_result", [event], self.tool, observed_revision=revision)
 
@@ -155,6 +225,10 @@ class EvidenceGraph:
         batch = Batch(event, request_key(spec), self.revision, source)
         try:
             source.extract(workspace, spec["args"], output, batch)
+            if source.runtime and len(output) > 5000:
+                # Preserve a bounded summary before batch clipping can split the JSON.
+                batch.recorded_replay = replay_excerpt({"output": output, "evidence_event": event,
+                                                       "replay_readback": {"tool": batch.tool}}, limit=900)
         except (TypeError, ValueError, KeyError, IndexError, AttributeError, OSError, RecursionError):
             self.counts["unparsed_reads"] += 1
             return
@@ -204,17 +278,27 @@ class EvidenceGraph:
     def compact_history(self, history):
         """Keep the latest tool result whole and summarize older indexed results."""
         def excerpt(row, threshold):
-            if "evidence_event" not in row or len(row.get("output", "")) <= threshold:
+            if not isinstance(row, dict) or type(row.get("evidence_event")) is not int or "output" not in row:
                 return row
-            return {"ok": row["ok"], "evidence_event": row["evidence_event"],
-                    "observed_revision": row["observed_revision"], "excerpt": row["output"][:400]}
+            batch = self.batches.get(row["evidence_event"])
+            base = {k: row[k] for k in ("ok", "evidence_event", "observed_revision") if k in row}
+            if "replay_readback" in row or (batch and batch.runtime):
+                if len(_encode(row)) <= threshold:
+                    return row
+                brief = replay_excerpt(row, limit=min(1250, threshold - 100),
+                                       saved=batch.recorded_replay if batch else None)
+                if brief:
+                    return {**base, "replay_readback": brief}
+            if not isinstance(row["output"], str) or len(row["output"]) <= threshold:
+                return row
+            return {**base, "excerpt": row["output"][:400]}
 
         for message in history[1:-1:2]:
             content = message["content"]
             if len(content) <= 2000:
                 continue
             result = json.loads(content)
-            if "reads" in result:
+            if isinstance(result, dict) and isinstance(result.get("reads"), list):
                 compact = {"reads": [excerpt(row, 1000) for row in result["reads"]]}
             else:
                 compact = excerpt(result, 2000)

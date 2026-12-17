@@ -48,8 +48,9 @@ INPUT_EXAMPLE = (
 DESCRIPTION = (
     'Args {project,scene,steps}. Replay in a fresh Godot 4 instance. Use a res:// scene path and '
     'set project to the workspace-relative Godot folder when needed. Use exact scene-relative node '
-    'paths, with . for the scene root. Use call, action, input, wait, steer, observe, watch or ray. Call existing script methods '
-    'with JSON scalar arguments, vectors such as {"vector3":[1,2,3]}, or a live world position such as '
+    'paths, with . for the scene root. Read a root field with {"observe":"FIELD"}. '
+    'Diagnostic script calls use {"node":"Actor","call":"METHOD","args":[]}. Pass JSON scalar '
+    'arguments, vectors such as {"vector3":[1,2,3]}, or a live world position such as '
     '{"position_of":"Landmarks/Start","offset":[0,0.25,0]}. Send InputMap events, '
     f'wait or input 1-{MAX_STEP_FRAMES} physics frames per step, up to {MAX_FRAMES} frames per replay, '
     f'{MAX_STEPS} expanded steps, {MAX_READS} observations, {MAX_SPEC} bytes and {MAX_WALL}s wall limit. '
@@ -106,7 +107,7 @@ exec godot --headless --fixed-fps "$1" --path . --script /probe.gd -- /spec.json
 
 
 def _node(value):
-    if not isinstance(value, str) or len(value) > 256:
+    if not isinstance(value, str) or len(value) > 256 or "\0" in value:
         raise ValueError("Use a relative node path.")
     if value != "." and any(not part or part in (".", "..") or ":" in part or "\\" in part
                             for part in value.split("/")):
@@ -192,6 +193,8 @@ def _compile(args):
     monitor = args.get("monitor", [])
     if not isinstance(monitor, list) or len(monitor) > MAX_MONITORS:
         raise ValueError(f"monitor accepts up to {MAX_MONITORS} property addresses.")
+    monitor = [item.replace("@scene:", ".:", 1) if isinstance(item, str) and item.startswith("@scene:")
+               else item for item in monitor]
     for owner, prop in observation_members({"observe": monitor}):
         if not re.fullmatch(PROPERTY, prop):
             raise ValueError("monitor requires a property or Node:property.")
@@ -255,8 +258,8 @@ def _compile(args):
             for owner, prop in members:
                 if field == "observe":
                     _read_address(owner, prop)
-                else:
-                    _node(owner)
+                elif _node(owner).startswith("@"):
+                    raise ValueError("Call a script on a scene-relative node. Singleton addresses are read-only.")
             values = step.get("args", [])
             if not isinstance(values, list) or len(values) > 12 or not all(_method_arg(v) for v in values):
                 raise ValueError("Use up to 12 method arguments: scalars, finite vectors or scene-relative position references.")
@@ -386,12 +389,28 @@ def survey_on_read(args):
 
 
 def exploratory_read(args):
-    """A missing optional field need not erase the other same-frame observations."""
-    if not isinstance(args, dict) or "allow_partial" in args or not isinstance(args.get("steps"), list):
+    """Retain partial reads and sample the last declared group at the end of an input route."""
+    if not isinstance(args, dict) or args.get("preflight") or not isinstance(args.get("steps"), list):
         return None
-    for step in args["steps"]:
-        if isinstance(step, dict) and isinstance(step.get("observe"), list) and len(step["observe"]) > 1:
-            return {**args, "allow_partial": True}
+    steps = args["steps"]
+    if not 1 <= len(steps) <= MAX_STEPS:
+        return None
+    if (isinstance(steps[-1], dict) and "until" not in steps[-1]
+            and steps[-1].keys() & {"input", "wait", "steer"}):
+        try:
+            route = normalize_steps(steps)
+            group = next((s for s in reversed(route) if "observe" in s), None)
+            if group and any(_presses(s) for s in route):
+                # Preserve the original steps and selectors. Append a read only
+                # when it fits the same native bounds as the submitted route.
+                candidate = {"allow_partial": True, **args, "steps": [*steps, group]}
+                _compile(candidate)
+                return candidate
+        except (TypeError, ValueError):
+            return None
+    if "allow_partial" not in args and any(isinstance(s, dict) and isinstance(s.get("observe"), list)
+                                            and len(s["observe"]) > 1 for s in steps):
+        return {**args, "allow_partial": True}
     return None
 
 

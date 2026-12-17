@@ -154,6 +154,7 @@ class Harness:
         self.trace = Trace(run, self.started, trace_prompts)
         self.guided_repair = guided_repair
         self.verification_pending = False
+        self.reserve_pair = False
 
     def remaining(self):
         if self.limits.seconds is None:
@@ -209,7 +210,8 @@ class Harness:
             if tool and tool.native and spec["tool"] not in self.modules.disabled:
                 keys.append(request_key(spec))
         extra = {key for key, _ in self.guards if self.modules.tools[key[0]].native} - set(keys)
-        return len(extra) + (len(set(keys)) if self.reflection_policy.share_observations else len(keys))
+        return int(self.reserve_pair) + len(extra) + (
+            len(set(keys)) if self.reflection_policy.share_observations else len(keys))
 
     def observe(self, spec, writable=False, *, trial_workspace=None, operation_timeout=None, verification=False):
         with self.trace.span("tool", tool=spec["tool"], args=spec["args"], isolated=trial_workspace is not None):
@@ -242,7 +244,7 @@ class Harness:
             if native and self.limits.native_calls is not None:
                 if self.native_calls >= self.limits.native_calls:
                     raise ValueError("Native tool-call budget exhausted")
-                if not writing and self.verification_pending and not verification:
+                if (not writing or self.reserve_pair) and self.verification_pending and not verification:
                     reserve = self.verification_reserve()
                     if self.limits.native_calls - self.native_calls <= reserve:
                         self.log("probe_deferred", tool=name, reserve=reserve)
@@ -430,6 +432,8 @@ class Harness:
         """Exchange one action or a final report per model turn until the stage ends."""
         role = self.modules.roles[name]
         writable = name == "repair" and role.writable
+        if writable:
+            self.joint_conditions = []
         pending_replay = set(start_with_replay)
         reserved_replay = set(reserve_replay)
         tools = self.workspace.describe(writable=writable, disabled=self.modules.disabled | self.modules.tools.keys())
@@ -705,6 +709,10 @@ class Harness:
                         f"Not applied. This exactly reverses the saved edit at observation {prior}. "
                         "Check the current state and intended behavior. If the reversal is deliberate, "
                         "repeat that exact edit explicitly. Otherwise preserve the saved change.")}
+            joint = None
+            if (permitted_write and self.guided_repair and graph_queries
+                    and spec["tool"] == "edit" and editor is None):
+                joint = role_handoff.joint_condition(self.graph, spec["args"])
             ok, output = self.observe(spec, writable=permitted_write)
             if survey and ok and spec["args"].get("sample_bodies"):
                 self.surveyed_scenes.add(survey)
@@ -728,6 +736,13 @@ class Harness:
             if name in ("diagnose", "reproduce", "progression") and ok:
                 self._remember_diagnostic_read(spec, output)
             feedback = {"ok": ok, "output": output}
+            if ok and joint:
+                self.joint_conditions.append(joint)
+                feedback["pre_edit_condition"] = joint
+                feedback["guidance"] = ("Check whether the other inputs to this condition also block the requested "
+                                        "outcome. These are lexical hints from earlier reads, not proven defects. "
+                                        "Verify current definitions before making further changes.")
+                self.log("pre_edit_condition", **joint)
             if ok and adapter and len(output) > 8500:
                 feedback["output"] = replay_review.compact_result(output)
             if (name in ("diagnose", "reproduce") and self.reflection_policy.independent_reproduction
@@ -776,6 +791,8 @@ class Harness:
         last_error = None
         recover_output = False
         calibration_used = False
+        contrast_turn = False
+        contrast_used = False
         report_turns = 1
         replay_turns = 3 if self.interactions.keys() & reserved_replay else 2
         if self.guided_repair and name == "reproduce" and self.interactions.keys() & reserved_replay:
@@ -821,8 +838,16 @@ class Harness:
                 report_only = True
                 self.log("reproduction_checkpoint", native_calls=self.native_calls, turns_left=turns_left)
             replay_gate = pending_replay or (reserved_replay if turns_left <= report_turns + replay_turns else ())
+            contrast = contrast_turn and not report_only
+            contrast_turn = False
+            if contrast:
+                # One existing turn, never a new allowance. A grounded report is still valid.
+                replay_gate = self.interactions.keys()
             if report_only:
                 messages[0] = {"role": "system", "content": report_system}
+            elif contrast:
+                messages[0] = {"role": "system", "content": system +
+                               "\nChoose either a contrasting player replay or a report using measured samples."}
             elif replay_gate:
                 messages[0] = {"role": "system", "content": replay_system}
             elif waiting_for_edit and turns_left == 1 and not confirm_undo and i > 0:
@@ -833,6 +858,10 @@ class Harness:
             next_action = "Choose your next action."
             if report_only:
                 next_action = 'Return the final JSON object with "report" now.'
+            elif contrast:
+                next_action = ("The monitored fields stopped changing. This alone cannot distinguish waiting "
+                               "from a missing prerequisite. Try a different short input or measure entry and "
+                               "the effect directly. If already measured, return a grounded report now.")
             elif self.guided_repair and replay_gate:
                 next_action = ("Return a replay tool action now. Include gameplay input and observe its outcome. "
                                "Setup, waits and passive reads alone cannot establish an input target."
@@ -849,6 +878,14 @@ class Harness:
                 next_action = ("The candidate has no recorded write. Apply the smallest justified edit now. "
                                "Use a replay or readback to measure it. If blocked, state the specific blocker. " + edit_help)
             reminder = f"\nStage calls remaining including this turn: {turns_left}. {next_action}"
+            if self.contract and name == "reproduce" and (report_only or contrast):
+                measured = next((r for r in reversed(self.baseline_readbacks.values())
+                                 if r.input_samples and not r.calibration), None)
+                if measured:
+                    reminder += ("\nLatest executed replay (supersedes earlier coverage). Use actual sample IDs. "
+                                 "Monitoring and scene duration alone do not prove entry.\n"
+                                 + encode({"latest_replay": measured.brief(),
+                                           "coverage": self.contract.coverage(self.baseline_readbacks)}))
             if (self.guided_repair and name in ("repair", "review") and not report_only
                     and self.limits.native_calls is not None):
                 reserve = self.verification_reserve() if self.verification_pending else 0
@@ -864,6 +901,9 @@ class Harness:
             if self.limits.output_tokens is not None:
                 max_tokens = min(max_tokens, self.limits.output_tokens - self.output_charged)
                 if max_tokens <= 0:
+                    if allow_incomplete:
+                        last_error = "Aggregate model output token budget exhausted"
+                        break  # Keep the saved candidate and let native checks finish.
                     raise BudgetExceeded("Aggregate model output token budget exhausted")
             self.calls += 1
             concise = self.concise_provider is not None and (report_only or recover_output)
@@ -968,6 +1008,8 @@ class Harness:
                         raise ValueError("Use a native replay action or propose a native target check.")
                     if name == "review" and not isinstance(report.get("revise"), bool):
                         raise ValueError("review requires boolean revise")
+                    if name == "review" and isinstance(action.get("report"), str) and "revise" not in action:
+                        self.log("review_decision_recovered", call=self.calls, revise=report["revise"])
                     if (reconcile and turns_left >= 3 and not report.get("blocker")
                             and not self.write_journal.changed_paths):
                         reconcile = False
@@ -1019,7 +1061,17 @@ class Harness:
                 else:
                     interaction = self.interactions.get(action_tool)
                     calibrated = None
-                    if replay_gate and interaction is not None and not interaction.planned(action["args"]):
+                    planned_args = action["args"]
+                    if (replay_gate and interaction and interaction.exploratory_read and self.guided_repair
+                            and self.reflection_policy.independent_reproduction):
+                        planned_args = interaction.exploratory_read(deepcopy(planned_args)) or planned_args
+                    if contrast and any(
+                            row.input_samples and row.spec["tool"] == action_tool
+                            and row.spec["args"].get("steps") == planned_args.get("steps")
+                            and all(row.spec["args"].get(k) == planned_args.get(k) for k in ("project", "scene", "monitor"))
+                            for row in self.baseline_readbacks.values()):
+                        raise ValueError("This route was already measured. Change a control or observation, or report its limits.")
+                    if replay_gate and interaction is not None and not interaction.planned(planned_args):
                         native_limit = self.limits.native_calls
                         # Leave one native run for the actual baseline and one for the saved candidate.
                         can_calibrate = (turns_left > report_turns + 1 and not calibration_used
@@ -1055,6 +1107,16 @@ class Harness:
                         if ready:
                             pending_replay.clear()
                             reserved_replay.clear()
+                            if (name == "reproduce" and self.contract and not contrast_used
+                                    and turns_left > report_turns + 1 and not self._reserve_scene_probe(name, action)
+                                    and (self.limits.native_calls is None or
+                                         self.limits.native_calls - self.native_calls >= 2)):
+                                traces = feedback.get("input_coverage", {}).get("separate_replays", [])
+                                latest = traces[-1] if traces else {}
+                                if (latest.get("event") == self.observation_id
+                                        and latest.get("quiet_tail_ticks", 0) * 2 > latest.get("end_tick", 0)):
+                                    contrast_turn = contrast_used = True
+                                    self.log("contrast_requested", **latest)
                         elif interaction is not None:
                             feedback["replay_guidance"] = ("Sample the affected state after gameplay input advances "
                                                            "physics. Include the required action and its effect.")
@@ -1385,6 +1447,8 @@ class Harness:
                     context["scene_discovery"] = discoveries
             if self.baseline_replay_failure is not None:
                 context["baseline_replay_failure"] = self.baseline_replay_failure
+            if recovery and self.contract:
+                context = replay_review.recovery_context(context, self.baseline_readbacks)
             retry = self.stage("reproduce", context, allowance, allow_incomplete=True, reserve_replay=replay)
             if retry:
                 reused = {request_key(self.baseline_readbacks[event].spec): self.baseline_readbacks[event]

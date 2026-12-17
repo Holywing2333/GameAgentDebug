@@ -152,8 +152,10 @@ ROLES = {
     ),
     "repair": Role(
         "Resolve the reported gameplay problem in the candidate workspace. Inspect the handoff and measured "
-        "evidence. Once an observed mechanism explains the symptom, persist one tightly scoped change and measure "
-        "it in the candidate. For multiple requested behaviors, review each after the first edit and leave "
+        "evidence. Trace the requested outcome back through each necessary condition. A single symptom can have "
+        "several independent causes. Before excluding a suspect, check whether it blocks the same outcome. "
+        "Save the smallest sufficient set of supported changes and measure the candidate. Never relax a "
+        "requirement to pass a check. For multiple requested behaviors, review each after the first edit and leave "
         "a specific note on any unresolved path. Use an exact readback for graph or text edits and a nearby control. Use a verified "
         "property anchor or native graph edit when available. Preserve "
         "adjacent gameplay behavior and complete required deliverables. Use readback before finishing. "
@@ -166,7 +168,8 @@ ROLES = {
         "Independently inspect the saved candidate, remaining causal ambiguities, target behavior, "
         "nearby regression risks and requested deliverables. Confirm an actual saved change and use before/after "
         "evidence to assess its behavior. For an unchanged candidate, give the next repairer a concrete causal test. "
-        "Cite observed evidence. Return a report "
-        'with summary and "revise" (JSON boolean). Request a revision for concrete defects.'
+        "Cite observations. Identify a specific remaining defect or a discriminating test. "
+        'Return {"report":{"summary":"findings","revise":true}} with a JSON boolean. '
+        'Set revise to false if no concrete follow-up is warranted.'
     ),
 }

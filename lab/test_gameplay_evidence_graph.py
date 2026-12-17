@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from gameplay_agent.blueprint import Blueprint
-from gameplay_agent.evidence_graph import EvidenceGraph, compact_arguments, request_key
+from gameplay_agent.evidence_graph import EvidenceGraph, compact_arguments, replay_excerpt, request_key
 from gameplay_agent.graph_sources import EXTRACTORS
 from gameplay_agent.harness import Harness, Limits, Modules
 from gameplay_agent.ownership import Ownership
@@ -338,6 +338,74 @@ PrefabInstance:
         self.assertEqual(compact["diagnosis"]["checks"][2]["args_ref"], 0)
         self.assertEqual(plan["checks"], CHECKS)
         self.assertIn("args", plan["checks"][2])
+
+    def test_folded_replay_keeps_actual_inputs_and_last_read_even_after_batch_clipping(self):
+        with TemporaryDirectory() as tmp:
+            graph = EvidenceGraph(EXTRACTORS)
+            spec = action("godot_replay", scene="res://canal.tscn", steps=[
+                {"input": ["pump"], "frames": 8}, {"observe": ["pressure", "ready", "missing"]}, {"wait": 92}])
+            common = {"node": ".", "step": 1, "physics_tick": 8}
+            readings = [{**common, "property": "pressure", "value": 0},
+                        {**common, "property": "ready", "value": False},
+                        {**common, "property": "missing", "error": "unavailable"}]
+            output = json.dumps({"padding": "x" * 6000, "input_actions": ["pump", "unused"],
+                                 "input_events": [{"step": 0, "actions": ["pump"], "physics_tick": 0}],
+                                 "replay_timing": {"physics_ticks": 100, "ticks_per_second": 50, "game_seconds": 2},
+                                 "observations": readings})
+            graph.capture(Workspace(Path(tmp)), spec, output, 17)
+            row = {"ok": True, "evidence_event": 17, "observed_revision": 0}
+            feedback = {**row, "output": output, "input_coverage": {"dispatched_actions": ["other_run"]},
+                        "replay_readback": {"observation_id": 17, "tool": "godot_replay", "input_sample_count": 2,
+                                            "samples": [{**readings[1], "sample": 1, "after_input": True}]}}
+            clipped = {"reads": [{**row, "output": output[:5000] + "\n[Batch excerpt.]"}]}
+            history = [item for result in (feedback, clipped, feedback)
+                       for item in ({"role": "assistant", "content": "{}"},
+                                    {"role": "user", "content": json.dumps(result)})]
+            graph.compact_history(history)
+            full = json.loads(history[1]["content"])["replay_readback"]
+            batch = json.loads(history[3]["content"])["reads"][0]["replay_readback"]
+            for brief in (full, batch):
+                self.assertEqual((brief["observation_id"], brief["dispatched"]), (17, ["pump"]))
+                self.assertEqual((brief["last_observed_tick"], brief["end_tick"], brief["game_seconds"]), (8, 100, 2))
+                self.assertEqual(brief["unobserved_tail_ticks"], 92)
+                self.assertTrue(brief["partial_observations"])
+                self.assertEqual([r["sample"] for r in brief["samples"]], [0, 1])
+                self.assertEqual(brief["samples"][-1]["step"], 1)
+                self.assertIs(brief["samples"][-1]["value"], False)
+            self.assertTrue(full["samples"][-1]["after_input"])
+            self.assertEqual(full["input_sample_count"], 2)
+            self.assertNotIn("after_input", batch["samples"][-1])
+            self.assertEqual(json.loads(history[-1]["content"]), feedback)
+            old = json.dumps(history)
+            graph.compact_history(history)
+            self.assertEqual(json.dumps(history), old)
+
+    def test_excerpt_preserves_sparse_slots_without_fabricating_controls_or_values(self):
+        data = {"input_actions": ["unused"], "excerpt_by_original_slot": {
+            str(i): {"step": 1, "value": i, "physics_tick": i} for i in range(12, 24)}}
+        row = {"replay_readback": {"observation_id": 4, "calibration": True}, "output": json.dumps(data)}
+        brief = replay_excerpt(row)
+        self.assertTrue(brief["calibration"])
+        self.assertEqual([r["sample"] for r in brief["samples"]], list(range(16, 24)))
+        self.assertNotIn("end_tick", brief)
+        self.assertNotIn("dispatched", brief)
+        data["excerpt_by_original_slot"]["41"] = {"value": "x" * 900, "physics_tick": 103}
+        brief = replay_excerpt({**row, "output": json.dumps(data)}, limit=480)
+        self.assertLessEqual(len(json.dumps(brief, separators=(",", ":"))), 480)
+        self.assertEqual(brief["samples"][-1], {"sample": 41, "physics_tick": 103, "detail_omitted": True})
+
+    def test_optional_malformed_replay_fields_do_not_break_compaction(self):
+        row = {"ok": True, "evidence_event": 9, "observed_revision": 0,
+               "replay_readback": {"samples": [None, {"sample": []}], "replay_timing": None},
+               "output": json.dumps({"padding": "x" * 2500, "input_events": None, "replay_timing": {"physics_ticks": None},
+                                     "observations": [None, {"physics_tick": 7, "value": 3}],
+                                     "excerpt_by_original_slot": {"unknown": {}}})}
+        history = [{}, {"content": json.dumps(row)}, {}, {}]
+        EvidenceGraph(EXTRACTORS).compact_history(history)
+        brief = json.loads(history[1]["content"])["replay_readback"]
+        self.assertEqual(brief["samples"], [{"sample": 1, "physics_tick": 7, "value": 3}])
+        self.assertNotIn("end_tick", brief)
+        self.assertNotIn("dispatched", brief)
 
     def test_history_replaces_old_payload_and_resolves_only_active_observations(self):
         with TemporaryDirectory() as tmp:

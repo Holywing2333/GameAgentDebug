@@ -155,6 +155,62 @@ def _lines(reads):
     return lines
 
 
+_STORE = re.compile(r"^\s*(?:(?:var|let|const|local|int|float|bool|auto)\s+)?"
+                    r"(?:(?:self|this)\.)?([a-zA-Z_]\w*)\s*(?::\s*\w+\s*)?:?=(?!=|>)")
+
+
+def joint_condition(graph, edit):
+    """Pre-edit navigation only. Find other observed stores feeding the same conjunction."""
+    path, old, new = (edit.get(key) for key in ("path", "old", "new"))
+    if not all(isinstance(s, str) and len(s.splitlines()) == 1 for s in (path, old, new)):
+        return
+    target, replacement = _STORE.match(old), _STORE.match(new)
+    if not target or not replacement or target[1] != replacement[1]:
+        return
+    lines = _lines(b for b in graph.batches.values()
+                   if b.kind == "source" and b.material and b.depends_on == {path})
+    locations = [n for n, (line, _) in lines.items() if line.strip() == old.strip()]
+    if len(locations) != 1:
+        return
+    at, = locations
+    depth = len(lines[at][0].expandtabs()) - len(lines[at][0].lstrip())
+    stores = {}
+    # Stay in the same contiguous block and stop at any previous branch or scope.
+    for n in range(at, at-24, -1):
+        if n not in lines:
+            break
+        code, event = lines[n]
+        if not code.strip() or code.lstrip().startswith(("#", "//")):
+            continue
+        if len(code.expandtabs()) - len(code.lstrip()) != depth or not (match := _STORE.match(code)):
+            break
+        stores.setdefault(match[1], (n, event))
+    for n in range(at+1, at+24):
+        if n not in lines:
+            break
+        code, event = lines[n]
+        if not code.strip() or code.lstrip().startswith(("#", "//")):
+            continue
+        if len(code.expandtabs()) - len(code.lstrip()) != depth:
+            break
+        if match := _STORE.match(code):
+            if match[1] == target[1]:
+                break
+            stores[match[1]] = (n, event)
+            continue
+        test = re.split(r"#|//", code)[0]
+        if (not GUARD.match(test) or not re.search(r"\band\b|&&", test)
+                or re.search(r"\bor\b|\|\||['\"]", test)):
+            break
+        names = set(IDENTIFIER.findall(test))
+        others = [{"name": name, "line": line, "observation_id": source}
+                  for name, (line, source) in stores.items() if name != target[1] and name in names]
+        if target[1] in names and others:
+            return {"path": path, "edited_name": target[1], "condition_line": n, "observation_id": event,
+                    "condition": test.strip()[:300], "other_possible_inputs": others[:6]}
+        break
+
+
 # Navigation hints only. Do not infer dispatch, order, receiver type or execution.
 _DECL = re.compile(r"^\s*(?:(?:static|async|pub|local|public|private|protected|virtual|override|inline|const)\s+)*"
                    r"(?:(?:func|def|function|fn)\s+|(?:void|bool|int|float|double|string|auto|[A-Z]\w*)\s+)"

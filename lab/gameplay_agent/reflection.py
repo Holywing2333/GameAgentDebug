@@ -105,6 +105,18 @@ def _can_revise(harness, revision):
             and (limits.output_tokens is None or harness.output_charged < limits.output_tokens))
 
 
+def review_followup(attempt, comparison, feedback):
+    """A paired measurement can warrant more investigation, never a passing verdict."""
+    return bool(
+        attempt["outcome"] == "unresolved" and attempt["persisted_write_paths"]
+        and not attempt["rolled_back"] and not attempt["repeated_candidate"]
+        and comparison and comparison.get("candidate_revision") == attempt["revision"]
+        and comparison.get("status") == "exploratory"
+        and any(row.get("action_stream") == "identical" for row in comparison["observations"])
+        and feedback and feedback.get("revise") is True
+        and isinstance(feedback.get("summary"), str) and feedback["summary"].strip())
+
+
 def _check_summary(rows, indices):
     return [{"check_index": i, "purpose": rows[i]["check"]["purpose"],
              "matched": rows[i]["matched"], "observation": rows[i]["observation"],
@@ -218,6 +230,7 @@ def repair(harness, state):
     selected = None  # The original visible project until a repair candidate is retained.
     focus = {}
     attempts = []
+    followed_review = False
     seen_candidates = set()
     guided = getattr(harness, "guided_repair", False)
     authority = getattr(harness, "check_authority", None)
@@ -262,6 +275,7 @@ def repair(harness, state):
                 harness.write_journal = None
             after = harness.check(specs)
             harness.verification_pending = False
+            harness.reserve_pair = False
             guard_results = harness.guard_results
             guard_failures = [row for row in guard_results if row["matched"] is False]
             changed = journal.changed_paths
@@ -351,6 +365,10 @@ def repair(harness, state):
         # Give the next role the observed failure and concrete write set, while
         # the ordinary handoff describes the candidate currently on disk.
         focus = {"reflection_subgoal": _handoff(route, after, changed, restored, selected)}
+        if guided and not restored and changed:
+            hints = [row for row in getattr(harness, "joint_conditions", ()) if row["path"] in changed]
+            if hints:
+                focus["reflection_subgoal"]["pre_edit_conditions"] = hints
         if adaptive:
             focus["check_authority"] = authority
             focus["reflection_subgoal"]["outcome"] = outcome
@@ -373,7 +391,7 @@ def repair(harness, state):
         if route.name == "persist_repair":
             focus["reflection_subgoal"]["instruction"] = (
                 "The workspace still has its initial gameplay files. Use the strongest measured cause to make "
-                "one small persistent repair, then read it back. Report any unresolved blocker precisely."
+                "the smallest sufficient repair, then read it back. Report any unresolved blocker precisely."
             )
         if rejected_evidence is not None:
             focus["reflection_subgoal"]["rejected_evidence"] = rejected_evidence
@@ -427,6 +445,7 @@ def repair(harness, state):
                   or any(_trusted(authority, i) and row["matched"] is False for i, row in enumerate(after)))
         if harness.interactions:
             issues |= any(row["matched"] is None and row["check"]["purpose"] == "target" for row in after)
+        investigate = False
         if deferred:
             harness.reflection_usage["deferred_reviews"] += 1
         elif requested:
@@ -443,12 +462,35 @@ def repair(harness, state):
             issues |= feedback is None or bool(feedback["revise"])
             if feedback and feedback["revise"] and route.name != "persist_repair":
                 focus["reflection_subgoal"]["subgoal"] = "address_review_findings"
+                investigate = (guided and adaptive and not actionable and not followed_review
+                               and review_followup(attempt, state.get("exploratory_comparison"), feedback))
+                if investigate:
+                    can_retry = True
+                    focus["reflection_subgoal"]["instruction"] = (
+                        "Use the independent review to test a different explanation. Check other prerequisites "
+                        "of the same requested outcome. Confirm the relevant transition before interpreting "
+                        "elapsed time or unchanged values. Keep supported changes. If evidence is insufficient, "
+                        "identify the missing observation instead of making a speculative edit.")
         if not issues or not can_retry or not _can_revise(harness, revision):
             break
         reserve = harness.verification_reserve() if guided else 0
+        if investigate:
+            tokens = harness.limits.output_tokens
+            if tokens is not None and tokens - harness.output_charged < min(512, harness.limits.reply_tokens):
+                harness.log("retry_deferred", reason="insufficient output budget for exploratory follow-up")
+                break
+            if harness.limits.native_calls is not None:
+                reserve += 1  # Leave room to repeat the paired observation after another edit.
         if reserve and harness.limits.native_calls - harness.native_calls < reserve:
             harness.log("retry_deferred", reserve=reserve, reason="insufficient native calls to verify another revision")
             break
+        if investigate:
+            followed_review = True
+            harness.reserve_pair = True
+            attempt["review_followup"] = True
+            harness.log("review_followup", revision=revision,
+                        candidate_event=state["exploratory_comparison"]["candidate_event"],
+                        reason="review requested investigation of an unresolved measured candidate")
 
     state["reflection"] = {"selected_revision": selected, "outcome": outcome,
                            "check_authority": authority, "attempts": attempts}

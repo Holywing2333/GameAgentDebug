@@ -2,7 +2,7 @@
 
 [四组配置](../lab/four_arm.json) · [排期与汇总](../lab/gameplay_ablation.py) · [单元测试](../lab/test_gameplay_ablation.py) · [框架与工具权限](gameplay-agent-architecture.md)
 
-本文保留历史版本的分组与评测口径。0.8.0 的[引导式交互复核](behavior-verification.md)会延续同一修复分支的操作历史，按证据决定是否复核。尚无本版正式成绩。新旧版应分别冻结、报告，额外比较每轮实际模拟帧数、时间、输入与输出用量。
+本文保留历史版本的分组与评测口径。0.8.1 的[引导式交互复核](behavior-verification.md)会延续同一修复分支的操作历史，按证据决定是否复核。尚无本版正式成绩。新旧版应分别冻结、报告，额外比较每轮实际模拟帧数、时间、输入与输出用量。
 
 ## 分组
 

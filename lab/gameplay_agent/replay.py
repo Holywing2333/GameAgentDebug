@@ -43,20 +43,26 @@ def _normalize_observe(step):
         if "node" in observe:
             step["node"] = observe["node"]
         observe = step["observe"]
+    # @scene alone reads the current resource path. Only the address part
+    # of @scene:field (or an explicit node) denotes the scene root.
+    default_root = step.get("node") == "."
+    if step.get("node") == "@scene":
+        step = {**step, "node": "."}
     fields = observe if isinstance(observe, list) else [observe]
     if any(isinstance(field, str) and ":" in field for field in fields):
         if not all(isinstance(field, str) and field.count(":") == 1 for field in fields):
             raise ValueError("Use a separate observation step for each node path.")
-        addresses = [field.split(":", 1) for field in fields]
+        addresses = [("." if node == "@scene" else node.removeprefix("./"), prop)
+                     for node, prop in (field.split(":", 1) for field in fields)]
         # With every property explicitly addressed, "." is only the unused
         # default. Keep rejecting competing non-root paths and mixed forms.
-        if step.get("node") == ".":
+        if default_root:
             step = {key: value for key, value in step.items() if key != "node"}
-        nodes = {node.removeprefix("./") for node, _ in addresses}
+        nodes = {node for node, _ in addresses}
         if len(nodes) > 1:
             if "node" in step:
                 raise ValueError("Omit node when a grouped observation addresses several scene nodes.")
-            return {**step, "observe": [f"{node.removeprefix('./')}:{prop}" for node, prop in addresses]}
+            return {**step, "observe": [f"{node}:{prop}" for node, prop in addresses]}
         node = nodes.pop()
         declared = step.get("node", node)
         if not isinstance(declared, str) or declared.removeprefix("./") != node:
@@ -70,6 +76,11 @@ def normalize_step(step):
     """Normalize equivalent replay inputs before execution and evidence alignment."""
     if "observe" in step:
         return _normalize_observe(step)
+    for key in ("until", "when"):
+        condition = step.get(key)
+        if (isinstance(condition, dict) and condition.keys() <= {"node", "observe", "expect"}
+                and isinstance(condition.get("observe"), str)):
+            step = {**step, key: _normalize_observe(condition)}
     call = step.get("call")
     if isinstance(call, dict):
         if step.keys() != {"call"} or call.keys() - {"node", "method", "args", "capture"} or "method" not in call:
@@ -77,7 +88,14 @@ def normalize_step(step):
         step = {**{field: value for field, value in call.items() if field != "method"}, "call": call["method"]}
     elif "method" in step:
         if "call" in step:
-            raise ValueError("Choose a single method for the replay call.")
+            # Two method-like names are ambiguous. Only an explicit path
+            # can occupy the call slot in the split address/method form.
+            if not isinstance(call, str) or (call != "." and "/" not in call):
+                raise ValueError("Use node for the path and call for one method name.")
+            owner = call.removeprefix("./")
+            if step.get("node", owner) != owner:
+                raise ValueError("The call path must agree with its node field.")
+            step = {**step, "node": owner}
         step = {**{field: value for field, value in step.items() if field != "method"}, "call": step["method"]}
     if "call" in step:
         arguments = step.get("args")

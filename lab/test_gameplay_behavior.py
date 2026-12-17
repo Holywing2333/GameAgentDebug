@@ -68,6 +68,59 @@ class PublicBehavior(unittest.TestCase):
         self.assertEqual(coverage["dispatched_actions"], ["pulse"])
         self.assertEqual(self.contract.brief()["rules"][0]["line"], 5)
 
+    def test_clock_fields_cannot_stand_in_for_entry_even_in_a_condition(self):
+        for field in ("@physics_tick", "@game_seconds", "until(@physics_tick)", "until(@game_seconds)"):
+            data = json.loads(recording())
+            value = True if field.startswith("until") else 0
+            data["observations"][0].update(property=field, value=value)
+            basis = {**BASIS, "requires": [{"sample": 0, "expect": value}]}
+            self.assertEqual(self.reason(json.dumps(data), basis=basis), "clock_without_state")
+        data["observations"][0].update(property="until(tally)", value=True)
+        self.assertEqual(self.reason(json.dumps(data)), "dependent_clock_origin")
+
+    def test_recovery_removes_duplicates_without_changing_the_baseline(self):
+        run = {"replay": PLAN, "readback": self.trace.summary()}
+        previous = {"input_context": {"play": "declarations"}, "observed_interaction": run}
+        context = {"diagnosis": {"reproduction": previous}, "input_context": previous["input_context"]}
+        compact = replay_review.recovery_context(context, {1: self.trace})
+        self.assertEqual(compact["diagnosis"]["reproduction"], {"previous_plan": PLAN})
+        self.assertEqual(compact["recorded_replays"][0]["dispatched"], ["pulse"])
+        self.assertTrue(compact["recorded_replays"][0]["samples"][-1]["after_input"])
+        self.assertEqual(previous["observed_interaction"], run)
+        self.assertIn("input_context", previous)
+
+    def test_monitor_window_requires_an_uninterrupted_scene(self):
+        span = {"first": {"physics_tick": 0, "scene_epoch": 1}, "changes": 1,
+                "last": {"physics_tick": 90, "scene_epoch": 1}, "recent": [{"physics_tick": 12}]}
+        data = json.loads(recording(monitors={"tally": span}))
+        self.assertEqual(behavior.monitor_window(data)["quiet_tail_ticks"], 78)
+        data["monitors"]["tally"]["last"]["scene_epoch"] = 2
+        self.assertEqual(behavior.monitor_window(data), {})
+        self.assertEqual(behavior.monitor_window(json.loads(recording(monitors={
+            "tally": {**span, "first_error": {"error": "missing"}}}))), {})
+
+    def test_quiet_monitors_offer_one_contrast_and_keep_latest_samples(self):
+        still = {"first": {"physics_tick": 0, "scene_epoch": 1}, "changes": 0,
+                 "last": {"physics_tick": 90, "scene_epoch": 1}, "recent": []}
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "notes"
+            path.write_text("context")
+            plan = {**PLAN, "args": {**PLAN["args"], "scene": "res://test.tscn"}}
+            probe = {**plan, "args": {**plan["args"], "monitor": ["active"]}}
+            turns = iter([plan, probe, {"tool": "read", "args": {"path": path.name}},
+                          {"report": {"checks": [dict(TARGET, observation_id=2)]}}])
+            h = self.make_harness(root, turns, simulate=lambda *_: recording(monitors={"tally": still}))
+            report = h.stage("reproduce", {}, 4, reserve_replay={"play"})
+            self.assertEqual(report["replay_events"], [2])
+            self.assertEqual(h.native_calls, 2)
+            self.assertIn("different short input", self.messages[1][-1]["content"])
+            self.assertNotIn("different short input", self.messages[2][-1]["content"])
+            latest = json.loads(self.messages[-1][-1]["content"].splitlines()[-1])
+            self.assertEqual(latest["latest_replay"]["observation_id"], 2)
+            self.assertEqual(latest["latest_replay"]["samples"][-1]["sample"], 1)
+            self.assertEqual(latest["coverage"]["separate_replays"][-1]["last_input_sample_tick"], 90)
+
     def test_unobserved_assisted_unlinked_and_wrong_direction(self):
         self.assertEqual(self.reason(recording(input_events=[])), "required_input_missing")
         self.assertEqual(self.reason(args={"steps": [{"method": "configure"}]}), "assisted_setup")

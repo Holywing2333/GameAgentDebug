@@ -6,7 +6,7 @@ from itertools import combinations
 from typing import Callable
 
 from . import behavior, evidence
-from .evidence_graph import request_key
+from .evidence_graph import replay_excerpt, request_key
 from .replay import coordinate, samples, scene_path
 
 
@@ -99,6 +99,20 @@ class Readback:
             return cls(event, spec, output, measured, any("observe" not in step for step in steps),
                        confirmed, calibration)
 
+    def brief(self):
+        meta = {"observation_id": self.event, "tool": self.spec["tool"]}
+        if self.input_samples is not None:
+            meta["input_sample_count"] = len(self.input_samples)
+        if self.calibration:
+            meta["calibration"] = True
+        brief = replay_excerpt({"output": self.output, "replay_readback": meta}, limit=1800)
+        # Bindable rows come from validated replay samples, not arbitrary engine JSON.
+        brief["samples"] = [row for row in brief["samples"] if row["sample"] in self.samples]
+        if self.input_samples is not None:
+            for row in brief["samples"]:
+                row["after_input"] = row["sample"] in self.input_samples
+        return brief
+
     def summary(self):
         indices = list(self.samples)
         if len(indices) > 8:
@@ -124,6 +138,34 @@ class Readback:
         if contrasts := monitor_contrasts(output.get("monitors", {})):
             summary["diagnostic_contrasts"] = contrasts
         return summary
+
+
+def recovery_context(context, readbacks):
+    """Keep scene navigation once and distinguish executed input from a proposed route."""
+    active = [r for r in readbacks.values() if r.input_samples and not r.calibration]
+    if not active:
+        return context
+    diagnosis = context["diagnosis"].copy()
+    previous = diagnosis["reproduction"].copy()
+    # Keep the attempted plan for comparison with newly proposed controls.
+    previous.pop("input_context", None)
+    if run := previous.pop("observed_interaction", None):
+        previous["previous_plan"] = run["replay"]
+    diagnosis["reproduction"] = previous
+    diagnosis.pop("recorded_replays", None)
+    compact = {**context, "diagnosis": diagnosis, "recorded_replays": [r.brief() for r in active[-2:]]}
+    # Never attribute motion, positions or transitions from calibration to a later route.
+    last = active[-1].summary()
+    keys = ("scene_landmarks", "scene_properties", "body_motion", "scene_methods", "scene_events")
+    compact["scene_context"] = {k: last[k] for k in ("observation_id", *keys) if k in last}
+    if "scene_landmarks" not in last:
+        survey = next((r.summary() for r in reversed(readbacks.values())
+                       if r.calibration and r.spec["tool"] == active[-1].spec["tool"]
+                       and all(r.spec["args"].get(k) == active[-1].spec["args"].get(k)
+                               for k in ("project", "scene"))), {})
+        if survey.get("scene_landmarks"):
+            compact["calibration_only"] = {k: survey[k] for k in ("observation_id", "scene_landmarks")}
+    return compact
 
 
 def monitor_contrasts(monitors):

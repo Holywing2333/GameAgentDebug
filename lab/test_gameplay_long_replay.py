@@ -7,8 +7,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from gameplay_agent.godot import (DESCRIPTION, LIMITS, MARKER, GodotReplay, interaction_samples,
-                                  planned_interaction, replay_plan)
+from gameplay_agent import behavior, replay_review
+from gameplay_agent.godot import (DESCRIPTION, LIMITS, MARKER, GodotReplay, _spec, exploratory_read,
+                                  interaction_samples, planned_interaction, replay_plan)
 from gameplay_agent.replay import coordinate, samples
 from gameplay_agent.workspace import Workspace
 
@@ -61,6 +62,82 @@ func _physics_process(_delta):
 
 
 class LongReplayTests(unittest.TestCase):
+    def test_scene_path_and_root_fields_have_distinct_coordinates(self):
+        args = {"scene": START, "monitor": ["@scene", "@scene:laps"], "steps": [
+            {"observe": "@scene"}, {"node": "@scene", "observe": "laps"},
+            {"wait": 2, "until": {"observe": "@scene:ready", "expect": True}},
+            {"observe": ["@scene:laps", "Cart:speed"]}]}
+        wire = json.loads(_spec(args)[1])
+        self.assertEqual(wire["monitor"], ["@scene", ".:laps"])
+        self.assertEqual(wire["steps"][-1], {"observe": [".:laps", "Cart:speed"]})
+        rows = [{"step": i, "node": n, "property": field, "value": value} for i, n, field, value in (
+            (0, ".", "@scene", START), (1, ".", "laps", 0), (2, ".", "until(ready)", True),
+            (3, ".", "laps", 1), (3, "Cart", "speed", 4))]
+        self.assertEqual([s["value"] for s in samples(args, json.dumps({"observations": rows}))],
+                         [START, 0, True, 1, 4])
+
+    def test_split_address_call_stays_diagnostic(self):
+        output = json.dumps({"observations": [{"step": 1, "node": ".", "property": "laps",
+                                               "value": 2, "physics_tick": 3}], "input_events": []})
+        for path, node in ((".", {}), (".", {"node": "."}), ("Track/Cart", {})):
+            with self.subTest(path=path, node=node):
+                args = {"scene": START, "steps": [
+                    {"call": path, **node, "method": "_set_laps", "args": [2]}, {"observe": "laps"}]}
+                self.assertEqual(json.loads(_spec(args)[1])["steps"][0],
+                                 {"node": path, "call": "_set_laps", "args": [2]})
+                self.assertFalse(planned_interaction(args))
+                self.assertFalse(interaction_samples(args, output))
+                spec = {"args": args, "select": "/observations/0/value", "basis": {"line": 1, "action": "cruise"}}
+                verdict = behavior.assess(behavior.Contract.extract("Complete two laps."), spec, output, aligned=True)
+                self.assertEqual((verdict["authority"], verdict["reason"]), ("diagnostic", "assisted_setup"))
+
+    def test_ambiguous_or_unsafe_addresses_are_rejected(self):
+        for step in ({"node": "Cart", "observe": "@scene:laps"}, {"node": "@scene", "observe": "Cart:speed"},
+                     {"observe": "@scene:Cart:speed"}, {"call": "go", "method": "stop"},
+                     {"call": ".", "node": "Cart", "method": "go"}, {"call": ".", "method": "go()"},
+                     {"call": "/root/Cart", "method": "go"}, {"call": "../Cart", "method": "go"},
+                     {"call": "@autoload/Tracker", "method": "go"}, {"call": "Track/\0Cart", "method": "go"}):
+            with self.subTest(step=step), self.assertRaises(ValueError):
+                replay_plan({"scene": START, "steps": [step, {"observe": "name"}]})
+
+    def test_exploration_repeats_last_read_and_binds_the_actual_steps(self):
+        press = {"input": ["cruise"], "frames": 4}
+        read = {"node": "Cart", "observe": ["speed", "laps"]}
+        args = {"scene": START, "allow_partial": True, "steps": [{"observe": "name"}, press, read, press]}
+        adjusted = exploratory_read(args)
+        self.assertEqual(adjusted["steps"], [*args["steps"], read])
+        self.assertIsNone(exploratory_read(adjusted))
+        self.assertEqual(replay_plan(adjusted)["planned"]["total_frames"], 8)
+        output = json.dumps({
+            "input_events": [{"step": i, "physics_tick": tick, "actions": ["cruise"]} for i, tick in [(1, 0), (3, 4)]],
+            "observations": [{"step": 0, "node": ".", "property": "name", "value": "Track", "physics_tick": 0},
+                             *[{"step": i, "node": "Cart", "property": field, "value": 1, "physics_tick": tick}
+                               for i, tick in [(2, 4), (4, 8)] for field in ("speed", "laps")]]})
+        adapter = replay_review.InteractionReplay(planned_interaction, interaction_samples)
+        trace = replay_review.Readback.from_result(1, {"tool": "play", "args": adjusted}, output, interaction=adapter)
+        checks, _, _ = replay_review.bind_report(
+            [{"observation_id": 1, "sample": 4, "purpose": "target", "expect": 2}], {1: trace}, require_input=True)
+        self.assertEqual(checks[0]["args"], adjusted)
+        self.assertEqual(checks[0]["select"], "/observations/4/value")
+
+    def test_exploration_respects_existing_endpoints_and_budgets(self):
+        press = {"input": ["cruise"], "frames": 2}
+        read = {"observe": "laps"}
+        steer = {"steer": {"actor": "Cart", "target": "Depot", "x": ["left", "right"], "y": ["up", "down"],
+                           "tolerance": 2}, "frames": 6}
+        for steps in ([read, press, {"wait": 1}], [read, steer],
+                      [read, {"action": "cruise", "pressed": True}, {"wait": 1}]):
+            request = {"scene": START, "steps": steps}
+            self.assertEqual(exploratory_read(request), {**request, "steps": [*steps, read], "allow_partial": True})
+            self.assertFalse(exploratory_read({**request, "allow_partial": False})["allow_partial"])
+        for steps in ([read, {"wait": 2}], [press], [read, press, read], [read, {"call": "reset"}, {"wait": 2}],
+                      [read, {**press, "until": {"observe": "laps", "expect": 3}}],
+                      [read] * (LIMITS["expanded_steps"] - 1) + [press],
+                      [{"observe": ["laps", "name"]}] * (LIMITS["observations"] // 2) + [press]):
+            with self.subTest(length=len(steps)):
+                self.assertIsNone(exploratory_read({"scene": START, "steps": steps}))
+        self.assertIsNone(exploratory_read({"scene": START, "steps": [read, press], "preflight": True}))
+
     def test_preflight_has_no_native_charge(self):
         with tempfile.TemporaryDirectory() as tmp:
             course(Path(tmp), 30)

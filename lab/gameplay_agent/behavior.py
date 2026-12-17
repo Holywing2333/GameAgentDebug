@@ -15,6 +15,8 @@ from .replay import normalize_steps, observation_index
 ROUTE = (
     " Use the public controls in the handoff. Work forward from the last reached milestone. "
     "Exercise the action that causes the reported effect and measure that effect, not just motion. "
+    "Locate and test the entry condition before extending a route. Check whether the chosen action "
+    "actually affects the actor or trigger. Time in the scene is not time in a later state. "
     "Plan a continuous sequence long enough for the stated interval, including setup and exit. "
     "An independent replay restarts the scene. Record start, prerequisite and outcome in one replay. "
     "For a missing transition, measure the condition immediately before it and the event that should follow. "
@@ -103,13 +105,40 @@ class Contract:
             offered.update(data.get("input_actions", []))
             if row.calibration:
                 continue
-            used.update(_actions(data, float("inf")))
+            actions = _actions(data, float("inf"))
+            used.update(actions)
             timed = data.get("replay_timing", {})
-            horizons.append({"event": row.event, "game_seconds": timed.get("game_seconds"),
-                             "aligned_samples": len(row.input_samples or ())})
+            horizon = {"event": row.event, "game_seconds": timed.get("game_seconds"),
+                       "dispatched": sorted(actions)[:16], "aligned_samples": len(row.input_samples or ())}
+            if row.input_samples:
+                horizon["last_input_sample_tick"] = row.samples[max(row.input_samples)].get("physics_tick")
+            if data.get("monitors"):
+                horizon.update(monitor_window(data))
+            horizons.append(horizon)
         return {"dispatched_actions": sorted(used)[:32],
                 "documented_untried": sorted((documented & offered) - used)[:32],
                 "separate_replays": horizons[-4:]}
+
+
+def monitor_window(data):
+    """Report a shared quiet interval only for continuous monitors of a single scene."""
+    end = data.get("replay_timing", {}).get("physics_ticks")
+    spans = data.get("monitors", {})
+    if type(end) is not int or not spans:
+        return {}
+    latest = 0
+    for span in spans.values():
+        first, last = span.get("first", {}), span.get("last", {})
+        if ("first_error" in span or last.get("physics_tick") != end
+                or first.get("scene_epoch") != last.get("scene_epoch")):
+            return {}
+        recent = span.get("recent") or []
+        point = recent[-1] if recent else first
+        tick = point.get("physics_tick")
+        if type(tick) is not int or not 0 <= tick <= end or (span.get("changes") and not recent):
+            return {}
+        latest = max(latest, tick)
+    return {"monitored_fields": list(spans)[:12], "end_tick": end, "quiet_tail_ticks": end - latest}
 
 
 def _actions(output, tick):
@@ -226,7 +255,13 @@ def assess(contract, spec, output, *, aligned, tool_ok=True):
             return reject("too_early")
         if start is None:
             return reject("missing_clock_origin")
-        if (start.get("node"), start["property"]) == (sample.get("node"), sample["property"]):
+        def signal(row):
+            field = row["property"]
+            return row.get("node"), field[6:-1] if field.startswith("until(") and field.endswith(")") else field
+
+        if signal(start)[1] in ("@game_seconds", "@physics_tick"):
+            return reject("clock_without_state")
+        if signal(start) == signal(sample):
             return reject("dependent_clock_origin")
     expected = spec["expect"]
     if sample["property"].startswith("until(") and "until" in steps[sample["step"]]:

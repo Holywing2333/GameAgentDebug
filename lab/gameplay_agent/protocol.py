@@ -1,6 +1,7 @@
 """Decode an individual model turn without interpreting native tool markup."""
 
 import json
+import re
 
 
 MAX_READ_BATCH = 3
@@ -11,7 +12,21 @@ def report_body(action, stage):
     body = action.get("report")
     if (stage in ("repair", "review") and isinstance(body, str) and body.strip()
             and action.keys() <= {"report", "revise"}):
+        # Only accept a unique, explicit decision on its own final line.
+        # Never derive a vote from the sentiment of a review or a quoted example.
+        text = body.rstrip()
+        summary, _, tail = text.rpartition("\n")
+        flag = re.fullmatch(r"revise:\s*(true|false)", tail.strip())
+        if (stage == "review" and flag and summary.strip()
+                and not re.search(r"(?im)^\s*revise\s*:", summary)):
+            vote = flag[1] == "true"
+            if "revise" in action and action["revise"] is not vote:
+                raise ValueError("Conflicting review decisions. Return one boolean revise.")
+            return {"summary": summary.rstrip(), "revise": vote}
         body = {"summary": body}
+    if (stage == "review" and isinstance(body, dict) and "revise" in body
+            and "revise" in action and body["revise"] is not action["revise"]):
+        raise ValueError("Conflicting review decisions. Return one boolean revise.")
     if (stage == "review" and isinstance(body, dict) and "revise" not in body
             and action.keys() <= {"report", "revise"} and type(action.get("revise")) is bool):
         body = {**body, "revise": action["revise"]}

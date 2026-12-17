@@ -6,7 +6,7 @@
 
 [快速开始](#快速开始) · [使用指南](docs/project-guide.md) · [架构与流程](docs/gameplay-agent-architecture.md) · [知识图谱消融](docs/four-arm-study.md)
 
-**0.10.4** 在引导式 Godot 修复中支持[自主行为学习、规划与消融](docs/exploration.md)。启用 `--guided-repair --reflection-policy interaction-review` 后，角色可以只给公开目标。系统从实际输入学习状态转移，推断可能的前提，搜索或预测下一步，再从启动场景连续执行。失败时可停止后续操作并改道。修复结论仍须通过[独立行为核验](docs/behavior-verification.md)。自动探测可从已读资源追踪实例所在场景，并在规划前检查观测地址及类型。开发阶段的小样本试跑不足以估计成功率或模块贡献。
+**0.11.0** 支持在同一次任务中[从玩家输入学习、逆推前提和连续执行](docs/continuous-play.md)。使用 Godot 适配器并启用 `--guided-repair --reflection-policy interaction-review` 后，角色可只提交公开目标，也可提供候选操作。本地规划器结合实测转移、源码条件和数值预测选择操作，按阶段检查实际读数。参阅[探索与单项消融](docs/exploration.md)和[行为核验](docs/behavior-verification.md)。本地测试验证了特定机制，尚无本版的正式评测成绩。
 
 ## 快速开始
 

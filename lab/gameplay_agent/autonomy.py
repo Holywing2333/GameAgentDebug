@@ -2,7 +2,7 @@
 from collections import Counter
 import json
 
-from . import evidence, skills, strategy, temporal
+from . import evidence, skills, stage_control, strategy, temporal
 from .behavior_links import BehaviorLinks
 from .dynamics import Dynamics
 from .path_search import PathSearch
@@ -25,9 +25,11 @@ class AutonomousPlay:
         self.mission = strategy.Mission(contract, goals, book.fields)
         book.configure(contract, self.mission, self.links.signals())
         self.initial = {"@scene": book.launch["scene"]}
+        self.initial.update({k: v for k, v in book.launch_samples.items() if k in book.fields})
         self.plans, self.seen = [], set()
         self.best = None
         self.pending_control = None
+        self.remeasure = None
         self.contrasts = []
         self.stats = Counter()
         self.completed = False
@@ -37,6 +39,7 @@ class AutonomousPlay:
         self.book.configure(self.contract, self.mission, self.links.signals())
         self.best, self.completed = None, False
         self.pending_control = None
+        self.remeasure = None
         self.log("autonomous_retarget", mission=self.mission.brief())
 
     def _learn(self, source, action, target, event):
@@ -92,14 +95,26 @@ class AutonomousPlay:
         history = mission.states if use_prefix else []
         state = history[-1] if history else self.initial
         target = mission.target()
+        if not mission.goals and book.scene_lead:
+            target = {book.scene_lead["signal"]: book.scene_lead["expect"]}
         actions = book.controls(mission, use_prefix=use_prefix)
         navigation = book.navigation and not any(book.navigation in p.get("executed", ()) for p in self.plans)
         learn_controls = use_prefix and self.flags.controller and self.flags.skills
+        stages = {}
+        if self.flags.continuity and self.flags.goal_binding and learn_controls:
+            stages = stage_control.options(mission, book)
+        next_skill = stages.get(mission.depth)
+        if next_skill and next_skill not in actions:
+            actions.append(next_skill)
 
         def hints(current):
             # Unread but addressable guards have unknown values, never assumed true.
             fields = {**dict.fromkeys(book.fields), **current}
-            advice = self.links.advice(fields, target, actions)
+            advice = self.links.advice(fields, target, actions, follow=self.flags.inverse and self.flags.planner)
+            if next_skill:
+                advice[next_skill] = 1.5
+            if self.remeasure and current == self.initial:
+                advice[self.remeasure] = 2.
             if navigation and current == self.initial:
                 advice[book.navigation] = 1.
             if learn_controls:
@@ -107,7 +122,10 @@ class AutonomousPlay:
                     advice[k] = max(weight, advice.get(k, 0))
             return advice
 
-        options = dict(max_depth=max(1, 7-len(prefix)), duration_variants=book.duration_variants)
+        options = dict(max_depth=max(1, 7-len(prefix)), duration_variants=book.duration_variants,
+                       inverse=self.flags.inverse, proposed=next_skill)
+        if self.flags.inverse and self.flags.planner and self.flags.effects and target:
+            options["candidates"] = self.links.candidates({**dict.fromkeys(book.fields), **state}, actions)
         if learn_controls:
             options["contextual_controls"] = book.contextual_controls
         plan = self.search.choose(state, target, actions, self.model, hints, **options)
@@ -116,11 +134,14 @@ class AutonomousPlay:
             plan = self.search.choose(state, {}, actions, self.model, hints, **options)
         if not plan or not plan["actions"]:
             return
+        # Advice is evaluated at the last searchable state. A gated suffix
+        # has no predicted intermediate states until the engine executes it.
+        current = plan["states"][-2] if len(plan["states"]) > 1 else state
+        gates = stage_control.extend(plan, mission, stages, len(prefix))
         controls = prefix + plan["actions"]
         states = history + plan["states"]
-        current = states[-2] if len(states) > 1 else state
         advice = hints(current)
-        if (self.flags.controller and self.flags.skills and plan["reason"] == "probe"
+        if (not gates and self.flags.controller and self.flags.skills and plan["reason"] == "probe"
                 and not advice and not plan["subgoals"] and controls[-1] in book.keys
                 and not any(s["kind"] == "forecast" for s in plan["predicted"][:-1])
                 and (not states[-1] or states[-1] == current)):
@@ -132,15 +153,27 @@ class AutonomousPlay:
                 plan["alternatives"] = dict(start=len(controls)-1, while_unchanged=watch)
                 controls.extend(extra)
                 states.extend([None] * len(extra))
+        if self.flags.continuity and self.flags.controller and use_prefix:
+            for hit, goal in zip(mission.hits, mission.goals):
+                if hit < len(prefix):
+                    gates[hit] = {goal.signal: goal.expect}
+        if gates:
+            plan["stage_gates"] = gates
+        plan["search_steps"] = len(plan["predicted"])
         trial = book.compile(controls, states, feedback=self.flags.controller, initial=self.initial,
-                             alternatives=plan.get("alternatives"))
+                             alternatives=plan.get("alternatives"), milestones=gates)
         if learn_controls:
             book.instrument(trial, self.initial, current, self.links)
         plan.update(actions=controls, states=states, start=state, target=target,
                     confirmed_prefix=len(prefix), advice=advice)
+        if self.remeasure and self.remeasure in controls:
+            plan["sensor_probe"] = book.resampled
+            self.remeasure = None
         if self.flags.prediction:
             # Conditional alternatives are not an unconditional rollout.
             end = plan["alternatives"]["start"]+1 if "alternatives" in plan else len(controls)
+            if gates:
+                end = min([end, *(k+1 for k in gates if k >= len(prefix))])
             plan["forecast"] = self.model.rollout(state, controls[len(prefix):end])
         return plan, trial
 
@@ -224,7 +257,7 @@ class AutonomousPlay:
             if len(actions) > stop:
                 self.stats["probe_stops"] += 1
                 plan["probe_stop"] = len(actions)-1
-            elif drift is None:
+            elif drift is None and len(actions)-1 not in plan.get("stage_gates", {}):
                 self.search.failed(states[-1], trial.actions[len(actions)], row.event)
         self.mission.update(actions, states, row.event, replaying=bool(plan["confirmed_prefix"]))
         self.completed = bool(self.mission.goals and self.mission.depth == len(self.mission.goals))
@@ -238,7 +271,24 @@ class AutonomousPlay:
         if self.best is None or rank > self.best[0]:
             self.best = rank, row.event
         plan.update(changed=changed, depth=self.mission.depth)
+        if (not changed and self.flags.affordances and self.flags.controller and self.flags.memory
+                and not self.mission.depth and actions[0] in self.book.keys
+                and (addresses := self.book.refocus(row))):
+            # The new projection is not a known state. Reacquire its initial
+            # values from the same launch before assigning an effect.
+            self.initial = {k:v for k,v in self.initial.items() if k == "@scene" or k in self.book.fields}
+            self.remeasure = actions[0]
+            self.log("sensor_probe", observation_id=row.event, addresses=addresses, proposed=actions[0])
         self.stats["confirmed_steps"] += len(actions)
+        self.stats["inverse_matches"] += sum(
+            any(g["action"] == action and all(k in before and evidence.replay_match(before[k], v) is True
+                                             for k, v in g["requires"].items())
+                for g in plan["subgoals"])
+            for before, action, _ in measured[plan["confirmed_prefix"]:])
+        self.stats["stage_witnesses"] += sum(
+            i < len(states) and all(k in states[i] and evidence.replay_match(states[i][k], v) is True
+                                    for k, v in gate.items())
+            for i, gate in plan.get("stage_gates", {}).items())
         self.log("autonomous_observation", observation_id=row.event, measured=actions, changed=changed,
                  drift=drift, cut_off=len(actions) < len(trial.actions), goals_reached=self.mission.depth)
 
@@ -247,19 +297,23 @@ class AutonomousPlay:
             return [r for r in readbacks.values() if skills.scope(r) == self.scope]
 
         self.ingest(local_rows())
-        for _ in range(limit):
+        for index in range(limit):
             if self.completed:
+                break
+            if index >= 3 and not (self.mission.depth or self.plans[-1].get("changed")):
                 break
             self.book.refresh(self.contract, context, local_rows())
             picked = self.decide()
             if not picked:
                 break
             plan, trial = picked
+            if index >= 3 and not (self.mission.depth or plan["reason"] == "predicted_path"):
+                break
             if self.plans and self.plans[-1].get("measured") == [] and self.plans[-1]["actions"] == trial.actions:
                 self.log("autonomous_deferred", reason="same_unmeasured_controls")
                 break
             if not room(trial.spec):
-                self.log("autonomous_deferred", reason="native_reserve")
+                self.log("autonomous_deferred", reason="native_reserve", proposed=trial.actions)
                 break
             try:
                 valid = adapter.planned(trial.spec["args"])
@@ -270,11 +324,13 @@ class AutonomousPlay:
                 break
             self.log("autonomous_plan", actions=trial.actions, target=plan["target"], reason=plan["reason"],
                      provenance=plan["provenance"], subgoals=plan["subgoals"],
-                     predicted=plan["states"], advice=plan["advice"], alternatives=plan.get("alternatives"))
+                     predicted=plan["states"], advice=plan["advice"], alternatives=plan.get("alternatives"),
+                     stage_gates=plan.get("stage_gates", {}))
             self.plans.append(plan)
             self.stats["attempts"] += 1
             self.stats["multi_step"] += int(len(trial.actions) > 1)
-            self.stats["supported_forecasts"] += sum(bool(v["support"]) for v in plan.get("forecast", ()))
+            self.stats["supported_forecasts"] += sum(bool(v["support"] and v["confidence"])
+                                                     for v in plan.get("forecast", ()))
             self.stats["regressions"] += len(plan["subgoals"])
             self.stats["composed"] += int(plan["composed"])
             feedback = execute(trial.spec, False)
@@ -304,6 +360,10 @@ class AutonomousPlay:
                     conflicts.append(dict(line=goal.line, signal=goal.signal, observed=values[-1], expect=goal.expect))
             if conflicts:
                 result["incompatible_goal_types"] = conflicts
+        if not self.mission.goals and self.book.scene_lead:
+            result["exploratory_destination"] = self.book.scene_lead
+        if self.book.resampled:
+            result["sensor_probe"] = self.book.resampled
         if self.plans:
             result["last_decision"] = {k: v for k, v in self.plans[-1].items()
                                        if k in ("reason", "actions", "executed", "changed", "drift", "observation_id",
@@ -325,6 +385,7 @@ class AutonomousPlay:
 
     def export(self):
         return dict(scope=self.scope, stats=dict(self.stats), mission=self.mission.brief(),
+                    sensor_probe=self.book.resampled, exploratory_destination=self.book.scene_lead,
                     arrivals=list(self.book.arrivals.values()), extensions=list(self.book.extensions.values()),
                     contrasts=self.contrasts,
                     skills=self.book.options, graph=self.search.export(), dynamics=self.model.export(),

@@ -28,6 +28,10 @@ class Features:
     grounding: bool = True
     scene_scope: bool = True
     goal_binding: bool = True
+    affordances: bool = True
+    inverse: bool = True
+    continuity: bool = True
+    adaptive_budget: bool = True
 
     @classmethod
     def select(cls, disabled=(), *, evidence_graph=True):
@@ -42,7 +46,8 @@ class Features:
         if any(a.route_control and a.skill_book for a in adapters.values()):
             return self
         manual = replace(self, autonomy=False, search=False, effects=False, skills=False, grounding=False,
-                         scene_scope=False, goal_binding=False)
+                         scene_scope=False, goal_binding=False, affordances=False, inverse=False,
+                         continuity=False, adaptive_budget=False)
         if any(a.route_control for a in adapters.values()):
             return manual
         return replace(manual, planner=False, controller=False)
@@ -74,6 +79,7 @@ class Exploration:
         self.approach = None
         self.player = self.snapshot = self.play_summary = None
         self.players = {}
+        self.anchors = {}
         self.sealed = False
 
     def launches(self, adapters, contexts, readbacks):
@@ -83,17 +89,30 @@ class Exploration:
             if not adapter or not adapter.skill_book or not adapter.route_control:
                 continue
             rows = [r for r in readbacks.values() if r.spec["tool"] == tool]
+            if self.features.continuity and tool in self.anchors:
+                # A deliberate player route may move the launch. A passive survey cannot.
+                anchor = self.anchors[tool]
+                if rows and getattr(rows[-1], "calibration", False) and anchor in rows:
+                    anchor = next((r for r in reversed(rows) if not r.calibration and r.input_samples), anchor)
+                    rows = [r for r in rows if r is not anchor] + [anchor]
+            if self.features.affordances:
+                context = {**context, "expand_player_controls": True}
             book = adapter.skill_book(self.contract, context, rows, compound=self.features.skills)
             if not book:
                 continue
+            if self.features.goal_binding:
+                book.scene_lead = strategy.scene_lead(self.contract, context.get("public_interface", {}))
             scope = tool, book.launch["project"], book.launch["scene"]
+            if rows:
+                self.anchors[tool] = rows[-1]
             yield scope, adapter, context, book
 
     def goal_catalog(self, adapters, contexts, readbacks):
         if self.features.autonomy and self.features.goal_binding:
             for scope, _, _, book in self.launches(adapters, contexts, readbacks):
-                choices = strategy.Observables(self.contract, book.catalog, book.observed)
-                return {"goal_scope": list(scope), "goal_choices": choices.choices()}
+                choices = strategy.Observables(self.contract, book.catalog, book.observed, book.keys)
+                return {"goal_scope": list(scope), "goal_choices": choices.choices(),
+                        "player_controls": book.keys}
         return {}
 
     def play(self, adapters, handoff, graph, readbacks, execute, room):
@@ -107,15 +126,17 @@ class Exploration:
                 updated = None
             goals = updated or diagnosis.get("play_goals")
             if self.features.goal_binding:
-                catalog = strategy.Observables(self.contract, book.catalog, book.observed)
+                catalog = strategy.Observables(self.contract, book.catalog, book.observed, book.keys)
                 goals, refused = catalog.bind(goals)
                 self.log("goal_binding", scope=scope, accepted=goals, declined=refused)
             if scope not in self.players:
                 self.players[scope] = AutonomousPlay(self.features, self.contract, graph, book, goals, self.log)
             self.player = self.players[scope]
+            self.player.book.include(book)
             if updated and (revision := strategy.proposed(self.contract, goals)) and revision != self.player.mission.goals:
                 self.player.retarget(goals)
-            self.play_summary = self.player.run(adapter, context, readbacks, execute, room, limit=3)
+            limit = 5 if self.features.adaptive_budget and self.player.mission.goals else 3
+            self.play_summary = self.player.run(adapter, context, readbacks, execute, room, limit=limit)
             return self.play_summary
 
     def seal_play(self, readbacks):

@@ -23,6 +23,7 @@ from .replay import MAX_STEP_FRAMES, normalize_read_address, normalize_steps, ob
 
 
 MAX_FRAMES = 14400
+MAX_SEGMENTS = 4
 MAX_STEPS = MAX_READS = 64
 MAX_SPEC = 16384
 MAX_WALL = 120
@@ -30,6 +31,7 @@ MAX_MONITORS = 4
 MAX_STEERS = 4
 MAX_RESULT_BYTES = 64 * 1024
 LIMITS = dict(step_frames=MAX_STEP_FRAMES, total_frames=MAX_FRAMES, expanded_steps=MAX_STEPS,
+              gated_segments=MAX_SEGMENTS, gated_total_frames=MAX_SEGMENTS * MAX_FRAMES,
               observations=MAX_READS, spec_bytes=MAX_SPEC, wall_seconds=MAX_WALL, monitors=MAX_MONITORS,
               steer_steps=MAX_STEERS, result_bytes=MAX_RESULT_BYTES)
 
@@ -53,7 +55,9 @@ DESCRIPTION = (
     'Diagnostic script calls use {"node":"Actor","call":"METHOD","args":[]}. Pass JSON scalar '
     'arguments, vectors such as {"vector3":[1,2,3]}, or a live world position such as '
     '{"position_of":"Landmarks/Start","offset":[0,0.25,0]}. Send InputMap events, '
-    f'wait or input 1-{MAX_STEP_FRAMES} physics frames per step, up to {MAX_FRAMES} frames per replay, '
+    f'wait or input 1-{MAX_STEP_FRAMES} physics frames per step, up to {MAX_FRAMES} frames per replay. '
+    f'For longer player-only sessions separate up to {MAX_SEGMENTS} segments of at most {MAX_FRAMES} '
+    'frames by scalar proceed_if milestone checks. Other limits apply to the entire run: '
     f'{MAX_STEPS} expanded steps, {MAX_READS} observations, {MAX_SPEC} bytes and {MAX_WALL}s wall limit. '
     'Set preflight:true for a static budget and action check without engine execution. Observe named '
     'properties or numeric components such as global_position.x. For several properties on a node, '
@@ -293,7 +297,20 @@ def _compile(args):
     if (any("proceed_if" in step for step in normalized)
             and any("call" in step or "ray" in step for step in normalized)):
         raise ValueError("A gated route uses player controls and scalar observations only.")
-    if frames > MAX_FRAMES or not 1 <= observations <= MAX_READS:
+    if frames > MAX_FRAMES:
+        # Extend only continuous player sessions. Never reset the engine, the
+        # read budget, the wall clock or the dispatch stream at a checkpoint.
+        segments = [0]
+        for step in normalized:
+            if not set(step).intersection({"observe", "wait", "input", "steer"}):
+                raise ValueError("Long sessions require player-only segments.")
+            segments[-1] += step.get("frames", step.get("wait", 0))
+            if "proceed_if" in step and segments[-1]:
+                segments.append(0)
+        if (len(segments) - int(not segments[-1]) > MAX_SEGMENTS or max(segments) > MAX_FRAMES
+                or not any(_presses(s) for s in normalized)):
+            raise ValueError(f"Use up to {MAX_SEGMENTS} gated player segments of {MAX_FRAMES} frames each.")
+    if not 1 <= observations <= MAX_READS:
         raise ValueError(f"Planned {observations} observations, {frames} frames. "
                          f"Use 1-{MAX_READS} observations and at most {MAX_FRAMES} frames.")
     wire = json.dumps({"scene": scene, "steps": normalized, "allow_partial": allow_partial,
@@ -311,7 +328,8 @@ def _spec(args):
 def replay_plan(args, ticks_per_second=60):
     """Report upper bounds before allocating a native call. The project clock can change at runtime."""
     _, _, cost = _compile(args)
-    return {"planned": cost, "room": {k: LIMITS[k] - v for k, v in cost.items()},
+    limits = dict(LIMITS, total_frames=MAX_FRAMES * (MAX_SEGMENTS if cost["total_frames"] > MAX_FRAMES else 1))
+    return {"planned": cost, "room": {k: limits[k] - v for k, v in cost.items()},
             "ticks_per_second": ticks_per_second,
             "nominal_seconds": round(cost["total_frames"] / ticks_per_second, 4)}
 

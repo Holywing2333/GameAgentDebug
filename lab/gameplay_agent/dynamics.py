@@ -160,10 +160,13 @@ class Dynamics:
             self._claims[action] = _contrasts(self._rows.get(action, ()))
         return self._claims[action]
 
-    def prerequisites(self, action):
+    def prerequisites(self, action, *, scope=None):
+        if scope is not None and self.effects:
+            rows = [r for r in self._rows.get(action, ()) if _scope(r.before) == _scope(scope)]
+            return {k: c["value"] for k, c in _contrasts(rows).items()}
         return {k: c["value"] for k, c in self._conditions(action).items()}
 
-    def producers(self, goal):
+    def producers(self, goal, *, scope=None):
         """Prefer the most goal fields achieved together, then independent observations."""
         if not self.effects:
             return []
@@ -171,6 +174,8 @@ class Dynamics:
         for action, rows in self._rows.items():
             hits = {}
             for row in rows:
+                if scope is not None and _scope(row.before) != _scope(scope):
+                    continue
                 n = sum(k in goal and replay_match(v, goal[k]) is True
                         and replay_match(row.before[k], goal[k]) is not True for k, v in row.changes.items())
                 if n:
@@ -178,6 +183,33 @@ class Dynamics:
             if hits:
                 ranked.append((-max(hits.values()), -len(hits), action))
         return [action for _, _, action in sorted(ranked)]
+
+    def predecessors(self, state, signal, expected):
+        """Invert a stable measured change to propose one earlier reading.
+
+        Work only inside the same scene and direction of progress. The forward
+        model must independently support each rollout before it can be used.
+        """
+        if not self.effects or not self.prediction or not _number(state.get(signal)):
+            return
+        origin = state[signal]
+        if isinstance(expected, dict):
+            if replay_match(origin, expected) is not False:
+                return
+            expected = expected.get("min") if origin < expected.get("min", origin) else expected.get("max")
+        if not _number(expected):
+            return
+        for action, samples in self._rows.items():
+            rows = [r for r in samples if _scope(r.before) == _scope(state) == _scope(r.after)]
+            shift = _deltas(rows).get(signal)
+            if not shift:
+                continue
+            delta, events = shift
+            prior = expected - delta
+            if (not _number(prior) or (expected-origin)*delta <= 0 or (prior-origin)*delta < 0
+                    or signal in self.prerequisites(action, scope=state)):
+                continue
+            yield action, prior, sorted(events)
 
     def predict(self, state, action):
         source = _facts(state)

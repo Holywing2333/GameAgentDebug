@@ -88,6 +88,7 @@ class SkillBook:
         self.fields = list(dict.fromkeys(fields))
         self.catalog = tuple(self.fields)
         self.observed = {"@scene": launch["scene"]}
+        self.launch_samples = {}
         self.focus = []
         self.keys = keys
         self.duration_variants = {"hold:" + k for k in keys} if compound else set()
@@ -99,13 +100,49 @@ class SkillBook:
         self.extensions = {}
         self.windows = {}
         self.autoloads = ()
+        self.expanded = False
+        self.resampled = {}
+        self.scene_lead = None
+
+    def refocus(self, row):
+        """End-to-end body motion may suggest new sensors, never a per-input effect."""
+        if not self.expanded or self.resampled:
+            return []
+        motion = json.loads(row.output).get("body_motion", {})
+        if not motion or motion.get("before_epoch") != motion.get("after_epoch"):
+            return []
+        after = motion.get("after", {})
+        moved = [k for k, v in motion.get("before", {}).items()
+                 if "position" in v and k in after and "position" in after[k]
+                 and v["position"] != after[k]["position"]]
+        if len(moved) != 1:
+            return []
+        keys = [moved[0]+":global_position."+axis for axis in "xy"]
+        if all(k in self.fields for k in keys):
+            return []
+        keep = list(dict.fromkeys(self.focus + [k for k in self.fields if k.startswith("@autoload/")]))
+        if len(keep) > 4:
+            return []
+        self.catalog = tuple(dict.fromkeys([*self.catalog, *keys]))
+        self.fields = list(dict.fromkeys(keep + keys + self.fields))[:6]
+        self.resampled = dict(observation_id=row.event, addresses=keys)
+        return keys
+
+    def include(self, book):
+        self.catalog = tuple(dict.fromkeys([*self.catalog, *book.catalog]))
+        self.observed.update(book.observed)
 
     def configure(self, contract, mission, hints):
         self.focus = [g.signal for g in mission.goals if g.signal != "@scene"]
         words = set().union(*(behavior._words(contract.line(i)) for i in contract.goals))
-        self.fields.sort(key=lambda k: (not bool(behavior._words(k.rsplit(":", 1)[-1]) & words),
+        self.fields = list(self.catalog)
+        self.fields.sort(key=lambda k: (self.expanded and k not in self.observed
+                                        and k.rsplit(":", 1)[-1] not in hints
+                                        and not k.endswith((":global_position.x", ":global_position.y")),
+                                        not bool(behavior._words(k.rsplit(":", 1)[-1]) & words),
                                         k.rsplit(":", 1)[-1] not in hints, not k.startswith(".:")))
-        self.fields = list(dict.fromkeys(self.focus + self.fields))[:6]
+        persistent = [k for k in self.fields if k.startswith("@autoload/") and k in self.observed][:2]
+        self.fields = list(dict.fromkeys(self.focus + (persistent if self.expanded else []) + self.fields))[:6]
         if not self.compound:
             return
         duration = max((behavior.minimum_seconds(contract.line(i)) for i in contract.goals), default=0)
@@ -238,7 +275,7 @@ class SkillBook:
         if fields:
             trial.spec["args"]["monitor"] = fields
 
-    def compile(self, actions, states, *, feedback, initial=None, alternatives=None):
+    def compile(self, actions, states, *, feedback, initial=None, alternatives=None, milestones=None):
         group = {"observe": [".:@scene", *self.fields]}
         steps, checkpoints, boundaries = [group], [], []
         guards = []
@@ -249,6 +286,14 @@ class SkillBook:
             checkpoints.append(len(steps))
             steps.append(group)
             if not feedback or i == len(actions)-1:
+                continue
+            if milestones and i in milestones:
+                if states[i] and "@scene" in states[i] and "@scene" not in milestones[i]:
+                    steps.append({"observe": "@scene", "proceed_if": states[i]["@scene"]})
+                    guards.append("@scene")
+                for key, value in milestones[i].items():
+                    steps.append({**_read(key), "proceed_if": value})
+                    guards.append(key)
                 continue
             if alternatives and i >= alternatives["start"]:
                 # The next probe is allowed only while the measured context
@@ -270,7 +315,7 @@ class SkillBook:
                 guards.append(key)
         # Spend the read budget on gates first. A single shared projection
         # keeps adjacent checkpoints comparable even on a long route.
-        width = (MAX_READS - len(guards)) // (1 + len(actions))
+        width = (MAX_READS - len(guards) - sum("until" in s for s in steps)) // (1 + len(actions))
         if len(group["observe"]) > width:
             priority = dict.fromkeys([*self.focus, *guards, *self.fields])
             group["observe"] = [".:@scene", *[k for k in priority if k != "@scene"][:max(0, width-1)]]
@@ -287,23 +332,29 @@ def godot_skills(contract, context, rows, *, compound=True):
     same = [r for r in rows if scope(r) == (tool, project, scene)
             and not any("call" in s for s in normalize_steps(r.spec["args"]["steps"]))]
     records = [json.loads(r.output) for r in same]
-    keys = contract.documented_actions(context.get("declared_input_actions", []))
     declared = next((r["input_actions"] for r in reversed(records) if r.get("input_actions")), [])
-    keys = [key for key in keys if key in declared]
+    offered = [k for k in context.get("declared_input_actions", []) if k in declared]
+    expanded = context.get("expand_player_controls", False)
+    keys = contract.player_actions(offered) if expanded else contract.documented_actions(offered)[:16]
     hz = context.get("project_ticks_per_second")
     if not keys or type(hz) is not int or hz < 1:
         return
     fields = [a for data in records for a in addresses(data)]
     fields.extend(reading_key(s) for r in same for s in r.samples.values()
-                  if s["property"].isidentifier() and s["property"] != "name" and s.get("scene", scene) == scene)
+                  if (s["property"].isidentifier() or expanded and "/" in s["property"])
+                  and s["property"] != "name" and s.get("scene", scene) == scene)
     for data in records:
         actors = [m for m in data.get("scene_landmarks", ()) if m.get("class") == "CharacterBody2D"]
         if len(actors) == 1:
             fields.extend(actors[0]["node"] + ":global_position." + axis for axis in "xy")
             break
-    book = SkillBook(tool, dict(project=project, scene=scene), keys[:16], hz, fields, compound=compound)
+    book = SkillBook(tool, dict(project=project, scene=scene), keys, hz, fields, compound=compound)
+    book.expanded = expanded
     for row in same:
         for sample in row.samples.values():
-            if sample.get("scene", scene) == scene and sample.get("value") is not None:
-                book.observed[reading_key(sample)] = sample["value"]
+            if (sample.get("scene", scene) == scene and sample.get("value") is not None
+                    and reading_key(sample) in book.catalog):
+                book.observed.setdefault(reading_key(sample), sample["value"])
+                if sample.get("physics_tick") == 0 and not row.input_samples:
+                    book.launch_samples.setdefault(reading_key(sample), sample["value"])
     return book

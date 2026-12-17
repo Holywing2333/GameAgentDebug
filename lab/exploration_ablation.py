@@ -56,6 +56,8 @@ def metrics(run, receipt):
             or any("alternatives" in p for p in plans) and not {"controller", "skills", "planner"} <= enabled
             or any(p["provenance"] for p in plans) and "search" not in enabled
             or guards and "effects" not in enabled
+            or any(p["subgoals"] for p in plans) and "inverse" not in enabled
+            or any(p.get("stage_gates") for p in plans) and "continuity" not in enabled
             or any("forecast" in p for p in plans) and "prediction" not in enabled
             or links and "grounding" not in enabled):
         raise ValueError("Autonomous play disagrees with the execution trace or component switches")
@@ -86,6 +88,11 @@ def metrics(run, receipt):
                 declined_goals=sum(len(e["declined"]) for e in bindings),
                 scene_selections=len(scopes),
                 inverse_subgoals=sum(len(e.get("subgoals", ())) for e in issued),
+                inverse_matches=counts.get("autonomous", {}).get("inverse_matches", 0),
+                stage_witnesses=counts.get("autonomous", {}).get("stage_witnesses", 0),
+                forecast_misses=counts.get("autonomous", {}).get("forecast_misses", 0),
+                method_diagnostics=sum(e.get("kind") == "replay_origin" and e.get("mode") == "method_diagnostic"
+                                       for e in events),
                 learned_guards=guards, linked_effects=links,
                 conditional_probes=sum("alternatives" in p for p in plans),
                 stopped_probes=sum("probe_stop" in p for p in plans),

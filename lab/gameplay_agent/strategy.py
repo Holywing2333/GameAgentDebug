@@ -4,6 +4,7 @@ from dataclasses import asdict, dataclass
 import re
 
 from . import behavior, evidence
+from .replay import MAX_STEP_FRAMES
 
 
 GUIDANCE = (
@@ -17,6 +18,16 @@ GUIDANCE = (
     'Distinguish observing an intermediate event from seeing the expected end state. '
     'Never infer success from a search goal.')
 
+STAGES = (
+    ' For a history-dependent symptom describe up to six ordered changes in ONE fresh session, '
+    'including the transition after the last prerequisite. Repeated events need an intervening change. '
+    'Cite concrete rules or planning_only lines (not usable for checks), never a heading. '
+    'Use discriminating values, not ranges containing the initial value. '
+    'Optionally add via (one exact player control ID, or a list of up to eight steps of the form '
+    '{"input":["ID"],"frames":12} or {"wait":30}) to a goal. It proposes how to reach that goal. '
+    'The controller will test the result before continuing. Use only publicly documented controls. '
+    'Do not supply methods, success flags or an independent launch for a later milestone.')
+
 
 @dataclass(frozen=True)
 class Goal:
@@ -24,6 +35,7 @@ class Goal:
     signal: str
     expect: object
     origin: str
+    via: object = None
 
     def matches(self, state):
         return self.signal in state and evidence.replay_match(state[self.signal], self.expect) is True
@@ -35,7 +47,7 @@ def _address(name):
     node, _, prop = name.rpartition(":")
     if name == "@scene":
         return name
-    if not re.fullmatch(r"[A-Za-z_]\w*(?:\.[xyzw])?", prop):
+    if not re.fullmatch(r"[A-Za-z_]\w*(?:\.[xyzw]|/[A-Za-z_]\w*)?", prop):
         return None
     if node and node != "." and any(s in ("", "..", ".") or "\\" in s or ":" in s for s in node.split("/")):
         return None
@@ -49,21 +61,42 @@ def proposed(contract, proposals):
             continue
         line, value = item.get("line"), item.get("expect")
         key = _address(item.get("observe"))
-        if not key or not contract.line(line).strip() or line in contract.controls:
+        if not key or not contract.planning_line(line):
             continue
         if value is None or not (evidence._scalar(value) or evidence._interval(value)):
             continue
-        goal = Goal(line, key, value, "role")
-        if goal not in goals:
+        goal = Goal(line, key, value, "role", item.get("via"))
+        if (not goals or goals[-1].signal != key
+                or evidence._signature(goals[-1].expect) != evidence._signature(value)):
             goals.append(goal)
     return goals
+
+
+def supported(via, keys):
+    if isinstance(via, str):
+        return via in keys
+    if not isinstance(via, list) or not 1 <= len(via) <= 8:
+        return False
+    for step in via:
+        if not isinstance(step, dict) or set(step) not in ({"wait"}, {"input", "frames"}):
+            return False
+        frames = step.get("wait", step.get("frames"))
+        if type(frames) is not int or not 1 <= frames <= MAX_STEP_FRAMES:
+            return False
+        if "input" in step:
+            buttons = step["input"]
+            if (not isinstance(buttons, list) or not 1 <= len(buttons) <= 4
+                    or not all(isinstance(k, str) and k in keys for k in buttons)):
+                return False
+    return any("input" in step for step in via)
 
 
 class Observables:
     """Local to a single launch. Discovery supplies names, live samples supply types."""
 
-    def __init__(self, contract, fields, samples):
+    def __init__(self, contract, fields, samples, keys=()):
         self.contract = contract
+        self.keys = keys
         self.fields = set(fields) | {"@scene"}
         self.last = {k: v for k, v in samples.items()
                      if k in self.fields and v is not None and evidence._scalar(v)}
@@ -71,7 +104,7 @@ class Observables:
     def choices(self):
         words = set().union(*(behavior._words(self.contract.line(i)) for i in self.contract.goals))
         def priority(name):
-            return (not bool(behavior._words(name) & words), name not in self.last, name)
+            return (name not in self.last, not bool(behavior._words(name) & words), name)
         rows = []
         for name in sorted(self.fields, key=priority):
             if _address(name) != name:
@@ -100,11 +133,43 @@ class Observables:
                 reason = "invalid_reference_or_expectation"
             elif name in self.last and evidence.replay_match(self.last[name], item["expect"]) is None:
                 reason = "incompatible_type"
+            elif (isinstance(item["expect"], dict) and name in self.last
+                  and evidence.replay_match(self.last[name], item["expect"]) is True
+                  and not any(g["observe"] == name for g in accepted)):
+                reason = "range_already_satisfied"
+            elif "via" in item and not supported(item["via"], self.keys):
+                reason = "unsupported_player_sequence"
             else:
-                accepted.append(dict(observe=name, line=item["line"], expect=item["expect"]))
+                via = {"via": item["via"]} if "via" in item else {}
+                accepted.append(dict(observe=name, line=item["line"], expect=item["expect"], **via))
                 continue
             declined.append({"index": index, "reason": reason})
+            if any(isinstance(g, dict) and "via" in g for g in items[:6]):
+                # Dropping a prerequisite must not authorize a later input.
+                break
         return accepted, declined
+
+
+def scene_lead(contract, interface):
+    """An explicitly named public destination can guide a probe, never a check."""
+    endings = interface.get("endings", {})
+    if not isinstance(endings, dict) or not endings:
+        return
+    matches = {}
+    # An ordinary project may supply the symptom directly in the task text.
+    rules = contract.planning_rules() or ({"line": i, "text": contract.line(i)} for i in contract.goals)
+    for rule in rules:
+        text = rule["text"]
+        if (not re.search(r"\b(?:must|should|shall|required)\b|应当|应该|必须", text, re.I)
+                or re.search(r"\b(?:not|avoid|without|never)\b|不能|禁止|避免", text, re.I)):
+            continue
+        for name, destination in endings.items():
+            if (isinstance(destination, str) and name and re.search(
+                    r"(?<!\w)" + re.escape(name) + r"(?!\w)", text, re.I)):
+                matches[destination] = rule["line"]
+    if len(matches) == 1:
+        destination, line = next(iter(matches.items()))
+        return dict(line=line, signal="@scene", expect=destination, origin="public_probe_only")
 
 
 def infer(contract, fields):
@@ -155,8 +220,18 @@ class Mission:
     def update(self, actions, states, event, *, replaying=False):
         hits = []
         for index, state in enumerate(states):
-            if len(hits) < len(self.goals) and self.goals[len(hits)].matches(state):
-                hits.append(index)
+            if len(hits) >= len(self.goals):
+                break
+            goal = self.goals[len(hits)]
+            if not goal.matches(state):
+                continue
+            # A persistent value cannot witness a repeated event.
+            earlier = [i for g, i in zip(self.goals, hits) if g.signal == goal.signal
+                       and evidence._signature(g.expect) == evidence._signature(goal.expect)]
+            if earlier and not any(goal.signal in s and evidence.replay_match(s[goal.signal], goal.expect) is False
+                                   for s in states[earlier[-1]+1:index]):
+                continue
+            hits.append(index)
         # A replayed prefix that drifted must not keep its stale progress.
         if not replaying and len(hits) < self.depth and actions[:len(self.prefix)] != self.prefix:
             return

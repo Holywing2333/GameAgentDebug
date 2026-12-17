@@ -22,7 +22,7 @@ def _matches(state, goal):
     return all(k in state and replay_match(state[k], value) is True for k, value in goal.items())
 
 
-def _regress(goal, actions, model, depth):
+def _regress(goal, actions, model, depth, *, scope=None, candidates=()):
     """Walk learned effect -> producer -> requirement links backwards, including alternatives."""
     visited, result = set(), []
 
@@ -30,15 +30,30 @@ def _regress(goal, actions, model, depth):
         for key, value in needs.items():
             target = {key: value}
             marker = _signature(target)
-            if not left or marker in visited:
+            if not left or marker in visited or len(visited) >= 64:
                 continue
             visited.add(marker)
-            producers = set(model.producers(target))
+            measured = set(model.producers(target, scope=scope))
+            # A writer tells us where to experiment, never what the result should be.
+            hints = [r for r in candidates if r["signal"] == key and r["action"] not in measured]
             for action in actions:
-                if action in producers:
-                    requires = model.prerequisites(action)
+                if action in measured:
+                    requires = model.prerequisites(action, scope=scope)
                     visit(requires, left - 1)
-                    result.append(dict(action=action, requires=requires, goal=target))
+                    result.append(dict(action=action, requires=requires, goal=target, basis="measured"))
+            if not measured and scope is not None:
+                for action, value_before, events in model.predecessors(scope, key, value):
+                    if action not in actions:
+                        continue
+                    requires = {**model.prerequisites(action, scope=scope), key: value_before}
+                    visit(requires, left - 1)
+                    result.append(dict(action=action, requires=requires, goal=target,
+                                       basis="delta_hypothesis", observations=events))
+            for item in hints:
+                if item["action"] in actions:
+                    visit(item["requires"], left - 1)
+                    result.append(dict(action=item["action"], requires=item["requires"], goal=target,
+                                       basis="writer_hypothesis", source_events=item["source_events"]))
 
     visit(goal, depth)
     return result
@@ -122,11 +137,12 @@ class PathSearch:
         tried = self.tried.get(_key(state), ())
         return [action for action in actions if action not in tried]
 
-    def _frontier(self, path, action, step, goal, subgoals, advice, duration_variants):
+    def _frontier(self, path, action, step, goal, subgoals, advice, duration_variants, proposed):
         """Prefer ready producers, then under-explored states reached by real progress."""
         state = path.state
         relevant = [g for g in subgoals if g["action"] == action and not _matches(state, g["goal"])]
-        ready = any(_matches(state, g["requires"]) for g in relevant)
+        ready = max((2 if g["basis"] != "writer_hypothesis" else 1
+                     for g in relevant if _matches(state, g["requires"])), default=int(action == proposed))
         attained = sum(_matches(state, {k: v}) for k, v in goal.items())
         progress = sum(_matches(state, g["goal"]) for g in subgoals)
         novelty = 1 / (1 + len(self.tried.get(_key(state), ())))
@@ -137,11 +153,11 @@ class PathSearch:
         # Before exploring duration variants, try the inexpensive control
         # in this state. A no-op in a different state may now be enabled.
         variant = action in duration_variants and not advice.get(action)
-        return (not step.get("blocked"), attained, ready, progress, not path.forecast,
+        return (not step.get("blocked"), attained, not path.forecast, ready, progress,
                 not variant, novelty + advice.get(action, 0), gain, -path.cost)
 
     def choose(self, start, goal, actions, model, advice, *, max_depth=6, duration_variants=(),
-               contextual_controls=None):
+               contextual_controls=None, inverse=True, candidates=(), proposed=None):
         """Search real edges first, then supported forecasts. An unknown ends a probe.
 
         Keep a cost/depth frontier per state: a slightly more expensive short
@@ -149,7 +165,8 @@ class PathSearch:
         """
         actions = list(dict.fromkeys(actions))
         depth = max_depth if self.planner else min(1, max_depth)
-        subgoals = _regress(goal, actions, model, depth) if model and self.planner else []
+        subgoals = (_regress(goal, actions, model, depth, scope=start, candidates=candidates)
+                    if model and self.planner and inverse else [])
         serial = count()
         queue = [(False, 0.0, next(serial), _Path(start))]
         reached = defaultdict(list)
@@ -182,8 +199,14 @@ class PathSearch:
                     steps = self._observed(outcomes)
                 else:
                     step = self._forecast(state, action, model)
+                    active = subgoals if state.get("@scene") == start.get("@scene") else ()
+                    writers = [r for r in active if r["action"] == action and r["basis"] == "writer_hypothesis"]
+                    if writers and not any(_matches(state, r["requires"]) for r in writers):
+                        # Never extend an imagined path through an untested source guard.
+                        # Keep the input available for a real contrast.
+                        step = {**step, "state": None, "kind": "probe", "confidence": 0.}
                     if action not in self.tried.get(source, ()):
-                        rank = self._frontier(path, action, step, goal, subgoals, hints, duration_variants)
+                        rank = self._frontier(path, action, step, goal, active, hints, duration_variants, proposed)
                         if rank > best:
                             best, candidate = rank, path.extend(action, step)
                     steps = (step,)

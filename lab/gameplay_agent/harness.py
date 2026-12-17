@@ -17,6 +17,7 @@ from .graph_sources import EXTRACTORS, relative
 from .owner_trial import measure_guards, opportunities
 from .protocol import MAX_READ_BATCH, decode_action, report_body
 from .replay import observation_index
+from .replay_ledger import ReplayLedger
 from .roles import ROLES
 from .trace import Trace, phase
 from .workspace import WriteJournal
@@ -143,6 +144,7 @@ class Harness:
         self.diagnostic_paths = set()
         self.diagnostic_draft = None
         self.baseline_readbacks = {}
+        self.replay_ledger = ReplayLedger()
         self.discovery_only = {}
         self.startup_request = None
         self.startup_origin = None
@@ -304,6 +306,11 @@ class Harness:
                  **provenance)
         if self.graph is not None and ok and not writing and trial_workspace is None:
             self.graph.capture(self.workspace, spec, output, self.observation_id)
+            if self.explorer and self.explorer.features.handoff and name in self.interactions:
+                receipt = self.replay_ledger.record(self.observation_id, self.graph.revision,
+                                                    spec, output, self.interactions[name])
+                if receipt:
+                    self.log("replay_origin", **receipt)
         return ok, output
 
     def _remember_diagnostic_read(self, spec, output):
@@ -607,6 +614,12 @@ class Harness:
                         handoff = {**handoff, "role_evidence": transfer}
                         instruction += " " + role_handoff.guidance(transfer)
                         self.log("role_evidence", stage=name, **role_handoff.provenance(transfer))
+        if self.explorer and self.explorer.features.handoff and self.graph is not None and name in ("repair","review"):
+            if records := self.replay_ledger.brief(self.graph.revision):
+                handoff = {**handoff, "replay_origins": records}
+            instruction += (" Use replay_origin for actual revision and observation IDs. Only baseline means "
+                            "untouched. Method diagnostics bypass gameplay. An input match does not establish "
+                            "a verified outcome. Identify missing pre-edit evidence and the first unmeasured step.")
         system = (f"{identity} {instruction}\nReturn exactly one bare JSON object per turn. "
                   'Use {"tool":"name","args":{}} or {"report":{}}. '
                   f"{edit_help}"
@@ -625,6 +638,11 @@ class Harness:
         if self.explorer and self.explorer.features.autonomy and name in ("diagnose", "progression"):
             system += strategy.GUIDANCE
             report_system += strategy.GUIDANCE
+            if self.explorer.features.continuity and self.contract:
+                system += strategy.STAGES
+                report_system += strategy.STAGES
+                if self.contract.planning:
+                    handoff = {**handoff, "planning_only": self.contract.planning_rules()}
         if name == "interaction_objective" and isinstance(handoff.get("objectives"), dict):
             report_system += " Allowed objective values for this call: " + encode(list(handoff["objectives"]))
             if self.guided_repair:
@@ -777,6 +795,9 @@ class Harness:
             if name in ("diagnose", "reproduce", "progression") and ok:
                 self._remember_diagnostic_read(spec, output)
             feedback = {"ok": ok, "output": output}
+            if ok and adapter and self.observation_id in self.replay_ledger.records:
+                entry = self.replay_ledger.records[self.observation_id]
+                feedback["replay_origin"] = {k: v for k, v in entry.items() if k != "samples"}
             if ok and joint:
                 self.joint_conditions.append(joint)
                 feedback["pre_edit_condition"] = joint
@@ -1571,6 +1592,21 @@ class Harness:
         tool = spec["tool"]
         if stage == "reproduce" and limit - self.native_calls - extra <= self._diagnostic_reserve(tool):
             return True
+        if self.explorer and self.explorer.features.adaptive_budget:
+            surveyed = {r.spec["args"].get("scene") for r in self.baseline_readbacks.values()
+                        if r.spec["tool"] == tool}
+            try:
+                neighbors = adapter.related_scenes(adapter.context(self.workspace), {scene})
+            except (OSError, ValueError):
+                return False
+            if not neighbors:
+                return False
+            # One survey per unseen site. Charge follow-ups only for actual findings.
+            # Preserve a diagnostic comparison, candidate replay and a retry.
+            unsurveyed = min(2, len(set(neighbors) - surveyed))
+            reserve = unsurveyed + 3 + self.verification_reserve()
+            self.scene_reservations[tool] = reserve
+            return limit - self.native_calls - extra <= reserve
         if tool not in self.scene_reservations:
             try:
                 context = adapter.context(self.workspace)

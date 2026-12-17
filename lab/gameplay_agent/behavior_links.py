@@ -271,7 +271,20 @@ class BehaviorLinks:
                         focused.append(source)
         return focused
 
-    def advice(self, state: dict, goal: dict, actions: list[str]) -> dict[str, float]:
+    def candidates(self, fields, actions):
+        """Possible writers with resolvable guards, never asserted effects or desired values."""
+        if not self._active():
+            return []
+        candidates = []
+        for row in self._joined(fields, fields.get("@scene")):
+            if row.get("action") not in actions or not all(g["key"] for g in row["guards"]):
+                continue
+            candidates.append(dict(signal=row["key"], action=row["action"],
+                                   requires={g["key"]: g["requires"] for g in row["guards"]},
+                                   source_events=row["source_events"]))
+        return candidates
+
+    def advice(self, state: dict, goal: dict, actions: list[str], *, follow=True) -> dict[str, float]:
         if not self._active():
             return {}
         goals = _goal(goal)
@@ -283,7 +296,8 @@ class BehaviorLinks:
         rules = list(self._joined({**dict.fromkeys(goals), **state}, scene))
         available = set(actions)
         scores = {}
-        for row in self._focus(rules, pending):
+        direct = [r for r in rules if not pending or r["key"] in pending]
+        for row in self._focus(rules, pending) if follow else direct:
             if "action" not in row:
                 continue
             # A held press uses the same control but has its own measured effects.

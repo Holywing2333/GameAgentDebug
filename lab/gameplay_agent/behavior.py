@@ -64,6 +64,7 @@ class Contract:
     lines: tuple
     controls: tuple
     goals: tuple
+    planning: tuple = ()
 
     @classmethod
     def extract(cls, text, document="task"):
@@ -88,7 +89,16 @@ class Contract:
         if getattr(task, "benchmark", "") == "swe-game":
             path = task.workspace / "GAMEPLAY_REQUIREMENTS.md"
             if path.is_file() and path.resolve().is_relative_to(task.workspace.resolve()):
-                return cls.extract(path.read_text(encoding="utf-8-sig"), path.name)
+                rules = cls.extract(path.read_text(encoding="utf-8-sig"), path.name)
+                issue = path.with_name("BUG_REPORT.md")
+                if issue.is_file() and issue.resolve().is_relative_to(task.workspace.resolve()):
+                    # Extra IDs are usable only by the planner. line() and the check binder
+                    # continue to resolve the original public requirements unchanged.
+                    lines = issue.read_text(encoding="utf-8-sig")[:12000].splitlines()
+                    planning = tuple(line.strip() for line in lines if line.strip()
+                                     and not line.lstrip().startswith("#"))[:12]
+                    return cls(rules.document, rules.lines, rules.controls, rules.goals, planning)
+                return rules
         return cls.extract(getattr(task, "prompt", ""))
 
     def brief(self):
@@ -101,6 +111,17 @@ class Contract:
     def line(self, n):
         return self.lines[n-1] if type(n) is int and 1 <= n <= len(self.lines) else ""
 
+    def planning_rules(self):
+        return [{"line": i, "text": line[:360]} for i, line in enumerate(self.planning, len(self.lines)+1)]
+
+    def planning_line(self, n):
+        if type(n) is int and len(self.lines) < n <= len(self.lines) + len(self.planning):
+            return self.planning[n-len(self.lines)-1]
+        line = self.line(n).strip()
+        if n in self.controls or line.startswith("#") or not re.search(r"\w", line):
+            return ""
+        return line
+
     def documented_actions(self, offered):
         """Exact declared identifiers in public control order, with or without Markdown."""
         names = sorted({key for key in offered if isinstance(key, str) and key}, key=len, reverse=True)
@@ -110,6 +131,32 @@ class Contract:
         # as move_left or move-left does not document an action called move.
         key = re.compile(r"(?<![\w-])(?<!\w\.)(?:" + "|".join(map(re.escape, names)) + r")(?![\w-]|\.\w)")
         return list(dict.fromkeys(m[0] for i in self.controls for m in key.finditer(self.line(i))))
+
+    def player_actions(self, offered):
+        """Expand public shorthand only against the intersection of live and declared keys."""
+        names = set(offered)
+        found, variants = {}, {}
+        identifier = r"[\w-]+(?:\.[\w-]+)*"
+        for i in self.controls:
+            for item in re.findall(rf"{identifier}(?:/{identifier})*", self.line(i)):
+                first, *rest = item.split("/")
+                if first not in names:
+                    continue
+                found[first] = None
+                prefix = first[:max(first.rfind("_"), first.rfind("-"))+1]
+                for suffix in rest:
+                    matches = names.intersection({suffix, prefix + suffix})
+                    if len(matches) == 1:
+                        variants[matches.pop()] = None
+        # Cover distinct controls before spending the first probe on every
+        # direction of a single family.
+        found.update(variants)
+        # Technical sections can list exact player action IDs outside the controls table.
+        for line in self.lines:
+            for key in re.findall(r"`([\w.-]+)`", line):
+                if key in names:
+                    found[key] = None
+        return list(found)
 
     def coverage(self, readbacks):
         """Expose omissions without equating an accepted press with a mechanic working."""

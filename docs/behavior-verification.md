@@ -16,7 +16,7 @@ python -B gameagentdebug.py --source ./game --task-prompt ./bug.md \
   --max-calls 36 --max-native-calls 12 --output-token-budget 16384 --timeout 1200
 ~~~
 
-本版没有新的官方实验结果。先前的[四组对照](four-arm-study.md)仍属于冻结的旧版本。
+[开发复测](four-arm-study.md)单独记录外部评测与内部证据。即使候选通过外部评测，代理的内部结论仍可能为局部确认或未解决。
 
 ## 从公开要求到一次可复查的判断
 

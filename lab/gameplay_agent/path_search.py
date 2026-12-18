@@ -56,6 +56,7 @@ def _regress(goal, actions, model, depth, *, scope=None, candidates=()):
                     result.append(dict(action=item["action"], requires=item["requires"], goal=target,
                                        basis=item.get("basis", "writer_hypothesis"),
                                        **({"line": item["line"]} if "line" in item else {}),
+                                       **({"control_line": item["control_line"]} if "control_line" in item else {}),
                                        source_events=item["source_events"]))
 
     visit(goal, depth)
@@ -168,7 +169,8 @@ class PathSearch:
         """
         actions = list(dict.fromkeys(actions))
         depth = max_depth if self.planner else min(1, max_depth)
-        subgoals = (_regress(goal, actions, model, depth, scope=start, candidates=candidates)
+        # A one-step calibration can still depend on a multi-stage goal.
+        subgoals = (_regress(goal, actions, model, 6, scope=start, candidates=candidates)
                     if goal and model and self.planner and inverse else [])
         serial = count()
         queue = [(False, 0.0, next(serial), _Path(start))]

@@ -105,6 +105,8 @@ def metrics(run, receipt):
                 scene_selections=len(scopes),
                 inverse_subgoals=sum(len(e.get("subgoals", ())) for e in issued),
                 inverse_matches=counts.get("autonomous", {}).get("inverse_matches", 0),
+                inverse_choices=counts.get("autonomous", {}).get("inverse_choices", 0),
+                control_contrasts=counts.get("autonomous", {}).get("control_contrasts", 0),
                 stage_witnesses=counts.get("autonomous", {}).get("stage_witnesses", 0),
                 forecast_misses=counts.get("autonomous", {}).get("forecast_misses", 0),
                 method_diagnostics=sum(e.get("kind") == "replay_origin" and e.get("mode") == "method_diagnostic"

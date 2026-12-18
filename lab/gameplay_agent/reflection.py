@@ -19,7 +19,8 @@ class Route:
 
 
 def _trusted(authority, index):
-    return authority is None or authority[index] in ("hard", "behavior")
+    """An exact structural check can protect a passing connection during editing."""
+    return authority is None or authority[index] in ("hard", "behavior", "structure")
 
 
 def _diagnostic_conflicts(previous, current, authority):
@@ -51,7 +52,7 @@ def _outcome(before, after, authority, guards, *, regression, local_effect):
     if regression:
         return "regression"
     restored = evidence.restored_targets(before, after)
-    if (any(_trusted(authority, i) for i in restored)
+    if (any(authority is None or authority[i] in ("hard", "behavior") for i in restored)
             and all(row["matched"] is True for i, row in enumerate(after) if _trusted(authority, i))
             and all(row["matched"] is True for row in guards)):
         return "verified"

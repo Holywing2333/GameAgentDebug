@@ -1,4 +1,4 @@
-# 0.12.4 自主行为学习、规划与消融
+# 0.13.0 自主行为学习、规划与消融
 
 在项目或评测入口启用 `--guided-repair --reflection-policy interaction-review`，同时配置有原生交互能力的适配器。命令行缺省策略仍是 `evidence`。内置 Godot 适配器支持本页的路线语法。UE 的图编辑和只读检查仍可用，本版未为 UE 增加同等的玩家路线执行器。没有合适的适配器时，运行回执中的启用列表为空。
 
@@ -29,7 +29,7 @@
 - 历史对话保留近期工具结果，合并活动版本中同一文件的重复行，精简较旧的目录清单。行为关联中保留实际读到的赋值表达式。角色可看到与观测类型不兼容的目标。
 - 原生回放保留脚本错误及位置。若同一输入在原工程上可执行、编辑后出现明确的项目脚本编译错误，支持回退的修复流程可撤销该候选，余量允许时重新修复。[错误回退测试](../lab/test_gameplay_candidate_errors.py)覆盖与运行超时、一般错误和缺测的区别。
 
-[本地位移与交互测试](../lab/test_gameplay_control_feedback.py)使用合成装置，检验移动、操作切换和按实测结果延长输入。相关机制分别受 `skills`、`controller`、`planner` 和 `memory` 等开关约束。
+[本地位移与交互测试](../lab/test_gameplay_control_feedback.py)使用合成装置，检验移动、操作切换和按实测结果延长输入。控制反馈依赖 `skills`、`controller` 和 `planner`。关闭 `memory` 仍保留同次运行的连续操作。
 
 ## 没有预设路线时如何行动
 
@@ -109,7 +109,7 @@
 
 | 名称 | 关闭后的行为 |
 |---|---|
-| `memory` | 不保留实测状态图或复用已达前缀。依赖前缀的连续控制也会停用。仍可记录已尝试动作，独立学习条件与预测。 |
+| `memory` | 关闭实测转移图与显式路线的图搜索。自主控制仍可按当前任务的已测前缀重新执行，仍可学习局部条件及预测。 |
 | `planner` | 自主调度限于单步，不逆推依赖或使用已达前缀。显式路线由复现角色给出线性目标序列。 |
 | `controller` | 单次执行所选前缀和首选后续操作，不在规划的里程碑截停或自动换方案。原有步骤内的 when、until 仍有效。 |
 | `prediction` | 不学习原有条件频率或按偏差排序。关闭自主模块的后继预测和多步推演，条件对照可独立启用。 |
@@ -135,21 +135,24 @@
 | `sequences` | 不在首个操作的效果得到确认后续接由公开按键说明推导的操作。显式 `via` 不变。 |
 | `duration` | 不从两种实测时长估算分段长按。显式输入仍可执行。 |
 | `paired_replay` | 不优先交接自主阶段见证，也不为首次无绑定目标的候选另留一次复测。冻结检查的预算不变。 |
-| `all` | 关闭以上二十六项。仍运行当前代码，历史版本的精确复现应使用原提交。 |
+| `public_goals` | 停用依据操作说明、触发条件和现场字段提出的局部实验。保留角色显式目标及原有终局推导。 |
+| `prefix_replay` | 停用自主任务的跨次实测前缀复用。同一次启动仍可执行多个经核验的阶段。 |
+| `early_probe` | 停用首次诊断前的自主输入，保留目标选项和后续复现。 |
+| `all` | 关闭以上二十九项。仍运行当前代码，历史版本的精确复现应使用原提交。 |
 
 `--no-evidence-graph` 另外关闭共享证据索引并联动关闭 `memory` 和 `grounding`。关闭自主调度后，依赖该调度的组件也就没有触发机会。单独比较角色组织时，保持同样的开关、工具及总预算，另用 `--single`。
 
 ### 分开检查记忆和连续控制
 
-在 0.12.4 中，控制器需要同时启用状态记忆和规划才能将角色指定的操作序列接入搜索。[选择开关](../lab/gameplay_agent/exploration.py)后，检查[自主决策](../lab/gameplay_agent/autonomy.py)中的前缀、控制和阶段操作。下表比较相同初始状态下的首个编译输入。两个装置的名称和指定时长均不同。检查只生成计划，不请求模型或启动引擎。
+0.13.0 将同次连续操作与实测转移图拆开。[选择开关](../lab/gameplay_agent/exploration.py)后，检查[自主决策](../lab/gameplay_agent/autonomy.py)中的前缀、控制和阶段操作。下表比较相同初始状态下的首个编译输入。两个装置的名称和指定时长均不同。检查只生成计划，不请求模型或启动引擎。
 
 | 条件 | 指定 465 帧 | 指定 1,920 帧 |
 | --- | --- | --- |
 | 完整或只关闭源码关联 | 465 | 1,920 |
-| 只关闭状态记忆 | 10 | 10 |
+| 只关闭状态记忆 | 465 | 1,920 |
 | 只关闭连续控制 | 10 | 10 |
-| C 组配置 | 10 | 10 |
-| 在 C 组配置上只恢复状态记忆 | 465 | 1,920 |
+| 0.13.0 无图配置 | 465 | 1,920 |
+| 在无图配置上再关闭前缀重放 | 465 | 1,920 |
 
 可在仓库根目录运行下列本地 Python 代码。该例检验候选操作是否进入首个计划，不评价操作执行后的结果。
 
@@ -176,14 +179,18 @@ def first_press(flags, names, frames):
 full = exploration.Features.select()
 off = exploration.Features.select(evidence_graph=False)
 variants = [full, replace(full, grounding=False), replace(full, memory=False),
-            replace(full, continuity=False), off, replace(off, memory=True)]
+            replace(full, continuity=False), off, replace(off, prefix_replay=False)]
 for names, frames in [(["paint", "blend", "mix"], 465), (["add", "store", "deliver"], 1920)]:
-    assert [first_press(v, names, frames) for v in variants] == [frames, frames, 10, 10, 10, frames]
+    assert [first_press(v, names, frames) for v in variants] == [frames, frames, frames, 10, frames, frames]
 ~~~
+
+### 如何判断逆推是否影响决策
+
+`goal_binding.accepted` 记录角色提案，`effective` 另列实际任务和来源。核对 `autonomous_plan` 的候选和 `autonomous_observation` 的实测结果。摘要的 `inverse_choices` 统计实际派发的逆推候选，`inverse_matches` 要求满足前提且目标由不满足转为满足。`control_contrasts` 单列已知按键无效后的替代输入。仅凭候选出现无法证明决策改变。对同一启动记录、目标和预算单独关闭 `inverse`，比较实际按键、次序、帧数与读数。
 
 ### 生成和核对配置
 
-[离线对照工具](../lab/exploration_ablation.py)不调用模型、原生引擎或裁判。直接运行可打印二十八种配置的参数，含完整组、二十六个单项关闭组和全关组。传入同一任务同一轮的运行目录可核对支持自主调度的适配器、输入、代码摘要、模型、工具和预算，报告缺失组。支持成组的 `--dry-run` 回执。正式运行和预检分开输入。
+[离线对照工具](../lab/exploration_ablation.py)不调用模型、原生引擎或裁判。直接运行可打印三十一种配置的参数，含完整组、二十九个单项关闭组和全关组。传入同一任务同一轮的运行目录可核对支持自主调度的适配器、输入、代码摘要、模型、工具和预算，报告缺失组。支持成组的 `--dry-run` 回执。正式运行和预检分开输入。
 
 ~~~sh
 python -B lab/exploration_ablation.py

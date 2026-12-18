@@ -4,7 +4,7 @@ from collections import Counter
 from dataclasses import asdict, dataclass, fields, replace
 import json
 
-from . import behavior, semantic_review, skills, strategy
+from . import behavior, public_intent, semantic_review, skills, strategy
 from .autonomy import AutonomousPlay
 from .replay import normalize_steps
 from .route_control import Controller
@@ -40,6 +40,9 @@ class Features:
     actionability: bool = True
     relative_goals: bool = True
     contrast_budget: bool = True
+    public_goals: bool = True
+    prefix_replay: bool = True
+    early_probe: bool = True
 
     @classmethod
     def select(cls, disabled=(), *, evidence_graph=True):
@@ -57,7 +60,8 @@ class Features:
                          scene_scope=False, goal_binding=False, affordances=False, inverse=False,
                          continuity=False, adaptive_budget=False, goal_recovery=False, milestones=False,
                          history=False, duration=False, paired_replay=False, sequences=False, actionability=False,
-                         relative_goals=False, contrast_budget=False)
+                         relative_goals=False, contrast_budget=False, public_goals=False, prefix_replay=False,
+                         early_probe=False)
         if any(a.route_control for a in adapters.values()):
             return manual
         return replace(manual, planner=False, controller=False)
@@ -125,23 +129,33 @@ class Exploration:
     def _catalog(self, book, context):
         settings = book.parameters if self.features.actionability else None
         return strategy.Observables(self.contract, book.catalog, book.observed, book.keys,
-                                    context.get("scenes", ()), settings)
+                                    context.get("scenes", ()), settings, tap_frames=book.tap_frames)
 
     def goal_catalog(self, adapters, contexts, readbacks):
         if self.features.autonomy and self.features.goal_binding:
             for scope, _, context, book in self.launches(adapters, contexts, readbacks):
                 scenes = context.get("scenes", ())
                 choices = self._catalog(book, context)
+                suggested = public_intent.experiments(self.contract, book) if self.features.public_goals else []
+                options = [dict(choice=i, goal=x.spec(), control_line=x.control_line, control=x.action,
+                                **({"hold_frames": x.hold_frames} if x.hold_frames else {}))
+                           for i, x in enumerate(suggested[:6], 1)]
+                indexes = dict.fromkeys([x.goal.line for x in suggested]
+                                        + [r["line"] for r in self.contract.planning_rules()]
+                                        + list(self.contract.goals))
+                rules = [{"line": i, "text": text[:170]} for i in indexes
+                         if (text := self.contract.planning_line(i))]
                 if self.features.goal_recovery:
-                    self.draft = strategy.GoalDraft(scope, choices)
+                    self.draft = strategy.GoalDraft(scope, choices, options)
                 return {"goal_scope": list(scope), "goal_choices": choices.choices(),
+                        "goal_rules": rules[:20], "goal_options": options if self.features.goal_recovery else [],
                         "scene_choices": scenes,
                         "catalog_observations": [r.event for r in readbacks.values()
                                                  if hasattr(r, "event") and skills.scope(r) == scope],
                         "player_controls": book.keys}
         return {}
 
-    def play(self, adapters, handoff, graph, readbacks, execute, room):
+    def play(self, adapters, handoff, graph, readbacks, execute, room, *, preview=False):
         if self.sealed or not self.features.autonomy:
             return
         diagnosis = handoff.get("diagnosis", {})
@@ -157,16 +171,23 @@ class Exploration:
                     goals = None
                 updated, refused = catalog.bind(updated)
                 goals, rejected = catalog.bind(goals)
-                self.log("goal_binding", scope=scope, accepted=updated or goals, declined=refused + rejected)
             goals = updated or goals
             if scope not in self.players:
                 self.players[scope] = AutonomousPlay(self.features, self.contract, graph, book, goals, self.log)
             self.player = self.players[scope]
             self.player.book.include(book)
-            if updated and (revision := strategy.proposed(self.contract, goals)) and revision != self.player.mission.goals:
+            mission = self.player.mission
+            revision = strategy.proposed(self.contract, goals)
+            # An early public hypothesis may be replaced by the first role
+            # report. Selecting the same experiment preserves its measurement.
+            provisional = mission.goals and mission.goals[0].origin != "role"
+            if (updated or provisional) and revision and not mission.same_steps(revision):
                 self.player.retarget(goals)
+            if self.features.goal_binding:
+                self.log("goal_binding", scope=scope, accepted=goals, declined=refused + rejected,
+                         effective=self.player.mission.brief(), preview=preview)
             limit = 5 if self.features.adaptive_budget and self.player.mission.goals else 3
-            self.play_summary = self.player.run(adapter, context, readbacks, execute, room, limit=limit)
+            self.play_summary = self.player.run(adapter, context, readbacks, execute, room, limit=1 if preview else limit)
             return self.play_summary
 
     def seal_play(self, readbacks):

@@ -887,10 +887,25 @@ class Harness:
             report_turns = 0  # A tight repair budget still allows one persistent action.
         warned_checks = set()
         sampled_structure = False
+        if (name == "diagnose" and draft and draft.options and not self.developer_checks
+                and not self.explorer.player and self.explorer.features.early_probe
+                and self.explorer.features.adaptive_budget):
+            # Use one slot before optional diagnostic reads. The normal
+            # verification and comparison reserves still apply.
+            tool = draft.scope[0]
+            inputs = {tool: self.interactions[tool].context(self.workspace)}
+            play = self.explorer.play(self.interactions, {"input_context": inputs}, self.graph,
+                                      self.baseline_readbacks, result, route_room, preview=True)
+            if play and play["attempts"]:
+                prefix[1] = {"role": "user", "content": encode({**context, "autonomous_play": play})}
         if name == "reproduce" and self.explorer and allowance >= 2:
             # Keep a fresh baseline attempt as well as the ordinary verification reserve.
             def autonomous_room(spec):
-                return route_room(spec, extra=1)
+                # A grounded first experiment is itself the fresh baseline.
+                player = self.explorer.player
+                first = (self.explorer.features.adaptive_budget and player and not player.plans
+                         and player.mission.target() and not self.developer_checks)
+                return route_room(spec, extra=0 if first else 1)
 
             play = self.explorer.play(self.interactions, handoff, self.graph,
                                       self.baseline_readbacks, result, autonomous_room)
@@ -1349,9 +1364,12 @@ class Harness:
         for i, row in enumerate(rows):
             spec = row["check"]
             tool = self.modules.tools.get(spec["tool"])
-            if spec in self.developer_checks:
+            if tool and tool.structural_predicate and tool.structural_predicate(spec):
+                # Even a complete rewiring can leave the new branch unreachable.
+                grade = {"authority": "structure", "reason": "structural_selector"}
+            elif spec in self.developer_checks:
                 grade = {"authority": "hard", "reason": "developer"}
-            elif spec["tool"] in self.interactions:
+            elif spec["tool"] in self.interactions and self.contract:
                 ok, output = outputs[request_key(spec)]
                 grade = behavior.assess(self.contract, spec, output, tool_ok=ok,
                                         aligned=ok and self.target_measured(spec, output))
@@ -1359,8 +1377,6 @@ class Harness:
                     stream = json.loads(output).get("action_stream_sha256")
                     if stream:
                         grade["action_stream_sha256"] = stream
-            elif tool and tool.structural_predicate and tool.structural_predicate(spec):
-                grade = {"authority": "behavior", "reason": "structural_selector"}
             else:
                 grade = {"authority": "diagnostic", "reason": "unconfirmed_observation"}
             # A diagnostic baseline cannot be promoted by a later patch. A lost
@@ -1369,7 +1385,7 @@ class Harness:
                 if grade["authority"] == "diagnostic":
                     row.update(matched=None, unmeasured_reason=grade["reason"])
             elif row["matched"] is None or (spec["purpose"] == "regression" and row["matched"] is not True):
-                if grade["authority"] == "behavior":
+                if grade["authority"] in ("behavior", "structure"):
                     grade = {**grade, "authority": "diagnostic", "reason": "baseline_not_established"}
             if frozen is not None:
                 grade["authority"] = frozen[i]
@@ -1461,10 +1477,11 @@ class Harness:
         if self.interactions:
             for row in rows:
                 spec = row["check"]
-                if (spec["purpose"] == "target" and row["matched"] is not None
+                if (spec["tool"] in self.interactions and spec["purpose"] == "target" and row["matched"] is not None
                         and not self.target_measured(spec, outputs[request_key(spec)][1])):
                     row.update(matched=None, unmeasured_reason="Target result has no aligned gameplay input.")
-        if self.graded:
+        if self.graded or any((reader := self.modules.tools.get(s["tool"])) and reader.structural_predicate
+                              for s in specs):
             self._grade_checks(rows, outputs)
         if self.graph is not None:
             self.graph.bind_checks(rows, event_ids)
@@ -2275,14 +2292,19 @@ class Harness:
             if ungrounded:
                 plan["unconfirmed_guards"] = ungrounded
                 self.log("baseline_guard_mismatch", check_indices=ungrounded)
-        if self.graded:
+        if self.graded or any("assessment" in r for r in before):
             self.check_authority = tuple(row["assessment"]["authority"] for row in before)
             plan["check_assessment"] = [row["assessment"] for row in before]
             if self.contract:
                 plan["public_contract"] = self.contract.brief()
                 plan["input_coverage"] = self.contract.coverage(self.baseline_readbacks)
             self.log("checks_frozen", assessments=plan["check_assessment"])
-            if self.contract and plan["reproduction"].get("status") != "failing_target_measured":
+            if ("structure" in self.check_authority and not any(
+                    level in ("hard", "behavior") and r["check"]["purpose"] == "target" and r["matched"] is False
+                    for level, r in zip(self.check_authority, before))):
+                plan["verification_gap"] = ("Only structural evidence. Follow the replacement path from a valid "
+                                            "entry and check its destination. Runtime behavior remains unverified.")
+            elif self.contract and plan["reproduction"].get("status") != "failing_target_measured":
                 plan["verification_gap"] = ("No qualified behavioral failure. Check independent prerequisites "
                                             "against public requirements. Local findings cannot verify the "
                                             "end-to-end behavior.")

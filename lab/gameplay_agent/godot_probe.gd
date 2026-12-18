@@ -360,7 +360,7 @@ func _startup_state(nodes: Array[Node]) -> Dictionary:
 			if v is Node and is_instance_valid(v) and current_scene.is_ancestor_of(v):
 				refs[key] = str(current_scene.get_path_to(v))
 			else:
-				var observed: Variant = _numeric_snapshot(v, 2)
+				var observed: Variant = v if v is bool else _numeric_snapshot(v, 2)
 				if observed != null:
 					values[key] = observed
 		if values.is_empty() and refs.is_empty():

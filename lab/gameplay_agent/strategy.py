@@ -8,7 +8,9 @@ from .replay import MAX_STEP_FRAMES
 
 
 GUIDANCE = (
-    ' Include play_goals as a list of objects with line (public outcome line number), '
+    ' During diagnosis, select the earliest measurable prerequisite before the first trial. '
+    'Include play_goals as a list. To select a complete proposed goal copy {"choice":1} with '
+    'its exact goal_options number. Otherwise use line (a goal_rules ID, never a section title), '
     'observe (one exact node:property address), and expect (desired scalar or numeric bounds). '
     'When goal_choices are present, copy an observe string exactly. Put explanations only in summary. '
     'Start with the earliest measurable change required to reach the outcome, then later milestones. '
@@ -27,7 +29,8 @@ STAGES = (
     'including the transition after the last prerequisite. Repeated events need an intervening change. '
     'Cite concrete rules or planning_only lines (not usable for checks), never a heading. '
     'Use discriminating values, not ranges containing the initial value. '
-    'Optionally add via (one exact player control ID, or a list of up to eight steps of the form '
+    'Optionally add via (one exact player control ID, a list of up to eight IDs for successive '
+    'short presses, or a list of up to eight timed steps of the form '
     '{"input":["ID"],"frames":12} or {"wait":30}) to a goal. It proposes how to reach that goal. '
     'The controller will test the result before continuing. Use only publicly documented controls. '
     'Input sequences depend on the previous goal unless independent:true starts a new chain. '
@@ -99,12 +102,13 @@ def supported(via, keys):
 class Observables:
     """Local to a single launch. Discovery supplies names, live samples supply types."""
 
-    def __init__(self, contract, fields, samples, keys=(), scenes=(), parameters=None):
+    def __init__(self, contract, fields, samples, keys=(), scenes=(), parameters=None, *, tap_frames=None):
         self.contract = contract
         self.keys = keys
         self.scenes = scenes
         self.fields = set(fields) | {"@scene"}
         self.parameters = parameters or {}
+        self.tap_frames = tap_frames
         self.last = {k: v for k, v in {**self.parameters, **samples}.items()
                      if k in self.fields and v is not None and evidence._scalar(v)}
 
@@ -122,6 +126,8 @@ class Observables:
             if name in self.last:
                 value = self.last[name]
                 row["type"] = "number" if evidence._number(value) else "bool" if type(value) is bool else "string"
+                if name not in self.parameters and (not isinstance(value, str) or len(value) <= 96):
+                    row["reading"] = value
             rows.append(row)
             if len(rows) == 16:
                 break
@@ -158,7 +164,11 @@ class Observables:
                     errors.append("incompatible_type")
                 elif match and isinstance(value, dict) and not any(g["observe"] == name for g in accepted):
                     errors.append("range_already_satisfied")
-            if "via" in item and not supported(item["via"], self.keys):
+            control = item.get("via")
+            if (self.tap_frames and isinstance(control, list) and 1 <= len(control) <= 8
+                    and all(isinstance(k, str) and k in self.keys for k in control)):
+                control = [{"input": [k], "frames": self.tap_frames} for k in control]
+            if "via" in item and not supported(control, self.keys):
                 errors.append("unsupported_player_sequence")
             if name in self.parameters and "via" not in item:
                 errors.append("setup_without_input")
@@ -168,7 +178,7 @@ class Observables:
                 declined.append(dict(index=index, reason=errors[0], errors=errors))
                 blocked = ordered
             else:
-                via = {"via": item["via"]} if "via" in item else {}
+                via = {"via": control} if "via" in item else {}
                 accepted.append(dict(observe=name, line=item["line"], expect=value, **via))
                 if ordered and item.get("independent") is True and len(accepted) > 1:
                     accepted[-1]["independent"] = True
@@ -178,12 +188,17 @@ class Observables:
 class GoalDraft:
     """Keep validated planning proposals separate from a rejected check packet."""
 
-    def __init__(self, scope, catalog):
+    def __init__(self, scope, catalog, options=()):
         self.scope, self.catalog = scope, catalog
+        self.options = {item["choice"]: item["goal"] for item in options}
         self.goals = []
 
     def review(self, report):
         items = report.get("play_goals", [])
+        if isinstance(items, list):
+            items = [self.options.get(item["choice"], item)
+                     if isinstance(item, dict) and set(item) == {"choice"} and type(item["choice"]) is int
+                     else item for item in items[:6]]
         accepted, declined = self.catalog.bind(items)
         if accepted or report.get("clear_play_goals") is True:
             self.goals = accepted
@@ -270,6 +285,12 @@ class Mission:
             goal = self.goals[self.depth]
             return {goal.signal: goal.expect}
         return {}
+
+    def same_steps(self, goals):
+        """A role may select an already measured option under a different citation."""
+        return len(goals) == len(self.goals) and all(
+            a.signal == b.signal and evidence._signature(a.expect) == evidence._signature(b.expect)
+            and a.via == b.via for a, b in zip(self.goals, goals))
 
     def update(self, actions, states, event, *, replaying=False, initial=None):
         hits = []

@@ -86,6 +86,15 @@ def _destination(contract, landmarks, actor, start):
     return min(targets, default=None)
 
 
+def calibration_keys(contract, controls, landmarks):
+    """A directional motion sample needs a single dispatch to identify its axis."""
+    axes = {key for group in _directions(controls) for key in group}
+    if axes and any(_point(m.get("world_position")) and any(_mentions(contract, m["node"]))
+                    for m in landmarks):
+        return axes
+    return set()
+
+
 def propose(contract, context, readbacks):
     """Never mix different projects, scene launches or assisted setup into this plan."""
     controls = contract.documented_actions(context.get("declared_input_actions", []))

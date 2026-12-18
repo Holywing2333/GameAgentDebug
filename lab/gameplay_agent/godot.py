@@ -990,6 +990,14 @@ class GodotReplay:
                     result["discovery_only"] = True
                 actors = result.pop("_startup_state", None)
                 if actors and args.get("sample_bodies"):
+                    # Expose only the scalar fields already advertised by the launch survey.
+                    # These initial values are planning hints, never numbered replay samples.
+                    if not result.get("input_events") and not any("call" in s for s in args["steps"]):
+                        result["launch_readings"] = {
+                            node + ":" + key: value
+                            for node, keys in result.get("scene_properties", {}).items()
+                            for key, value in actors.get(node, {}).get("values", {}).items()
+                            if key in keys and type(value) in (bool, int, float)}
                     readers, spatial = [], []
                     comparisons = godot_comparisons(workspace, project, actors, readers=readers, spatial=spatial)
                     if comparisons:
@@ -1002,7 +1010,7 @@ class GodotReplay:
                     return json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
                 encoded = encode()
-                for key in ("scene_properties", "spatial_readers", "paired_readers", "startup_comparisons",
+                for key in ("launch_readings", "scene_properties", "spatial_readers", "paired_readers", "startup_comparisons",
                             "setup_signatures", "scene_landmarks", "survey_targets", "scene_methods", "body_motion",
                             "after_steering"):
                     if len(encoded.encode("utf-8")) <= MAX_RESULT_BYTES:

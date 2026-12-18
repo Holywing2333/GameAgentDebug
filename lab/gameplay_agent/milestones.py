@@ -123,22 +123,37 @@ def sequences(contract, keys, bindings):
                 yield dict(line=line, actions=controls)
 
 
-def chain(target, links):
-    """Follow an unambiguous, acyclic sequence of local writers back to an input."""
-    path, seen = [], set()
-    while len(target) == 1 and len(path) < 6:
-        key, expected = next(iter(target.items()))
-        writers = [r for r in links if r["signal"] == key and r.get("destination", expected) == expected]
-        if len(writers) != 1 or key in seen:
-            return []
-        seen.add(key)
-        writer, = writers
-        if writer["action"] is not None:
-            path.append(dict(action=writer["action"], goal=target, source_events=writer["source_events"]))
-        target = writer["requires"]
-        if not target:
-            return path[::-1]
-    return []
+def chain(target, links, state=None):
+    """Order the unique writers of a conjunction, sharing common prerequisites."""
+    state = state or {}
+    path, visiting, planned = [], set(), {}
+
+    def prepare(needs):
+        # A bounded prerequisite may need two launch-aligned duration
+        # samples. Schedule it before independent switches, in either order
+        # of the source conjunction.
+        for key, value in sorted(needs.items(), key=lambda kv: not isinstance(kv[1], dict)):
+            if key in planned:
+                if planned[key] != evidence._signature(value):
+                    return False
+                continue
+            if key in state and evidence.replay_match(state[key], value) is True:
+                continue
+            writers = [r for r in links if r["signal"] == key and r.get("destination", value) == value]
+            if len(writers) != 1 or key in visiting or len(planned) + len(visiting) >= 6:
+                return False
+            writer, = writers
+            visiting.add(key)
+            if not prepare(writer["requires"]):
+                return False
+            visiting.remove(key)
+            planned[key] = evidence._signature(value)
+            if writer["action"] is not None:
+                path.append(dict(action=writer["action"], goal={key: value}, requires=writer["requires"],
+                                 source_events=writer["source_events"]))
+        return True
+
+    return path if prepare(target) else []
 
 
 def pace(legs, history, options, max_frames):
@@ -169,7 +184,7 @@ def pace(legs, history, options, max_frames):
             return
         samples[attempt["observation_id"]] = (a, (b-a)/frames, frames)
     if not samples:
-        return
+        return dict(calibrate=action, observations=[])
     direction, target = next(iter(bound.items()))
     origin, rate, _ = next(iter(samples.values()))
     if ((direction == "min") != (rate > 0) or evidence.replay_match(origin, bound) is not False
@@ -206,20 +221,20 @@ class Proposal:
     def calibration(self):
         return (self.timing or {}).get("calibrate")
 
-    def route(self, selected, history, target):
+    def route(self, history, target):
         if any(p.get("reason") == "milestone_route" and p["target"] == target for p in history):
             return
         if self.timing:
             return self.timing.get("stages")
         # For a single Boolean prerequisite keep the ordinary one-step
         # feedback loop. Bundle longer chains only when each gate is testable.
-        if (len(self.legs) >= 3 and selected == self.legs[0]["action"]
+        if (len(self.legs) >= 3
                 and all(type(next(iter(g["goal"].values()))) is bool for g in self.legs[:-1])):
             return self.legs
 
 
 def propose(target, state, candidates, probes, model, plans, options, *, estimate_duration):
-    legs = chain(target, candidates)
+    legs = chain(target, candidates, state)
     if not legs and not model.producers(target, scope=state):
         attempted = {a for plan in plans for a in plan.get("executed", ())}
         candidates = [*candidates, *probe_links(target, probes, state, attempted)]

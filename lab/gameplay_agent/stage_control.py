@@ -29,18 +29,36 @@ def options(mission, book):
     return stages
 
 
-def automatic(plan, proposal, sequences, history, target, book):
+def control(leg, book):
+    key = leg["action"]
+    if "frames" not in leg:
+        return key
+    name = f"hold:{leg['frames']}:{key}"
+    book.options[name] = [{"input": [key], "frames": leg["frames"]}]
+    return name
+
+
+def automatic(plan, route, sequences, book, releases):
     """Bind a strategic proposal only after search selects the experiment."""
-    if plan["reason"] != "probe":
+    if plan["reason"] != "probe" or len(plan["actions"]) != 1:
         return {}
-    if route := proposal.route(plan["actions"][0], history, target):
+    if route and plan["actions"][0] == control(route[0], book):
         return inferred(plan, route, book)
-    if len(plan["actions"]) == 1:
-        for probe in plan.get("milestones", ()):
-            if probe["basis"] == "control_probe":
-                for sequence in sequences:
-                    if sequence["actions"][0] == probe["action"]:
-                        return documented(plan, probe, sequence, book)
+    if plan["actions"][0] in releases:
+        # An input releases at the end of its hold. Observe one physics
+        # update later, without assuming which effect release will have.
+        writer = releases[plan["actions"][0]]
+        plan["release_control"] = writer["control"]
+        book.options["wait:release"] = [{"wait": 1}]
+        plan["actions"].append("wait:release")
+        plan["states"].append(None)
+        plan["cost"] += 1 + 1 / book.hz
+        return {0: writer["goal"]}
+    for probe in plan.get("milestones", ()):
+        if probe["basis"] == "control_probe":
+            for sequence in sequences:
+                if sequence["actions"][0] == probe["action"]:
+                    return documented(plan, probe, sequence, book)
     return {}
 
 
@@ -56,15 +74,13 @@ def documented(plan, probe, sequence, book):
 
 def inferred(plan, legs, book):
     """Compile a proposed causal chain as one conditional experiment."""
-    controls, gates = [], {}
-    for i, leg in enumerate(legs):
-        key = leg["action"]
-        if "frames" in leg:
-            name = f"hold:{leg['frames']}:{key}"
-            book.options[name] = [{"input": [key], "frames": leg["frames"]}]
-            key = name
-        controls.append(key)
-        gates[i] = leg["goal"]
+    controls = [control(leg, book) for leg in legs]
+    gates = {i: dict(leg["goal"]) for i, leg in enumerate(legs)}
+    # A later press can undo another prerequisite. Re-read all of the next
+    # writer's guards together immediately before releasing that input.
+    for i, leg in enumerate(legs[1:]):
+        gates[i].update(leg["requires"])
+    plan["entry_gate"] = dict(legs[0]["requires"])
     plan.update(reason="milestone_route", actions=controls, states=[None] * len(controls),
                 predicted=[], provenance=[], composed=False,
                 cost=sum(1 + sum(s["frames"] for s in book.options[k])/book.hz for k in controls),

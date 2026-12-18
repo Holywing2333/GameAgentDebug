@@ -99,7 +99,8 @@ class SkillBook:
         self.focus = []
         self.keys = keys
         self.duration_variants = {"hold:" + k for k in keys} if compound else set()
-        self.options = {key: [{"input": [key], "frames": max(1, round(hz/6))}] for key in keys}
+        self.tap_frames = max(1, round(hz/6))
+        self.options = {key: [{"input": [key], "frames": self.tap_frames}] for key in keys}
         self.navigation = None
         self.interval = None
         self.learned = []
@@ -113,6 +114,8 @@ class SkillBook:
         self.levels = ()
         self.sources = {}
         self.bindings = {}
+        self.motion_tests = {}
+        self.isolated_controls = set()
 
     def refocus(self, row):
         """End-to-end body motion may suggest new sensors, never a per-input effect."""
@@ -358,20 +361,40 @@ def godot_skills(contract, context, rows, *, compound=True):
     fields.extend(reading_key(s) for r in same for s in r.samples.values()
                   if (s["property"].isidentifier() or expanded and "/" in s["property"])
                   and s["property"] != "name" and s.get("scene", scene) == scene)
-    for data in records:
-        actors = [m for m in data.get("scene_landmarks", ()) if m.get("class") == "CharacterBody2D"]
+    motion = {}
+    for row, data in zip(same, records):
+        if not row.calibration:
+            continue
+        actors = [m for m in data.get("scene_landmarks", ()) if m.get("class") in ("CharacterBody2D", "CharacterBody3D")]
         if len(actors) == 1:
-            fields.extend(actors[0]["node"] + ":global_position." + axis for axis in "xy")
+            actor = actors[0]
+            coords = actor.get("world_position", ())
+            if len(coords) in (2, 3):
+                # Compare strictly to the surveyed height. Godot's vertical
+                # axis points down in 2D and up in 3D.
+                field = actor["node"] + ":global_position.y"
+                fields.append(field)
+                test = ({"max": math.nextafter(coords[1], -math.inf)} if len(coords) == 2
+                        else {"min": math.nextafter(coords[1], math.inf)})
+                motion["rise"] = field, test
             break
     book = SkillBook(tool, dict(project=project, scene=scene), keys, hz, fields, compound=compound)
     book.levels = context.get("public_interface", {}).get("levels", ())
     book.sources = context.get("scene_resources", {})
     book.bindings = context.get("key_bindings", {})
     book.expanded = expanded
+    book.motion_tests = motion
+    if compound:
+        landmarks = (m for data in records for m in data.get("scene_landmarks", ()))
+        book.isolated_controls = approach.calibration_keys(contract, keys, landmarks)
     # The survey reports inspector settings separately from live readings.
     # A measured change takes precedence over this initial classification.
     for row, data in zip(same, records):
         if row.calibration:
+            for key, value in data.get("launch_readings", {}).items():
+                if key in book.catalog:
+                    book.launch_samples.setdefault(key, value)
+                    book.observed.setdefault(key, value)
             for group in data.get("survey_targets", {}).values():
                 if isinstance(group, list):
                     for item in group:

@@ -6,7 +6,9 @@
 
 [快速开始](#快速开始) · [使用指南](docs/project-guide.md) · [架构与流程](docs/gameplay-agent-architecture.md) · [知识图谱消融](docs/four-arm-study.md)
 
-**0.12.4** 在 Godot 引导式修复中支持[从终局条件推导中间目标](docs/continuous-play.md)。诊断和流程复核角色共享观测目录，检查重试可保留有效目标。规划器追溯已读分支和实测变化，控制器在同次运行中逐段复测。启用 `--guided-repair --reflection-policy interaction-review`。参阅[组件消融](docs/exploration.md)和[行为核验](docs/behavior-verification.md)。在[六项开发任务的四组对照](docs/four-arm-study.md)中，完整框架通过 27/30 次。外部通过率与自动复现分开统计，三项 Godot 任务的自主探测没有记录到逆推匹配。
+**0.13.0** 将公开玩法条款、输入和启动读数整理成[可选的中间目标](docs/continuous-play.md)。逆推结果参与首次选键。执行多步操作时，控制器在同一进程重读下一步的全部前提。连续控制、实测前缀重放和转移图可[分别消融](docs/exploration.md)。蓝图连线只证明结构，[行为核验](docs/behavior-verification.md)另需对应的结果证据。运行时启用 `--guided-repair --reflection-policy interaction-review`。
+
+新版仅做离线轨迹和本地引擎核验。[六项开发任务的四组正式结果](docs/four-arm-study.md)属于 0.12.4，完整框架当时通过 27/30 次。该成绩不能说明 0.13.0 的修复率。
 
 ## 快速开始
 

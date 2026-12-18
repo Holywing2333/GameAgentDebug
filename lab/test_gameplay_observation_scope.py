@@ -54,7 +54,7 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual(selected, [{"line": 1, "observe": "Pump:count", "expect": {"min": 4}}])
         self.assertEqual([r["index"] for r in refused], [1, 2, 3, 4])
         self.assertFalse(catalog.bind([dict(goals[0], line=3)])[0])
-        self.assertEqual(catalog.choices()[0], {"observe": "Pump:count", "type": "number"})
+        self.assertEqual(catalog.choices()[0], {"observe": "Pump:count", "type": "number", "reading": 0})
         self.assertTrue(all("expect" not in row for row in catalog.choices()))
 
     def test_ambiguous_dot_and_empty_signal_list_do_not_manufacture_goals(self):

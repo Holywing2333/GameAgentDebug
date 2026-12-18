@@ -2,7 +2,7 @@
 from collections import Counter
 import json
 
-from . import evidence, milestones, skills, stage_control, strategy, temporal
+from . import evidence, milestones, public_intent, skills, stage_control, strategy, temporal
 from .behavior_links import BehaviorLinks
 from .dynamics import Dynamics
 from .path_search import PathSearch
@@ -25,6 +25,11 @@ class AutonomousPlay:
         self.mission = strategy.Mission(contract, goals, book.fields)
         if features.milestones and features.goal_binding and not self.mission.goals and book.scene_lead:
             self.mission.goals = milestones.destinations(book.scene_lead, book.launch["scene"], book.levels, contract)
+        self.objectives = (public_intent.experiments(contract, book)
+                           if features.public_goals and features.goal_binding else [])
+        if not self.mission.goals and self.objectives:
+            self.mission.goals = [self.objectives[0].goal]
+            self.log("public_goal_bound", scope=self.scope, mission=self.mission.brief())
         self.counter = None
         if features.relative_goals and features.goal_binding and not self.mission.goals:
             self.counter = milestones.counter_goal(contract, book.catalog)
@@ -65,7 +70,8 @@ class AutonomousPlay:
         previous = self.mission
         self.counter = None
         self.mission = strategy.Mission(self.contract, goals, self.book.fields)
-        if self.flags.history and previous.depth:
+        if (self.flags.history and previous.depth
+                and previous.goals[0].origin not in ("public_activity", "public_motion")):
             prefix = previous.goals[:previous.depth]
             # A revised control or citation does not undo an observed crossing.
             common = 0
@@ -132,7 +138,11 @@ class AutonomousPlay:
         if self.pending_control:
             return self._withhold()
         mission, book = self.mission, self.book
-        use_prefix = self.flags.memory and self.flags.planner
+        use_prefix = self.flags.prefix_replay and self.flags.planner
+        if mission.depth and not use_prefix:
+            # No replay means a fresh attempt must establish every dependency.
+            mission = strategy.Mission(self.contract, [], ())
+            mission.goals = self.mission.goals
         prefix = mission.prefix if use_prefix else []
         history = mission.states if use_prefix else []
         state = history[-1] if history else self.initial
@@ -141,7 +151,8 @@ class AutonomousPlay:
             target = {book.scene_lead["signal"]: book.scene_lead["expect"]}
         actions = book.controls(mission, use_prefix=use_prefix)
         navigation = book.navigation and not any(book.navigation in p.get("executed", ()) for p in self.plans)
-        learn_controls = use_prefix and self.flags.controller and self.flags.skills
+        # Compiling a fresh session requires no stored transitions.
+        learn_controls = self.flags.planner and self.flags.controller and self.flags.skills
         stages = {}
         if self.flags.continuity and self.flags.goal_binding and learn_controls:
             stages = stage_control.options(mission, book)
@@ -149,21 +160,35 @@ class AutonomousPlay:
                     and mission.goals[mission.depth].matches(state)):
                 stages = {}
         next_skill = stages.get(mission.depth)
-        if next_skill and next_skill not in actions:
-            actions.append(next_skill)
-
+        route, releases = None, {}
         proposal = milestones.Proposal([], [])
         inverse = self.flags.inverse and self.flags.planner
         if inverse and target:
             if self.flags.effects:
                 proposal.candidates = self.links.candidates({**dict.fromkeys(book.fields), **state}, actions,
                                                             sources=book.sources.get(state.get("@scene")))
+            if not next_skill and not any(c["signal"] in target for c in proposal.candidates):
+                writers = public_intent.links(self.objectives, target, state, self.plans, self.contract, book)
+                if not prefix and learn_controls and self.flags.duration and self.flags.continuity:
+                    for writer in writers:
+                        if frames := writer.get("hold_frames"):
+                            key = stage_control.control(dict(action=writer["action"], frames=frames), book)
+                            releases[key] = dict(control=writer["action"], goal=target)
+                            writer["action"] = key
+                            actions.append(key)
+                proposal.candidates.extend(writers)
             if self.flags.milestones and not next_skill:
                 estimate = (self.flags.duration and self.flags.continuity and learn_controls
                             and self.flags.prediction and not prefix)
                 proposal = milestones.propose(target, state, proposal.candidates, self.probes, self.model,
                                                self.plans, book.options, estimate_duration=estimate)
                 next_skill = proposal.calibration
+                if not prefix and self.flags.continuity and learn_controls:
+                    route = proposal.route(self.plans, target)
+                    if route:
+                        next_skill = stage_control.control(route[0], book)
+        if next_skill and next_skill not in actions:
+            actions.append(next_skill)
 
         def hints(current):
             # Unread but addressable guards have unknown values, never assumed true.
@@ -182,9 +207,9 @@ class AutonomousPlay:
 
         options = dict(max_depth=max(1, 7-len(prefix)), duration_variants=book.duration_variants,
                        inverse=inverse, proposed=next_skill, candidates=proposal.candidates)
-        if proposal.calibration:
-            # Vary duration alone. Replaying a previously learned prefix would
-            # measure the longer press at a different starting value.
+        if proposal.calibration or route:
+            # Test the proposed sequence from its measured origin. The
+            # controller supplies the guarded suffix after the first choice.
             options["max_depth"] = 1
         if learn_controls:
             options["contextual_controls"] = book.contextual_controls
@@ -204,7 +229,7 @@ class AutonomousPlay:
         if proposal.timing:
             plan["timing"] = proposal.timing
         if not prefix and not gates and self.flags.continuity and learn_controls:
-            gates = stage_control.automatic(plan, proposal, self.sequences, self.plans, target, book)
+            gates = stage_control.automatic(plan, route, self.sequences, book, releases)
             if gates:
                 current = state
         controls = prefix + plan["actions"]
@@ -212,6 +237,7 @@ class AutonomousPlay:
         advice = hints(current)
         if (not gates and self.flags.controller and self.flags.skills and plan["reason"] == "probe"
                 and not advice and not plan["subgoals"] and controls[-1] in book.keys
+                and (book.navigation or controls[-1] not in book.isolated_controls)
                 and not any(s["kind"] == "forecast" for s in plan["predicted"][:-1])
                 and (not states[-1] or states[-1] == current)):
             watch = {k: current[k] for k in ["@scene", *book.fields] if k in current}
@@ -228,10 +254,11 @@ class AutonomousPlay:
                     gates[hit] = {goal.signal: goal.expect}
         if gates:
             plan["stage_gates"] = gates
-        entry = {}
+        entry = plan.get("entry_gate", {})
         if self.flags.history and 0 in gates and len(controls) > 1:
             # An already true switch must not release a dependent input.
-            entry = {k: not v for k, v in gates[0].items() if type(v) is bool}
+            first = plan["milestones"][0]["goal"] if plan["reason"] == "milestone_route" else gates[0]
+            entry.update({k: not v for k, v in first.items() if type(v) is bool})
             entry.update(plan.get("timing", {}).get("origin", {}))
             if entry:
                 plan["entry_gate"] = entry
@@ -242,6 +269,12 @@ class AutonomousPlay:
             book.instrument(trial, self.initial, current, self.links)
         plan.update(actions=controls, states=states, start=state, target=target,
                     confirmed_prefix=len(prefix), advice=advice)
+        if plan["reason"] == "milestone_route":
+            plan["inverse_choices"] = plan["milestones"][:1]
+        elif plan["subgoals"] and plan["reason"] == "probe":
+            plan["inverse_choices"] = [g for g in plan["subgoals"] if g["action"] == controls[len(prefix)]
+                                       and all(k in state and evidence.replay_match(state[k], v) is True
+                                               for k, v in g["requires"].items())]
         if self.remeasure and self.remeasure in controls:
             plan["sensor_probe"] = book.resampled
             self.remeasure = None
@@ -316,7 +349,7 @@ class AutonomousPlay:
                                                    for k in _different(before, after))),
                         depth=self.mission.depth)
             return
-        if self.flags.controller and self.flags.skills and self.flags.memory and self.flags.planner:
+        if self.flags.controller and self.flags.skills and self.flags.planner:
             self.book.feedback(trial, row, measured)
         if not states:
             if not plan["dispatched"]:
@@ -348,7 +381,7 @@ class AutonomousPlay:
         self.mission.update(actions, states, row.event, replaying=bool(plan["confirmed_prefix"]),
                             initial=self.initial if self.flags.history else None)
         self.completed = bool(self.mission.goals and self.mission.depth == len(self.mission.goals))
-        if (self.flags.effects and self.flags.planner and self.flags.memory and self.flags.controller
+        if (self.flags.effects and self.flags.planner and self.flags.controller
                 and not self.completed and not self.contrasts and len(measured) == len(trial.actions) > 1
                 and actions[-1].startswith("sustain:") and data.get("monitors")
                 and measured[-1][0].get("@scene") != states[-1].get("@scene")):
@@ -358,7 +391,7 @@ class AutonomousPlay:
         if self.best is None or rank > self.best[0]:
             self.best = rank, row.event
         plan.update(changed=changed, depth=self.mission.depth)
-        if (not changed and self.flags.affordances and self.flags.controller and self.flags.memory
+        if (not changed and self.flags.affordances and self.flags.controller
                 and not self.mission.depth and actions[0] in self.book.keys
                 and (addresses := self.book.refocus(row))):
             # The new projection is not a known state. Reacquire its initial
@@ -372,12 +405,16 @@ class AutonomousPlay:
                                              for k, v in g["requires"].items())
                 and all(k in after and evidence.replay_match(after[k], v) is True
                         and evidence.replay_match(before.get(k), v) is False for k, v in g["goal"].items())
-                for g in plan["subgoals"])
+                for g in plan["subgoals"] if g["basis"] != "control_contrast")
             for before, action, after in measured[plan["confirmed_prefix"]:])
+        if plan.get("inverse_choices") and len(actions) > plan["confirmed_prefix"]:
+            contrast = all(g.get("basis") == "control_contrast" for g in plan["inverse_choices"])
+            self.stats["control_contrasts" if contrast else "inverse_choices"] += 1
         self.stats["stage_witnesses"] += sum(
             i < len(states) and all(k in states[i] and evidence.replay_match(states[i][k], v) is True
                                     and evidence.replay_match(measured[i][0].get(k), v) is False
-                                    for k, v in gate.items())
+                                    for k, v in (plan["milestones"][i]["goal"] if plan["reason"] == "milestone_route"
+                                                 else gate).items())
             for i, gate in plan.get("stage_gates", {}).items())
         self.log("autonomous_observation", observation_id=row.event, measured=actions, changed=changed,
                  milestone_hits=plan.get("milestone_hits", []), hit_steps=self.mission.hits,
@@ -415,6 +452,7 @@ class AutonomousPlay:
                 break
             self.log("autonomous_plan", actions=trial.actions, target=plan["target"], reason=plan["reason"],
                      provenance=plan["provenance"], subgoals=plan["subgoals"],
+                     inverse_choices=plan.get("inverse_choices", []),
                      milestones=plan.get("milestones", []),
                      predicted=plan["states"], advice=plan["advice"], alternatives=plan.get("alternatives"),
                      stage_gates=plan.get("stage_gates", {}))

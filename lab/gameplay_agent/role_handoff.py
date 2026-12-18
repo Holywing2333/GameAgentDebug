@@ -39,6 +39,8 @@ def graph_assignment(stage):
                 "inside a binary asset. Trace all related branches, including the initial state. "
                 "Follow next_offset until both ends of each relevant connection are visible. "
                 "Hand off observed source and destination pins for each affected edge. "
+                "Check the replacement path as well as the removed link. Connectivity only establishes "
+                "structure. Report runtime behavior as untested without a matching execution. "
                 "Use separate desired edge checks with select /connected and boolean expect for each "
                 "changed branch. Derive the relevant transitions and exclusions from the task, including "
                 "the conditions under which each can occur. A regression must already pass on "

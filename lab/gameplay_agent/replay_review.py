@@ -176,6 +176,8 @@ class InteractionReplay:
     linked_scenes: Callable | None = None
     # Optional prospective cost of investigating related launches, before a write.
     contrast_demand: Callable | None = None
+    # Optional single-process player control. The host owns time and model budgets.
+    episode: Callable | None = None
 
 
 @dataclass(frozen=True)

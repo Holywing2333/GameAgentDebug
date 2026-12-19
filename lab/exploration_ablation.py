@@ -12,7 +12,7 @@ PAIRED_FIELDS = ("version", "agent_files", "plugins", "benchmark", "task", "visi
                  "single", "review", "guided_repair", "reflection_policy", "probe_policy",
                  "graph_excluded_sources", "evidence_graph", "ownership", "disabled_tools", "tools",
                  "developer_checks", "godot_sha256", "godot_image", "component_trial_adapters",
-                 "scene_trials", "scene_contrast_adapters")
+                 "scene_trials", "scene_contrast_adapters", "practice_inputs")
 
 
 def matrix():
@@ -44,6 +44,9 @@ def metrics(run, receipt):
     issued = [e for e in events if e["kind"] == "autonomous_plan"]
     bindings = [e for e in events if e["kind"] == "goal_binding"]
     drafts = [e for e in events if e["kind"] == "goal_review"]
+    episodes = [e for e in events if e["kind"] == "campaign_observed"]
+    if episodes and not {"campaign", "planner", "controller", "strategist", "continuity"} <= enabled:
+        raise ValueError("Unexpected player episode")
     if (drafts and "goal_recovery" not in enabled
             or any(p.get("milestones") for p in plans) and "milestones" not in enabled
             or any(p.get("timing") for p in plans) and "duration" not in enabled
@@ -90,6 +93,13 @@ def metrics(run, receipt):
                 diagnostic_approaches=len(diagnostics),
                 autonomous_attempts=len(plans), autonomous_steps=counts.get("autonomous", {}).get("confirmed_steps", 0),
                 targeted_plans=sum(bool(e.get("target")) for e in issued),
+                campaign_changes=sum(e["changed"] for e in episodes),
+                campaign_goals=len(episodes),
+                campaign_frames=sum(e["result"]["frames"] for e in events if e["kind"] == "campaign_baseline"),
+                campaign_same_inputs=sum(e["same_inputs"] for e in events if e["kind"] == "campaign_pair"),
+                practice_segments=sum(e["segments"] for e in events if e["kind"] == "campaign_practice"),
+                strategy_accepted=sum(e["proposed"] - len(e["declined"]) for e in drafts
+                                      if e.get("stage") == "strategy"),
                 role_goals_proposed=sum(e["proposed"] for e in drafts),
                 role_goals_retained=sum(len(e["retained"]) for e in
                                         {d.get("stage_id"): d for d in drafts}.values()),

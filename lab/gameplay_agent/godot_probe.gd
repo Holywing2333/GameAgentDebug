@@ -821,6 +821,67 @@ func _steer(step: Dictionary, index: int, events: Array) -> Dictionary:
 	return result
 
 
+func _live_snapshot(terrain: bool) -> Dictionary:
+	var nodes := {}
+	var maps := {}
+	for actor in _scene_nodes(SCENE_SCAN_LIMIT):
+		var path := str(current_scene.get_path_to(actor))
+		if terrain and actor is TileMapLayer and actor.tile_set != null:
+			var cells: Array[Vector2i] = actor.get_used_cells()
+			if cells.size() > 0 and cells.size() <= SCENE_SCAN_LIMIT:
+				var points := []
+				for cell in cells:
+					var point: Vector2 = actor.to_global(actor.map_to_local(cell))
+					points.append([point.x, point.y])
+				maps[path] = {"step": actor.tile_set.tile_size.x, "centres": points}
+		var script: Script = actor.get_script()
+		if script == null and not actor is CollisionObject2D:
+			continue
+		var fields := {}
+		if actor is Node2D:
+			fields["@xy"] = [actor.global_position.x, actor.global_position.y]
+		if script != null:
+			for prop in script.get_script_property_list():
+				var key := str(prop.name)
+				if key.begins_with("_") or not key.is_valid_identifier():
+					continue
+				if prop.type in [TYPE_BOOL, TYPE_INT, TYPE_FLOAT, TYPE_STRING, TYPE_STRING_NAME]:
+					var value: Variant = actor.get(key)
+					if typeof(value) in [TYPE_BOOL, TYPE_INT, TYPE_FLOAT, TYPE_STRING, TYPE_STRING_NAME] and str(value).length() <= 160:
+						fields[key] = value
+		if not fields.is_empty():
+			nodes[path] = fields
+	var state := _stamp()
+	state.merge({"nodes": nodes, "maps": maps, "stream": _stream.duplicate(), "transitions": _scenes.duplicate()})
+	_stream.clear()
+	_scenes.clear()
+	return state
+
+
+func _live() -> void:
+	# Block between decisions. No physics time passes while the strategy role reasons.
+	var epoch := -1
+	var index := 0
+	while true:
+		print("GAMEPLAY_LIVE=", JSON.stringify(_live_snapshot(epoch != _scene_epoch)))
+		epoch = _scene_epoch
+		var step = JSON.parse_string(OS.read_string_from_stdin())
+		if not step is Dictionary or not step.has("frames"):
+			quit(0)
+			return
+		var actions: Array = step.get("input", [])
+		for action in actions:
+			if not InputMap.has_action(action):
+				_fail("Unknown player input: " + str(action))
+				return
+		if not actions.is_empty():
+			_dispatch(actions, true, index)
+		await _wait_until({}, int(step.frames))
+		if not actions.is_empty():
+			_dispatch(actions, false, index)
+		index += 1
+
+
 func _replay() -> void:
 	var args := OS.get_cmdline_user_args()
 	if args.size() != 1:
@@ -839,6 +900,9 @@ func _replay() -> void:
 	physics_frame.connect(_clock)
 	_scenes.append(_stamp())
 	scene_changed.connect(_transition)
+	if spec.get("live", false):
+		await _live()
+		return
 	for address in spec.get("monitor", []):
 		_monitors[address] = {"changes": 0, "recent": []}
 	if not _monitors.is_empty():

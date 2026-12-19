@@ -1,6 +1,7 @@
 """Run the gameplay agent on a developer project or a prepared evaluation task."""
 
 import argparse
+from functools import partial
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 import hashlib
@@ -92,6 +93,8 @@ def parser(*, project_only=False):
     p.add_argument("--no-review", action="store_true")
     p.add_argument("--guided-repair", action="store_true",
                    help="Reserve verification calls and carry failed approaches into later repairs")
+    p.add_argument("--practice-inputs", type=Path,
+                   help="Local development only. Re-measure a JSON list of player inputs before planning.")
     p.add_argument("--trace-prompts", action="store_true",
                    help="Include exact model input messages in local logs and reports (may contain private source)")
     p.add_argument("--no-scene-contrast", action="store_true", help="Disable cross-scene motion and support probes")
@@ -130,6 +133,8 @@ def parser(*, project_only=False):
 
 def assemble(args, run):
     modules = Modules()
+    if getattr(args, "practice_inputs", None):
+        modules.practice_inputs = json.loads(args.practice_inputs.read_text(encoding="utf-8-sig"))
     modules.exploration = exploration.Features.select(getattr(args, "without_exploration", ()),
                                                       evidence_graph=not args.no_evidence_graph)
     if getattr(args, "no_interaction_objectives", False):
@@ -149,7 +154,7 @@ def assemble(args, run):
                                         exploratory_read, interaction_samples, planned_interaction, startup_readback,
                                         survey_on_launch, survey_on_read)
         from gameplay_agent.scene_contrast import contrast_scenes, contrast_demand
-        from gameplay_agent import approach, paired_readers, skills, spatial_readers, transition_window
+        from gameplay_agent import approach, live_godot, paired_readers, skills, spatial_readers, transition_window
         from gameplay_agent.component_trials import trial_components
         from gameplay_agent.scene_trials import trial_contrasts, trial_slots
         replay = GodotReplay(args.godot_image, binary=args.godot_bin)
@@ -158,6 +163,7 @@ def assemble(args, run):
             replay_observed=observed_after_step,
             interaction=InteractionReplay(planned_interaction, interaction_samples, replay.input_context,
                                           engine="godot", calibrate=calibrate_interaction, route_control=True,
+                                          episode=partial(live_godot.episode, replay) if replay.binary else None,
                                           approach_probe=approach.propose, skill_book=skills.godot_skills,
                                           input_example=INPUT_EXAMPLE, survey_on_read=survey_on_read,
                                           startup_readback=startup_readback,
@@ -268,6 +274,8 @@ def run_cell(args):
         receipt["agent_git"] = git_provenance(lab.parent, receipt["agent_files"])
         receipt["plugins"] = [{"path": str(f.resolve()), "sha256": digest(f)} for f in args.plugin]
         modules = assemble(args, run)
+        if modules.practice_inputs:
+            receipt["practice_inputs"] = dict(count=len(modules.practice_inputs), sha256=digest(args.practice_inputs))
         receipt["scene_contrast_adapters"] = sorted(name for name, tool in modules.tools.items()
                                                    if name not in modules.disabled and tool.interaction
                                                    and tool.interaction.contrast_scenes)

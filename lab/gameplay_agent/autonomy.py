@@ -160,6 +160,16 @@ class AutonomousPlay:
                     and mission.goals[mission.depth].matches(state)):
                 stages = {}
         next_skill = stages.get(mission.depth)
+        if next_skill and not prefix and self.flags.inverse:
+            # The role proposed a means, not a permanent veto on exploration.
+            # Re-open the choice only on a witnessed miss at the same origin.
+            goal = mission.goals[mission.depth]
+            if any(p.get("launch") == state and p["target"] == target and p.get("executed")
+                   and p["executed"][0] == next_skill and p.get("measured")
+                   and evidence.replay_match(p["measured"][0].get(goal.signal), goal.expect) is False
+                   for p in self.plans):
+                stages.pop(mission.depth)
+                next_skill = None
         route, releases = None, {}
         proposal = milestones.Proposal([], [])
         inverse = self.flags.inverse and self.flags.planner

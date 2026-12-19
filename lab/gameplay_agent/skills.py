@@ -384,6 +384,9 @@ def godot_skills(contract, context, rows, *, compound=True):
     book.bindings = context.get("key_bindings", {})
     book.expanded = expanded
     book.motion_tests = motion
+    if motion:
+        # Ground relative proposals in the measured coordinate, not a configured spawn.
+        book.observed[motion["rise"][0]] = coords[1]
     if compound:
         landmarks = (m for data in records for m in data.get("scene_landmarks", ()))
         book.isolated_controls = approach.calibration_keys(contract, keys, landmarks)

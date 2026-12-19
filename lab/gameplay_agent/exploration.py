@@ -43,6 +43,10 @@ class Features:
     public_goals: bool = True
     prefix_replay: bool = True
     early_probe: bool = True
+    strategist: bool = True
+    campaign: bool = True
+    practice: bool = True
+    reinforcement: bool = True
 
     @classmethod
     def select(cls, disabled=(), *, evidence_graph=True):
@@ -61,7 +65,7 @@ class Features:
                          continuity=False, adaptive_budget=False, goal_recovery=False, milestones=False,
                          history=False, duration=False, paired_replay=False, sequences=False, actionability=False,
                          relative_goals=False, contrast_budget=False, public_goals=False, prefix_replay=False,
-                         early_probe=False)
+                         early_probe=False, strategist=False, campaign=False, practice=False, reinforcement=False)
         if any(a.route_control for a in adapters.values()):
             return manual
         return replace(manual, planner=False, controller=False)
@@ -148,6 +152,7 @@ class Exploration:
                 if self.features.goal_recovery:
                     self.draft = strategy.GoalDraft(scope, choices, options)
                 return {"goal_scope": list(scope), "goal_choices": choices.choices(),
+                        "control_rules": [self.contract.line(i)[:220] for i in self.contract.controls[:16]],
                         "goal_rules": rules[:20], "goal_options": options if self.features.goal_recovery else [],
                         "scene_choices": scenes,
                         "catalog_observations": [r.event for r in readbacks.values()

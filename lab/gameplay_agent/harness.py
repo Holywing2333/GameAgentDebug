@@ -10,12 +10,13 @@ import re
 import time
 from typing import Callable
 
-from . import behavior, evidence, exploration, reflection, replay_review, role_handoff, strategy, temporal
+from . import agenda, behavior, evidence, experience, exploration, proposal, reflection, replay_review, role_handoff, strategy, temporal
 from .edit_delta import EditGuard
 from .evidence_graph import compact_arguments, request_key
 from .graph_sources import EXTRACTORS, relative
 from .owner_trial import measure_guards, opportunities
 from .protocol import MAX_READ_BATCH, decode_action, report_body
+from .providers import ProviderError
 from .replay import observation_index
 from .replay_ledger import ReplayLedger
 from .roles import ROLES
@@ -90,6 +91,7 @@ class Modules:
         self.replay_tools = set()
         self.trial_editors = {}
         self.exploration = exploration.Features()
+        self.practice_inputs = ()
 
     def interaction_replays(self, engine):
         available = self.replay_tools - self.disabled
@@ -165,6 +167,7 @@ class Harness:
         self.guided_repair = guided_repair
         self.verification_pending = False
         self.reserve_pair = False
+        self.campaign = None
 
     def remaining(self):
         if self.limits.seconds is None:
@@ -220,7 +223,8 @@ class Harness:
             if tool and tool.native and spec["tool"] not in self.modules.disabled:
                 keys.append(request_key(spec))
         extra = {key for key, _ in self.guards if self.modules.tools[key[0]].native} - set(keys)
-        return int(self.reserve_pair) + len(extra) + (
+        campaign = self.campaign and self.explorer.features.paired_replay
+        return int(bool(campaign)) + int(self.reserve_pair) + len(extra) + (
             len(set(keys)) if self.reflection_policy.share_observations else len(keys))
 
     def observe(self, spec, writable=False, *, trial_workspace=None, operation_timeout=None, verification=False):
@@ -421,6 +425,40 @@ class Harness:
                                      "Provide a failing postcondition for the desired behavior. Keep genuine "
                                      "invariants as regressions. Do not turn the observed fault into a guard."})
         return issues
+
+    def _request(self, name, messages, seconds, max_tokens, *, concise, report_only, replay_required):
+        self.calls += 1
+        provider = self.concise_provider if concise else self.provider
+        self.trace.request(messages, stage=name, call=self.calls, max_tokens=max_tokens,
+                 report_only=report_only, concise=concise, replay_required=replay_required)
+        reply = provider.complete(messages, timeout=seconds, max_tokens=max_tokens)
+        reported = reply.usage.get("completion_tokens")
+        self.output_charged += reported if type(reported) is int and reported >= 0 else max_tokens
+        self.turns.append({"stage": name, "model": reply.model, "usage": reply.usage,
+                           "route": reply.route, "finish": reply.finish_reason})
+        self.log("model_reply", stage=name, call=self.calls, model=reply.model,
+                 usage=reply.usage, content=reply.text, finish_reason=reply.finish_reason,
+                 charged_output=self.output_charged, route=reply.route,
+                 request_body_sha256=getattr(reply, "request_body_sha256", None),
+                 response_body_sha256=getattr(reply, "response_body_sha256", None),
+                 response_id_sha256=getattr(reply, "response_id_sha256", None))
+        self.remaining()
+        return reply
+
+    def _strategy_decision(self, messages):
+        tokens = min(1800, self.limits.reply_tokens)
+        if self.limits.output_tokens is not None:
+            tokens = min(tokens, (self.limits.output_tokens-self.output_charged)//3)
+        if tokens < 128 or self.calls >= self.limits.calls or self.remaining() < 15:
+            return
+        reply = self._request("strategy", messages, self.remaining()/3, tokens,
+                              concise=self.concise_provider is not None, report_only=True, replay_required=False)
+        try:
+            result = json.loads(reply.text)
+            if isinstance(result, dict):
+                return result
+        except ValueError:
+            self.log("strategy_incomplete", call=self.calls)
 
     def stage(self, name, handoff, allowance, *, allow_incomplete=False, start_with_replay=(), reserve_replay=()):
         with self.trace.span("stage", stage=name, allowance=allowance):
@@ -887,16 +925,20 @@ class Harness:
             report_turns = 0  # A tight repair budget still allows one persistent action.
         warned_checks = set()
         sampled_structure = False
-        if (name == "diagnose" and draft and draft.options and not self.developer_checks
+        if (name == "diagnose" and draft and (draft.options or draft.goals) and not self.developer_checks
                 and not self.explorer.player and self.explorer.features.early_probe
                 and self.explorer.features.adaptive_budget):
             # Use one slot before optional diagnostic reads. The normal
             # verification and comparison reserves still apply.
             tool = draft.scope[0]
             inputs = {tool: self.interactions[tool].context(self.workspace)}
-            play = self.explorer.play(self.interactions, {"input_context": inputs}, self.graph,
+            early = {"input_context": inputs, "diagnosis": {"play_goals": draft.goals, "goal_scope": draft.scope}}
+            play = self.explorer.play(self.interactions, early, self.graph,
                                       self.baseline_readbacks, result, route_room, preview=True)
             if play and play["attempts"]:
+                player = self.explorer.player
+                if handoff.get("strategy_goals") and (miss := proposal.reconsider(player)):
+                    self._seed_strategy(handoff, miss=miss)
                 prefix[1] = {"role": "user", "content": encode({**context, "autonomous_play": play})}
         if name == "reproduce" and self.explorer and allowance >= 2:
             # Keep a fresh baseline attempt as well as the ordinary verification reserve.
@@ -1051,24 +1093,10 @@ class Harness:
                         last_error = "Aggregate model output token budget exhausted"
                         break  # Keep the saved candidate and let native checks finish.
                     raise BudgetExceeded("Aggregate model output token budget exhausted")
-            self.calls += 1
             concise = self.concise_provider is not None and (report_only or recover_output)
-            provider = self.concise_provider if concise else self.provider
-            self.trace.request(messages, stage=name, call=self.calls, max_tokens=max_tokens,
-                     report_only=report_only, concise=concise, replay_required=bool(replay_gate and not report_only and not contrast))
-            reply = provider.complete(messages, timeout=seconds, max_tokens=max_tokens)
+            reply = self._request(name, messages, seconds, max_tokens, concise=concise, report_only=report_only,
+                                  replay_required=bool(replay_gate and not report_only and not contrast))
             recover_output = not reply.text.strip() or reply.finish_reason in ("length", "max_output_tokens")
-            reported = reply.usage.get("completion_tokens")
-            self.output_charged += reported if type(reported) is int and reported >= 0 else max_tokens
-            self.turns.append({"stage": name, "model": reply.model, "usage": reply.usage,
-                               "route": reply.route, "finish": reply.finish_reason})
-            self.log("model_reply", stage=name, call=self.calls, model=reply.model,
-                     usage=reply.usage, content=reply.text, finish_reason=reply.finish_reason,
-                     charged_output=self.output_charged, route=reply.route,
-                     request_body_sha256=getattr(reply, "request_body_sha256", None),
-                     response_body_sha256=getattr(reply, "response_body_sha256", None),
-                     response_id_sha256=getattr(reply, "response_id_sha256", None))
-            self.remaining()
             assistant_text = reply.text
             try:
                 if not reply.text.strip() and reply.finish_reason in ("length", "max_output_tokens"):
@@ -1536,10 +1564,83 @@ class Harness:
                 continue
             if not self.contract.player_actions(ctx.get("declared_input_actions", ())):
                 continue
+            features = self.explorer.features
+            if (features.strategist and not self.developer_checks and self.limits.calls >= 16
+                    and features.campaign and features.continuity and features.planner and features.controller
+                    and adapter.episode and agenda.route(self.contract, ctx)):
+                result = self._campaign(adapter)
+                if result:
+                    return {"campaign_observations": result}
             entry = ctx.get("public_interface", {}).get("levels", [])[:1] or [ctx.get("main_scene")]
             if entry[0] and self._discover_scene(tool, adapter, ctx, entry):
                 return self.explorer.goal_catalog(self.interactions, {tool: ctx}, self.baseline_readbacks)
         return {}
+
+    def _seed_strategy(self, menu, *, miss=None):
+        # Preserve the diagnostic, baseline, verification and paired replay slots.
+        free = self.limits.native_calls
+        if (not menu.get("goal_choices") or not menu.get("goal_rules") or not menu.get("player_controls")
+                or not self.explorer.features.strategist or self.developer_checks or self.limits.calls < 16
+                or free is not None and free - self.native_calls < 4):
+            return
+        with self.trace.span("stage", stage="strategy", allowance=1 if miss else 2):
+            def review(report):
+                result = self.explorer.draft.review(report)
+                self.log("goal_review", call=self.calls, **result)
+                return result
+            original = menu.get("strategy_goals")
+            result = proposal.propose(menu, self._strategy_decision, review, miss=miss)
+            if result:
+                menu["strategy_goals"] = result["retained"]
+                if miss and result["retained"] and result["retained"] != original:
+                    self.explorer.player.retarget(result["retained"])
+
+    @contextmanager
+    def _episode(self, adapter, budget, phase):
+        self.native_calls += 1
+        start = time.monotonic()
+        live, ok = None, False
+        try:
+            with adapter.episode(self.workspace, budget) as live:
+                yield live
+            ok = True
+        finally:
+            state = live.state if live else {}
+            elapsed = time.monotonic() - start
+            if state:
+                self.simulation["physics_ticks"] += state["physics_tick"]
+                self.simulation["game_seconds"] += state["game_seconds"]
+                self.simulation["elapsed_wall_seconds"] += elapsed
+            self.log("tool_call", tool="player_episode", args=dict(mode=phase), ok=ok, native_call=True,
+                     seconds=elapsed, output=encode({"frames": state.get("physics_tick", 0)}))
+
+    def _campaign(self, adapter):
+        practice = self.modules.practice_inputs if self.explorer.features.practice else ()
+        if (self.remaining() < 90 or self.limits.native_calls is not None
+                and self.native_calls+3+bool(practice)>self.limits.native_calls):
+            return
+        turns = min(12,self.limits.calls//3)
+        with self.trace.span("stage", stage="strategy", allowance=turns):
+            def log(kind, **kw):
+                self.log("campaign_"+kind, **kw)
+            prior = []
+            try:
+                if practice:
+                    with self._episode(adapter, self.remaining() / 5, "practice") as live:
+                        prior = list(experience.induce(live, practice))
+                        log("practice", inputs=len(live.tape), segments=len(prior))
+                with self._episode(adapter, self.remaining() / 2, "baseline") as live:
+                    result = agenda.play(live, self.contract, self._strategy_decision, turns, log,
+                                         inverse=self.explorer.features.inverse, prior=prior,
+                                         expand=self.explorer.features.reinforcement)
+                    log("baseline", route=live.tape, transitions=live.transitions, result=result)
+                    if len(live.transitions) > 1:
+                        self.campaign = (adapter, live.tape, result)
+                        return result
+            except (ProviderError, BudgetExceeded):
+                raise
+            except (ValueError, TimeoutError, RuntimeError) as error:
+                self.log("campaign_stopped", reason=str(error)[:300])
 
     def _discover_scene(self, tool, adapter, context, references):
         limit = self.limits.native_calls
@@ -2228,6 +2329,7 @@ class Harness:
             constraints["public_contract"] = self.contract.brief()
             self.log("public_contract", **constraints["public_contract"])
             constraints.update(self._initial_catalog())
+            self._seed_strategy(constraints)
         plan = self.stage("diagnose", constraints, max(1, self.limits.calls // 4), allow_incomplete=True)
         if plan is None:
             if not self.diagnostic_observations:
@@ -2248,6 +2350,8 @@ class Harness:
                       "branch_analysis", "runtime_observations", "recorded_replays",
                       "reproduction", "input_coverage", "check_assessment", "verification_gap", "exploration"):
             plan.pop(field, None)
+        if self.campaign:
+            plan["campaign_observations"] = self.campaign[2]
         self._review_check_intent(plan)
         if self.interactions:
             plan["checks"] = [spec for spec in plan["checks"] if spec["purpose"] == "regression"]
@@ -2325,6 +2429,15 @@ class Harness:
         self.log("baseline", localization=measured, checks=before)
         with self.trace.span("phase", phase="repair_loop"):
             state = reflection.repair(self, state)
+        if (self.campaign and self.explorer.features.paired_replay and self.remaining()>30 and
+                (self.limits.native_calls is None or self.native_calls < self.limits.native_calls)):
+            adapter,tape,baseline = self.campaign
+            try:
+                with self._episode(adapter, self.remaining() - 5, "candidate") as live:
+                    state["campaign_pair"] = agenda.compare(live,tape,baseline)
+                    self.log("campaign_pair", **state["campaign_pair"])
+            except (ValueError,TimeoutError,RuntimeError) as error:
+                self.log("campaign_pair_unavailable", reason=str(error)[:300])
         self.remaining()
         return state
 

@@ -114,8 +114,12 @@ class Observables:
 
     def choices(self):
         words = set().union(*(behavior._words(self.contract.line(i)) for i in self.contract.goals))
+        explicit = {goal.signal for goal in infer(self.contract, self.fields)}
         def priority(name):
-            return (name in self.parameters, name not in self.last, not bool(behavior._words(name) & words), name)
+            measured = self.last.get(name)
+            active = type(measured) is bool or name.endswith((".x", ".y", ".z"))
+            return (name in self.parameters, name not in self.last, name not in explicit, not active,
+                    not bool(behavior._words(name) & words), name)
         rows = []
         for name in sorted(self.fields, key=priority):
             if _address(name) != name:

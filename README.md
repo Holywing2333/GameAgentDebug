@@ -6,9 +6,9 @@
 
 [快速开始](#快速开始) · [使用指南](docs/project-guide.md) · [架构与流程](docs/gameplay-agent-architecture.md) · [知识图谱消融](docs/four-arm-study.md)
 
-**0.13.0** 将公开玩法条款、输入和启动读数整理成[可选的中间目标](docs/continuous-play.md)。逆推结果参与首次选键。执行多步操作时，控制器在同一进程重读下一步的全部前提。连续控制、实测前缀重放和转移图可[分别消融](docs/exploration.md)。蓝图连线只证明结构，[行为核验](docs/behavior-verification.md)另需对应的结果证据。运行时启用 `--guided-repair --reflection-policy interaction-review`。
+**0.14.0** 在诊断前安排独立的战略角色。角色根据当前读数提出[可验证的中间目标](docs/continuous-play.md)，再由规划器选择能产生所需变化的输入。遇到连续场景，可用普通玩家输入在一个引擎进程内执行、观察和改选操作。连续控制、图记忆、练习归纳与资源补充均可[独立消融](docs/exploration.md)。运行时启用 `--guided-repair --reflection-policy interaction-review`。
 
-新版仅做离线轨迹和本地引擎核验。[六项开发任务的四组正式结果](docs/four-arm-study.md)属于 0.12.4，完整框架当时通过 27/30 次。该成绩不能说明 0.13.0 的修复率。
+本版做了本地回放、少量模型提案和原生引擎验证。长流程复现使用一段未完成目标的本地练习输入。无练习起步的可靠性仍待验证。[六项开发任务的四组正式结果](docs/four-arm-study.md)属于 0.12.4，完整框架当时通过 27/30 次。该成绩不能说明 0.14.0 的修复率。
 
 ## 快速开始
 

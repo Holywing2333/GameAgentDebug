@@ -19,6 +19,13 @@ def options(mission, book):
             key = goal.via
         else:
             steps = [dict(s) for s in goal.via]
+            # A one-tap proposal and the same control in the public manual
+            # must share their observed successes and misses.
+            if len(steps) == 1 and len(steps[0].get("input", [])) == 1:
+                action = steps[0]["input"][0]
+                if book.options.get(action) == steps:
+                    stages[i] = action
+                    continue
             # The final wait can finish early. Never shorten a specified press.
             if "wait" in steps[-1]:
                 steps[-1]["until"] = {**_read(goal.signal), "expect": goal.expect}

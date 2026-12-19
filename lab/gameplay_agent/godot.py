@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -621,10 +622,10 @@ class GodotReplay:
             elif section == "autoload" and (m := re.match(r"([A-Za-z_]\w*)\s*=", line)):
                 autoloads.append("@autoload/" + m[1])
             elif section == "input":
-                match = re.fullmatch(r'("[^"]+"|[^=\s]+)\s*=\s*\{', line)
+                match = re.match(r'("[^"]+"|[^=\s]+)\s*=\s*\{', line)
                 if match:
                     actions.append(match[1].strip('"'))
-                elif actions:
+                if actions:
                     for event in re.findall(r"Object\(InputEventKey,([^)]*)\)", line):
                         if re.search(r'"(?:ctrl|shift|alt|meta)_pressed":\s*true', event):
                             continue
@@ -890,6 +891,40 @@ class GodotReplay:
         return {"project": project, "scene": selected, "sample_bodies": True,
                 "allow_partial": True, "steps": [{"wait": 2}, {"observe": "name"}]}
 
+    @contextmanager
+    def launch(self, project, wire, ticks, *, interactive=False):
+        """Share the same read-only project and network-free sandbox for both drivers."""
+        # One process frame per physics step for common project rates. Do not change physics FPS or time scale.
+        fps = str(min(ticks, 240))
+        name = "gameplay-probe-" + uuid.uuid4().hex
+        with tempfile.TemporaryDirectory(prefix="gameplay-replay-") as temp:
+            spec = Path(temp) / "spec.json"
+            spec.write_text(wire, encoding="utf-8")
+            # Readable by the unprivileged user in the Linux container.
+            if os.name != "nt":
+                spec.chmod(0o644)
+            if self.binary:
+                root = Path(temp) / "root"
+                root.mkdir()
+                command = ["unshare", "--user", "--map-root-user", "--mount", "--net", "--pid", "--fork",
+                           "--kill-child", "--propagation", "private", "sh", str(PROBE.with_name("godot_namespace.sh")),
+                           str(root), str(project), str(self.binary), str(PROBE), str(spec), fps]
+                runner_env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"}
+                container = None
+            else:
+                command = [
+                    "docker", "run", "--rm", "--name", name, "--pull=never", "--network=none",
+                    "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+                    "--user=65534:65534", "--memory=1536m", "--memory-swap=1536m", "--cpus=2",
+                    "--pids-limit=160", "--log-driver=none", "--tmpfs", "/tmp:rw,nosuid,nodev,size=768m,mode=1777",
+                    "-e", "HOME=/tmp", "-v", f"{project}:/candidate:ro", "-v", f"{PROBE.resolve()}:/probe.gd:ro",
+                    "-v", f"{spec}:/spec.json:ro", "--entrypoint", "/bin/sh", self.image, "-c", COMMAND, "replay", fps,
+                ]
+                runner_env, container = None, name
+            if interactive and container:
+                command.insert(2, "-i")
+            yield command, container, runner_env
+
     def run(self, workspace, args: dict, timeout: float) -> str:
         relative, wire = _spec(args)
         folder = args.get("project", ".")
@@ -921,33 +956,7 @@ class GodotReplay:
             return json.dumps({"preflight": True, **settings, **replay_plan(args, ticks),
                                "unconfirmed_actions": sorted(requested - actions), "wall_budget": wall_budget})
         start = time.monotonic()
-        # One process frame per physics step for common project rates. Do not change physics FPS or time scale.
-        fps = str(min(ticks, 240))
-        name = "gameplay-probe-" + uuid.uuid4().hex
-        with tempfile.TemporaryDirectory(prefix="gameplay-replay-") as temp:
-            spec = Path(temp) / "spec.json"
-            spec.write_text(wire, encoding="utf-8")
-            # Readable by the unprivileged user in the Linux container.
-            if os.name != "nt":
-                spec.chmod(0o644)
-            if self.binary:
-                root = Path(temp) / "root"
-                root.mkdir()
-                command = ["unshare", "--user", "--map-root-user", "--mount", "--net", "--pid", "--fork",
-                           "--kill-child", "--propagation", "private", "sh", str(PROBE.with_name("godot_namespace.sh")),
-                           str(root), str(project), str(self.binary), str(PROBE), str(spec), fps]
-                runner_env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"}
-                container = None
-            else:
-                command = [
-                    "docker", "run", "--rm", "--name", name, "--pull=never", "--network=none",
-                    "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
-                    "--user=65534:65534", "--memory=1536m", "--memory-swap=1536m", "--cpus=2",
-                    "--pids-limit=160", "--log-driver=none", "--tmpfs", "/tmp:rw,nosuid,nodev,size=768m,mode=1777",
-                    "-e", "HOME=/tmp", "-v", f"{project}:/candidate:ro", "-v", f"{PROBE.resolve()}:/probe.gd:ro",
-                    "-v", f"{spec}:/spec.json:ro", "--entrypoint", "/bin/sh", self.image, "-c", COMMAND, "replay", fps,
-                ]
-                runner_env, container = None, name
+        with self.launch(project, wire, ticks) as (command, container, runner_env):
             try:
                 code, log, script_error = _run_bounded(command, wall_budget, container=container, env=runner_env)
             except subprocess.TimeoutExpired:

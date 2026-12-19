@@ -445,8 +445,8 @@ class Harness:
         self.remaining()
         return reply
 
-    def _strategy_decision(self, messages):
-        tokens = min(1800, self.limits.reply_tokens)
+    def _strategy_decision(self, messages, *, campaign=False):
+        tokens = self.limits.reply_tokens if campaign else min(1800, self.limits.reply_tokens)
         if self.limits.output_tokens is not None:
             tokens = min(tokens, (self.limits.output_tokens-self.output_charged)//3)
         if tokens < 128 or self.calls >= self.limits.calls or self.remaining() < 15:
@@ -1630,9 +1630,15 @@ class Harness:
                         prior = list(experience.induce(live, practice))
                         log("practice", inputs=len(live.tape), segments=len(prior))
                 with self._episode(adapter, self.remaining() / 2, "baseline") as live:
-                    result = agenda.play(live, self.contract, self._strategy_decision, turns, log,
+                    stop_at = self.calls + turns
+                    def decide(messages):
+                        if self.calls < stop_at:
+                            return self._strategy_decision(messages, campaign=True)
+                    result = agenda.play(live, self.contract, decide, turns, log,
                                          inverse=self.explorer.features.inverse, prior=prior,
-                                         expand=self.explorer.features.reinforcement)
+                                         expand=self.explorer.features.reinforcement,
+                                         production_planning=self.explorer.features.production,
+                                         transfer=self.explorer.features.skills)
                     log("baseline", route=live.tape, transitions=live.transitions, result=result)
                     if len(live.transitions) > 1:
                         self.campaign = (adapter, live.tape, result)

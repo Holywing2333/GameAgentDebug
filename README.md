@@ -6,9 +6,9 @@
 
 [快速开始](#快速开始) · [使用指南](docs/project-guide.md) · [架构与流程](docs/gameplay-agent-architecture.md) · [知识图谱消融](docs/four-arm-study.md)
 
-**0.14.0** 在诊断前安排独立的战略角色。角色根据当前读数提出[可验证的中间目标](docs/continuous-play.md)，再由规划器选择能产生所需变化的输入。遇到连续场景，可用普通玩家输入在一个引擎进程内执行、观察和改选操作。连续控制、图记忆、练习归纳与资源补充均可[独立消融](docs/exploration.md)。运行时启用 `--guided-repair --reflection-policy interaction-review`。
+**0.15.0** 可以在没有练习输入时从主入口探索连续任务。[战略角色](docs/continuous-play.md)从出口条件逆推中间目标，执行角色依据公开按键表提出操作。调度器先测一次生产消耗，记录预订和到场的差别，按资源缺口和实际交付调整输入。生产调度、练习归纳、连续控制和图记忆可[独立关闭](docs/exploration.md)。使用 `--guided-repair --reflection-policy interaction-review` 启用。
 
-本版做了本地回放、少量模型提案和原生引擎验证。长流程复现使用一段未完成目标的本地练习输入。无练习起步的可靠性仍待验证。[六项开发任务的四组正式结果](docs/four-arm-study.md)属于 0.12.4，完整框架当时通过 27/30 次。该成绩不能说明 0.14.0 的修复率。
+在一个实时策略任务的开发验证中，从空白会话连续取得两次胜利，并在第二次继续时复现错误跳转。同一输入在历史候选中到达预期场景。这一观察只能证明该路径可以走通。模型提案仍有波动。[四组正式结果](docs/four-arm-study.md)来自 0.12.4，本次没有重跑。
 
 ## 快速开始
 

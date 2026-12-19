@@ -3,7 +3,7 @@ from collections import Counter
 from dataclasses import dataclass
 import math
 
-from . import evidence, experience, milestones, navigation, strategy
+from . import evidence, experience, milestones, navigation, production, strategy
 from .proposal import messages
 
 BRIEF = """Plan the most efficient route from this scene to feedback.next_scene. You own the
@@ -55,7 +55,7 @@ def milestones_for_scene(report, player, rules, destination):
     for name, props in view.project(player.state).items():
         for prop in (*props, "@present"):
             address = name + ":" + prop
-            for alias in (address, name + "." + prop):
+            for alias in (address, name + "." + prop, "." + name + "." + prop):
                 for key in (alias, ".:" + alias):
                     if aliases.setdefault(key, address) != address:
                         aliases[key] = None
@@ -439,7 +439,8 @@ def propose_route(contract, player, prior, destination, *, expand=True):
     return None, cards, ops
 
 
-def play(player, contract, decide, turns, log, *, inverse=True, prior=(), expand=True):
+def play(player, contract, decide, turns, log, *, inverse=True, prior=(), expand=True, production_planning=True,
+         transfer=True):
     """Measure ordered scene events independently of the decision maker's intended outcome."""
     expected = route(contract, player.context)
     rules = {
@@ -448,7 +449,8 @@ def play(player, contract, decide, turns, log, *, inverse=True, prior=(), expand
         if (t := contract.planning_line(i))
         and (i in contract.goals or i > len(contract.lines) or t.count("|") >= 3)
     }
-    feedback, tried, briefs = [], set(), {}
+    feedback, tried, briefs, ordinary = [], set(), {}, set()
+    proven, advances = {}, {}
     for _ in range(turns):
         seen = [x["scene"] for x in player.transitions]
         actual = seen if expected and seen[0] == expected[0] else seen[1:]
@@ -463,19 +465,60 @@ def play(player, contract, decide, turns, log, *, inverse=True, prior=(), expand
         if cards:
             context.update(available_skills=cards, sample_effects=experience.lessons(prior))
         epoch = player.state["scene_epoch"]
+        source = player.state["scene"]
+        # A repeated interstitial may have a different destination each time.
+        # Reuse only a verified single tap. The next event is still unknown.
+        interstitial = (
+            transfer and not prior and not player.state.get("maps")
+            and context["next_scene"] in player.context.get("public_interface", {}).get("levels", [])
+        )
+        advance = interstitial and source in advances and epoch not in tried
         report = None
         try:
             if inferred and epoch not in tried:
                 report = inferred
+            elif advance:
+                rule, key = advances[source]
+                report = dict(steps=[dict(rule=rule, test="@scene", expect=context["next_scene"], do=[key])])
+                log("advance", scene=source, key=key, epoch=epoch)
             elif (
                 not cards
                 and player.state.get("maps")
                 and player.state["scene"] in player.context["public_interface"]["levels"]
             ):
                 if epoch not in briefs:
-                    report = decide(situation(player, rules, contract, context, BRIEF))
+                    offer = (production_planning and not prior and context["next_scene"]
+                             and epoch not in ordinary and player.context.get("key_bindings"))
+                    # Route selection has already used the problem report. Give the local
+                    # strategist the current destination and mechanics, not later symptoms.
+                    local = {i: t for i, t in rules.items() if i <= len(contract.lines)} if offer else rules
+                    destination = context["next_scene"]
+                    reuse = offer and destination in proven and epoch not in tried
+                    if reuse:
+                        # A successful effect can suggest the same operators within this
+                        # episode. Rebind every path and remeasure the recipe from scratch.
+                        report = proven[destination]
+                        tried.add(epoch)
+                        log("transfer", destination=destination, epoch=epoch)
+                    elif offer:
+                        report = production.propose(player, View(player.state), local, contract, context, decide)
+                    else:
+                        report = decide(situation(player, rules, contract, context, BRIEF))
                     if not report:
                         break
+                    if offer and report.get("production"):
+                        controller = production.Production(
+                            report["production"], player, View(player.state), context["next_scene"], local, log
+                        )
+                        if not reuse:
+                            log("strategy", plan=report)
+                        controller.run(inverse)
+                        if transfer and inverse:
+                            proven[destination] = report
+                        continue
+                    if offer and "steps" not in report:
+                        ordinary.add(epoch)
+                        continue
                     brief = milestones_for_scene(report, player, rules, context["next_scene"])
                     steps = brief["steps"]
                     briefs[epoch] = View(player.state), list(steps if inverse else steps[-1:])
@@ -505,7 +548,7 @@ def play(player, contract, decide, turns, log, *, inverse=True, prior=(), expand
         log(
             "bound",
             report=report,
-            source="induced" if report is inferred else "role",
+            source="induced" if report is inferred else "transfer" if advance else "role",
             order=[g["id"] for g in agenda.goals],
         )
 
@@ -513,7 +556,13 @@ def play(player, contract, decide, turns, log, *, inverse=True, prior=(), expand
             log("observed", **result)
             feedback.append({**result, "goal": {k: v for k, v in result["goal"].items() if k != "do"}})
 
+        start = len(player.tape)
         reached = agenda.execute(player, record)
+        if interstitial and reached and len(player.tape) == start + 1 and len(agenda.goals) == 1:
+            goal = agenda.goals[0]
+            if (goal["test"] == "@scene" and goal["expect"] == context["next_scene"]
+                    and isinstance(goal["do"][0], str)):
+                advances[source] = goal["rule"], goal["do"][0]
         if "milestone" in context:
             if reached:
                 pending.pop(0)

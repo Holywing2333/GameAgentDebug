@@ -47,6 +47,7 @@ class Features:
     campaign: bool = True
     practice: bool = True
     reinforcement: bool = True
+    production: bool = True
 
     @classmethod
     def select(cls, disabled=(), *, evidence_graph=True):
@@ -65,7 +66,8 @@ class Features:
                          continuity=False, adaptive_budget=False, goal_recovery=False, milestones=False,
                          history=False, duration=False, paired_replay=False, sequences=False, actionability=False,
                          relative_goals=False, contrast_budget=False, public_goals=False, prefix_replay=False,
-                         early_probe=False, strategist=False, campaign=False, practice=False, reinforcement=False)
+                         early_probe=False, strategist=False, campaign=False, practice=False, reinforcement=False,
+                         production=False)
         if any(a.route_control for a in adapters.values()):
             return manual
         return replace(manual, planner=False, controller=False)

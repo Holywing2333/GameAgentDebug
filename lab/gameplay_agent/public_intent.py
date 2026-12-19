@@ -12,6 +12,36 @@ from .replay import MAX_STEP_FRAMES
 from .strategy import Goal
 
 
+def grouped_controls(lines, bindings):
+    """Resolve parallel lists in a public control table, leaving ambiguous rows unbound."""
+    categories, verbs = {}, {}
+    for line in lines:
+        columns = [s.strip() for s in line.strip().strip("|").split("|")]
+        if len(columns) < 3:
+            continue
+        label, keys, description = columns[:3]
+        span = re.fullmatch(r"(\d+)\s*[-–]\s*(\d+)", keys.replace("`", ""))
+        if span:
+            start, stop = map(int, span.groups())
+            options = re.split(r",\s*(?:or |and )?", description.rstrip("."))
+            if len(options) == stop - start + 1 and len(options) > 1:
+                options[0] = options[0].partition(" ")[-1] or options[0]
+                if all(str(i) in bindings for i in range(start, stop + 1)):
+                    categories.update({str(i): text for i, text in enumerate(options, start)})
+        labels = [s.strip() for s in label.split("/")]
+        taps = re.findall(r"`([^`]+)`", keys)
+        if len(labels) == len(taps) > 1 and all(t in bindings for t in taps):
+            verbs.update(zip(taps, labels))
+    return categories, verbs
+
+
+def effect_key(rule, verbs):
+    """Only a unique named verb in the cited mechanic can specify the shared action."""
+    title = rule.strip().strip("|").split("|")[0].casefold()
+    matches = [k for k, v in verbs.items() if re.search(r"(?<!\w)" + re.escape(v.casefold()) + r"(?!\w)", title)]
+    return matches[0] if len(matches) == 1 else None
+
+
 @dataclass(frozen=True)
 class Experiment:
     goal: Goal
